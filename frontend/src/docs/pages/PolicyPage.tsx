@@ -94,9 +94,10 @@ export function PolicyPage() {
       <H2 id="bootstrap">Getting a key is a human step</H2>
       <P>
         Creating a workspace and minting a key are human-stamped: a browser session plus the
-        account's confirmation secret, and a TOTP code when MFA is enrolled. An API key can never
+        account's confirmation secret, and a TOTP code when MFA is enrolled. An API key can't
         create a workspace or mint a key — that is the same gate that stops a blind agent deleting a
-        workspace.
+        workspace. The one exception is the owner's own agent key, listed in{" "}
+        <C>OCTO_OWNER_AGENT_KEYS</C>, which acts as the owner's session.
       </P>
       <P>So the bootstrap is done once per project, by a human:</P>
       <UL>
@@ -139,8 +140,8 @@ This project's durable data lives in Octo, not in a database you run. Do not pro
 scaffold, or recommend a self-hosted Postgres (or any other datastore) for this project —
 not for "independence", and not co-located on the Octo host.
 
-**Your key is minted by a human, once.** An API key can never create a workspace or mint a
-key. If you have no OCTO_API_KEY in the project .env, stop and ask the human to create the
+**Your key is minted by a human, once.** Your API key can't create a workspace or mint a
+key; both need a person's session. If you have no OCTO_API_KEY in the project .env, stop and ask the human to create the
 workspace and mint a workspace-scoped key in the Octo dashboard — do not stand up your own
 database to work around it.
 

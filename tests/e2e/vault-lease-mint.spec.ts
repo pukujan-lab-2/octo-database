@@ -207,16 +207,34 @@ test.describe('vault working keys', () => {
     });
     expect(leased.status()).toBe(201);
     const leasedBody = (await leased.json()) as {
-      proxy: { defaultTarget: string | null };
+      proxy: { defaultTarget: string | null; authScheme: string; authHeader: string | null; hint: string };
       routes: unknown[];
     };
     expect(leasedBody.proxy.defaultTarget).toBe('https://api.vendor.test/v1');
+    expect(leasedBody.proxy.authScheme).toBe('x-api-key');
+    expect(leasedBody.proxy.authHeader).toBe('X-Api-Key');
+    expect(leasedBody.proxy.hint).toContain('x-api-key (X-Api-Key)');
     expect(leasedBody.routes).toHaveLength(0);
 
     const persisted = await request.get(`/api/vault/items/${bareId}/routes`, {
       headers: bearer(session.sessionToken),
     });
     expect(((await persisted.json()) as { routes: unknown[] }).routes).toHaveLength(0);
+
+    // A scheme with no baseUrl is kept, not silently replaced by bearer.
+    const schemeOnly = await request.post('/api/vault/open/lease', {
+      headers: bearer(grantSecret),
+      data: { itemId: urlId, authScheme: 'x-api-key', authHeader: 'X-API-Key' },
+    });
+    expect(schemeOnly.status()).toBe(201);
+    const schemeOnlyBody = (await schemeOnly.json()) as {
+      proxy: { defaultTarget: string | null; authScheme: string; authHeader: string | null };
+    };
+    expect(schemeOnlyBody.proxy).toMatchObject({
+      defaultTarget: 'https://api.inferhub.dev/v1',
+      authScheme: 'x-api-key',
+      authHeader: 'X-API-Key',
+    });
 
     // An item's own url becomes the default target, not a persisted route.
     const derived = await request.post('/api/vault/open/lease', {

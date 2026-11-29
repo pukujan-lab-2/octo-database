@@ -81,7 +81,9 @@ describe('Octo MCP adapter', () => {
       'register_dataset',
       'rename_document',
       'retry_job',
+      'room_brief',
       'schedule_analytics',
+      'set_room_brief',
       'unlink_documents',
       'upload_file',
       'whoami',
@@ -561,5 +563,78 @@ describe('Octo MCP analytics tools', () => {
       'POST http://octo.test/api/workspaces/ws-1/analytics/queries',
     ]);
     expect(calls[2]!.body).toEqual({ dataset: 'log', querySpec: 'ws:err@1', params: { since: '2026-01-01' } });
+  });
+});
+
+describe('Octo MCP room brief (#107)', () => {
+  const WS = '11111111-1111-4111-8111-111111111111';
+
+  /** Answers /api/me with a bound workspace (or none) and records every call. */
+  function briefApi(bound: string | null, calls: Array<{ method: string; url: string; body?: string }>): OctoApi {
+    const fetchImpl = (async (url: unknown, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      calls.push({ method, url: String(url), body: init?.body as string | undefined });
+      if (String(url).endsWith('/api/me')) {
+        return new Response(JSON.stringify({ workspace: bound ? { id: bound, role: 'owner' } : null }), { status: 200 });
+      }
+      if (method === 'PATCH') {
+        return new Response(JSON.stringify({ workspaceId: WS, brief: 'new', briefUpdatedBy: { keyName: 'chatgpt' } }), {
+          status: 200,
+        });
+      }
+      return new Response(
+        JSON.stringify({ id: WS, name: 'chatgpt', slug: 'chatgpt', brief: 'Products: Octo.', briefUpdatedAt: null }),
+        { status: 200 }
+      );
+    }) as unknown as typeof fetch;
+    return new OctoApi({ baseUrl: 'http://octo.test', token: 'octo_live_ws_test', fetchImpl });
+  }
+
+  it('tells the agent at connect time to read the brief first', async () => {
+    const client = await connect(apiWith(200, '{}'));
+    const instructions = client.getInstructions() ?? '';
+    expect(instructions.startsWith('Before you act or advise, call room_brief')).toBe(true);
+    expect(instructions).toContain('set_room_brief');
+  });
+
+  it("reads the bound workspace's brief live when no workspaceId is given", async () => {
+    const calls: Array<{ method: string; url: string }> = [];
+    const client = await connect(briefApi(WS, calls));
+
+    const result = await client.callTool({ name: 'room_brief', arguments: {} });
+
+    expect(result.isError).toBeFalsy();
+    expect(calls.map((call) => call.url)).toEqual(['http://octo.test/api/me', `http://octo.test/api/workspaces/${WS}`]);
+    expect(JSON.parse(textOf(result))).toMatchObject({ workspaceId: WS, name: 'chatgpt', brief: 'Products: Octo.' });
+  });
+
+  it('asks an account-wide token for a workspaceId instead of guessing', async () => {
+    const calls: Array<{ method: string; url: string }> = [];
+    const client = await connect(briefApi(null, calls));
+
+    const result = await client.callTool({ name: 'room_brief', arguments: {} });
+
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('pass workspaceId');
+  });
+
+  it('sets and clears the brief with PATCH on the workspace', async () => {
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    const client = await connect(briefApi(WS, calls));
+
+    await client.callTool({ name: 'set_room_brief', arguments: { workspaceId: WS, brief: 'new' } });
+    await client.callTool({ name: 'set_room_brief', arguments: { workspaceId: WS, brief: null } });
+
+    expect(calls.map((call) => [call.method, call.url, call.body])).toEqual([
+      ['PATCH', `http://octo.test/api/workspaces/${WS}`, '{"brief":"new"}'],
+      ['PATCH', `http://octo.test/api/workspaces/${WS}`, '{"brief":null}'],
+    ]);
+  });
+
+  it('reports a refused brief change as a tool error', async () => {
+    const client = await connect(apiWith(403, '{"error":"FORBIDDEN: Key restricted to different workspace"}'));
+    const result = await client.callTool({ name: 'set_room_brief', arguments: { workspaceId: WS, brief: 'x' } });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('403');
   });
 });

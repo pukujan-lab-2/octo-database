@@ -90,6 +90,16 @@ export class OctoApi {
     return this.request('GET', '/api/workspaces');
   }
 
+  getWorkspace(workspaceId: string): Promise<unknown> {
+    return this.request('GET', `/api/workspaces/${encodeURIComponent(workspaceId)}`);
+  }
+
+  setWorkspaceBrief(input: { workspaceId: string; brief: string | null }): Promise<unknown> {
+    return this.request('PATCH', `/api/workspaces/${encodeURIComponent(input.workspaceId)}`, {
+      brief: input.brief,
+    });
+  }
+
   provisionDatabase(input: { workspaceId: string }): Promise<unknown> {
     return this.request(
       'POST',

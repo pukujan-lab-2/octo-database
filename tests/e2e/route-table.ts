@@ -119,6 +119,8 @@ export const ROUTE_TABLE: RouteSpec[] = [
   { method: 'POST', path: '/api/vault/health', tenancy: 'session', scope: null, source: 'src/routes/vault.ts' },
 
   // Workspaces
+  { method: 'GET', path: '/api/workspaces/:ws', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/workspaces.ts' },
+  { method: 'PATCH', path: '/api/workspaces/:ws', tenancy: 'workspace', scope: 'write', ws: 'path', body: { brief: 'probe' }, source: 'src/routes/workspaces.ts' },
   { method: 'DELETE', path: '/api/workspaces/:ws', tenancy: 'workspace', scope: null, ws: 'path', confirm: true, hiddenFromNonMembers: true, source: 'src/routes/workspaces.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/members', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/members.ts' },
   { method: 'POST', path: '/api/workspaces/:ws/members', tenancy: 'workspace', scope: 'write', ws: 'path', body: { email: 'probe@example.com' }, confirm: true, source: 'src/routes/members.ts' },

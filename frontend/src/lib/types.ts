@@ -37,6 +37,13 @@ export type Workspace = {
   retentionDays: number | null;
 };
 
+/** A workspace's pinned brief (#107): what an agent reads first on joining. */
+export type WorkspaceBrief = {
+  brief: string | null;
+  briefUpdatedAt: string | null;
+  briefUpdatedBy: { principalId: string; email: string | null; keyName: string | null } | null;
+};
+
 export type FileRecord = {
   id: string;
   name: string;

@@ -27,6 +27,8 @@ function asError(error: unknown): {
 
 /** Topic text for the `guide` tool; kept out of the connect-time instructions. */
 const GUIDE_TOPICS: Record<string, string> = {
+  brief:
+    "Each workspace has a pinned brief, plain text up to 4,000 characters: who the room is for, which projects are current, what has been corrected. Read it with room_brief before you act or advise; when it disagrees with an older file or row, the brief wins. When the owner corrects you, put the correction in the brief with set_room_brief (owner or admin, write scope) so the next agent starts from it. A change takes effect on the next call. briefUpdatedBy says which principal and key changed it last.",
   workspaces:
     "A workspace's durable data lives in Octo. Provision its database through Octo and reach it with query_workspace_database (the Octo token only, no connection string), or with the connection string provision_database returns once. A workspace-scoped key (octo_live_ws_) reaches only its own workspace and cannot create workspaces or mint keys; an account-wide key (octo_live_acc_) manages every workspace the principal belongs to.",
   ledger:
@@ -54,6 +56,8 @@ const SURFACE_TOPIC_LIST = Object.keys(GUIDE_TOPICS)
  * entry is always listed.
  */
 export const TOOL_ACTIONS: Record<string, string> = {
+  room_brief: 'workspaces.brief',
+  set_room_brief: 'workspaces.set_brief',
   list_workspaces: 'workspaces.list',
   create_workspace: 'workspaces.create',
   provision_database: 'workspaces.provision_database',
@@ -130,6 +134,7 @@ export function createOctoMcpServer(api: OctoApi): McpServer {
     { name: 'octo', version: '0.1.0' },
     {
       instructions: [
+        "Before you act or advise, call room_brief: it is this workspace's pinned brief from its owner, and it outranks older files and rows. When the owner corrects you, record the correction with set_room_brief.",
         'Octo is a self-hosted workspace data platform and the data layer for the projects it serves: do not stand up a separate database for a project Octo serves.',
         `Only the tools your key can use are listed. Call guide with a topic (recipes for which tool fits a need; ${SURFACE_TOPIC_LIST} for how a surface works).`,
         "Octo's repository is read-only to adopters: propose a change as an OIO observational issue, never a pull request.",
@@ -144,6 +149,52 @@ export function createOctoMcpServer(api: OctoApi): McpServer {
     async ({ topic }) => {
       const text = topic ? GUIDE_TOPICS[topic] : undefined;
       return asText(text ? { topic, guide: text } : { topics: Object.keys(GUIDE_TOPICS) });
+    }
+  );
+
+  // The brief is read live on every call, so a change reaches the next agent call
+  // without a reconnect or redeploy (#107).
+  async function briefWorkspaceId(workspaceId: string | undefined): Promise<string> {
+    if (workspaceId) return workspaceId;
+    const me = (await api.me()) as { workspace?: { id?: string } | null };
+    const bound = me?.workspace?.id;
+    if (!bound) throw new Error('This token reaches more than one workspace: pass workspaceId.');
+    return bound;
+  }
+
+  server.tool(
+    'room_brief',
+    "Read this workspace's pinned brief: who the room is for and what is true now. Call it first. A workspace-scoped token reads its own workspace; an account-wide token passes workspaceId.",
+    { workspaceId: z.string().optional().describe('The workspace (defaults to the one your token is bound to)') },
+    async ({ workspaceId }) => {
+      try {
+        const workspace = (await api.getWorkspace(await briefWorkspaceId(workspaceId))) as Record<string, unknown>;
+        return asText({
+          workspaceId: workspace['id'],
+          name: workspace['name'],
+          brief: workspace['brief'] ?? null,
+          briefUpdatedAt: workspace['briefUpdatedAt'] ?? null,
+          briefUpdatedBy: workspace['briefUpdatedBy'] ?? null,
+        });
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  server.tool(
+    'set_room_brief',
+    "Replace this workspace's pinned brief (plain text, up to 4,000 characters), or clear it with null. Write the whole brief, not a diff. Needs write scope and an owner or admin role; returns who changed it and when.",
+    {
+      workspaceId: z.string().optional().describe('The workspace (defaults to the one your token is bound to)'),
+      brief: z.string().nullable().describe('The full new brief, or null to clear it'),
+    },
+    async ({ workspaceId, brief }) => {
+      try {
+        return asText(await api.setWorkspaceBrief({ workspaceId: await briefWorkspaceId(workspaceId), brief }));
+      } catch (error) {
+        return asError(error);
+      }
     }
   );
 

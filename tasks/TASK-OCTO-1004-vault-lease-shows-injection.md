@@ -1,8 +1,8 @@
 # TASK-OCTO-1004 — Vault Lease Shows Injection
 
-<!-- continuity:task {"acceptance":["replace this with observable, task-specific acceptance checks"],"depends_on":[],"goal":"Show which auth scheme a vault working key injects, and keep a scheme sent without baseUrl","id":"OCTO-1004","issue_url":"https://github.com/pukujan-lab-2/octo-database/issues/97","next_action":"define scope and observable acceptance checks, then begin bounded work","owner":"Pukujan","priority":"P2","protocol_version":"0.1.0-draft","schema":"project-continuity.task.v1","status":"active","why":"Two agents leased the TinyFish key, got a bearer injection they couldn't see, and asked the owner for the raw key"} -->
+<!-- continuity:task {"acceptance":["replace this with observable, task-specific acceptance checks"],"depends_on":[],"goal":"Show which auth scheme a vault working key injects, and keep a scheme sent without baseUrl","id":"OCTO-1004","issue_url":"https://github.com/pukujan-lab-2/octo-database/issues/97","next_action":"none; merged to main in PR 98 and promoted to production in PR 100","owner":"Pukujan","priority":"P2","protocol_version":"0.1.0-draft","schema":"project-continuity.task.v1","status":"completed","why":"Two agents leased the TinyFish key, got a bearer injection they couldn't see, and asked the owner for the raw key"} -->
 
-- Status: active
+- Status: completed
 - Owner: Pukujan
 - Priority: P2
 - Depends on: none

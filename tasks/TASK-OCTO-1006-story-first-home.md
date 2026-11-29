@@ -74,6 +74,29 @@ Blocked/uncertain:
 Next:
 - Review the Haiku agent's home build against the brand sheet, run the checks and screenshots, then open the PR with Refs #102
 
+### 2026-11-29 22:36:09 UTC — agent:claude-code/c239798d-9507-4860-a263-4d3b61da6496
+
+<!-- continuity:checkpoint {"agent":"agent:claude-code/c239798d-9507-4860-a263-4d3b61da6496","blocked":[],"changed":["none"],"completed":["New signed-out home built, reviewed and pushed in 7b7f5de; PR #108 open with auto-merge armed; receipt posted on #102"],"decisions":["Refs #102, not Closes: feature pages, films and the cost section remain"],"evidence":["frontend typecheck, lint (0 errors), build, lint:imports, 892 unit tests pass; screenshots at 390 and 1440 px show no sideways scroll"],"evidence_class":"observed","next_action":"After #108 merges, build the onboarding deck and move the app to /app with an Open app button, in a new PR on #102","protocol_version":"0.1.0-draft","schema":"project-continuity.checkpoint.v1","task_id":"OCTO-1006","timestamp":"2026-11-29T22:36:09Z"} -->
+<!-- continuity:checkpoint-operation {"payload_sha256":"a75390e42c099fb662acec985ec5857bff546e4ac03a288764131285591822dc","request_id":"cd05cde3b42a451abc6d31460114d9e7","schema":"project-continuity.checkpoint-operation.v1","task_id":"OCTO-1006"} -->
+
+Completed:
+- New signed-out home built, reviewed and pushed in 7b7f5de; PR #108 open with auto-merge armed; receipt posted on #102
+
+Evidence:
+- frontend typecheck, lint (0 errors), build, lint:imports, 892 unit tests pass; screenshots at 390 and 1440 px show no sideways scroll
+
+Decisions:
+- Refs #102, not Closes: feature pages, films and the cost section remain
+
+Changed:
+- none
+
+Blocked/uncertain:
+- none
+
+Next:
+- After #108 merges, build the onboarding deck and move the app to /app with an Open app button, in a new PR on #102
+
 ## Handoff
 
 Read PROJECT → CURRENT → this task → minimum relevant spec. Checkpoint before stopping.

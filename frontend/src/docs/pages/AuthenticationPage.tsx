@@ -6,8 +6,8 @@ const TOKENS = [
     prefix: "octo_live_acc_…",
     name: "Account-wide API key",
     holder: "Agent or script",
-    opens: "Every workspace the principal belongs to. The only key that can create a workspace.",
-    closed: "Cannot open the vault, and cannot mint another key — both need a human session.",
+    opens: "Every workspace the principal belongs to, including provisioning a workspace database.",
+    closed: "Cannot create a workspace, mint another key, or open the vault: all three need a human session. A key listed in OCTO_OWNER_AGENT_KEYS acts as the owner's session and can.",
   },
   {
     prefix: "octo_live_ws_…",
@@ -160,8 +160,9 @@ Authorization: Bearer <a human session>
 
       <Callout title="Session vs key">
         A browser session and an API key are different credentials with different reach. A session
-        can mint keys and create workspaces; a key cannot. When a route says "human session" it
-        means a browser session specifically — sending a key answers 403.
+        can mint keys and create workspaces; a key cannot, unless the server lists it in{" "}
+        <C>OCTO_OWNER_AGENT_KEYS</C> as the owner's own agent. When a route says "human session" it
+        means a browser session specifically — sending any other key answers 403.
       </Callout>
 
       <P>

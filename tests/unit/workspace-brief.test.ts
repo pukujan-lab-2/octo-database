@@ -153,7 +153,9 @@ describe('workspace brief (#107)', () => {
     expect(setBrief).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects a workspace id that is not a UUID', async () => {
-    expect((await call('PATCH', { brief: 'x' }, 'chatgpt')).status).toBe(400);
+  it('leaves a path that is not a workspace id to the other route families', async () => {
+    // GET /api/workspaces/shares is the shares family's route, later in ROUTES.
+    expect((await call('GET', undefined, 'shares')).handled).toBe(false);
+    expect((await call('PATCH', { brief: 'x' }, 'chatgpt')).handled).toBe(false);
   });
 });

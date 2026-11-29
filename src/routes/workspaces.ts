@@ -258,8 +258,13 @@ export async function handleWorkspacesRoutes(
   // Set or clear the brief: PATCH /api/workspaces/:id { brief } (#107)
   // The brief is what an agent reads first on joining the room. Any member reads
   // it; an owner or admin sets it, from the app or with a write-scope key on this
-  // workspace. A key bound to another workspace is refused.
-  if (/^\/api\/workspaces\/[^/]+$/.test(pathname) && (req.method === 'GET' || req.method === 'PATCH')) {
+  // workspace. A key bound to another workspace is refused. Only a UUID segment
+  // is claimed: GET /api/workspaces/shares belongs to the shares family.
+  if (
+    /^\/api\/workspaces\/[^/]+$/.test(pathname) &&
+    UUID_PATTERN.test(pathname.slice('/api/workspaces/'.length)) &&
+    (req.method === 'GET' || req.method === 'PATCH')
+  ) {
     const auth = await authenticateRequest(req);
     if (!auth) {
       sendJson(res, 401, { error: 'UNAUTHENTICATED' });
@@ -272,10 +277,6 @@ export async function handleWorkspacesRoutes(
       return true;
     }
     const workspaceId = pathname.slice('/api/workspaces/'.length);
-    if (!UUID_PATTERN.test(workspaceId)) {
-      sendJson(res, 400, { error: 'BAD_REQUEST: workspaceId must be a valid UUID' });
-      return true;
-    }
     if (!keyWorkspaceMatches(auth, workspaceId)) {
       sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
       return true;

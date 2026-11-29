@@ -14,6 +14,7 @@ import type {
   OpsSummary,
   ShareRow,
   Workspace,
+  WorkspaceBrief,
   WorkspaceDatabaseRow,
 } from "@/lib/types";
 
@@ -68,6 +69,13 @@ export function useWorkspaces(enabled = true) {
     queryKey: ["workspaces"],
     enabled,
     queryFn: () => api.get<Workspace[]>("/api/workspaces"),
+  });
+}
+
+export function useWorkspaceBrief(workspaceId: string) {
+  return useQuery({
+    queryKey: ["workspace-brief", workspaceId],
+    queryFn: () => api.get<WorkspaceBrief>(`/api/workspaces/${workspaceId}`),
   });
 }
 

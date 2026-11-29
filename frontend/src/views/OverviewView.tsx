@@ -5,6 +5,7 @@ import { StatTile } from "@/components/portal/StatTile";
 import { ActivityChart, buildActivitySeries } from "@/components/portal/ActivityChart";
 import { EmptyState, ErrorState } from "@/components/portal/EmptyState";
 import { NewTextFileDialog } from "@/components/portal/NewTextFileDialog";
+import { RoomBriefPanel } from "@/components/portal/RoomBriefPanel";
 import { useFilePicker } from "@/hooks/useFilePicker";
 import { errorMessage } from "@/lib/api";
 import { formatBytes, formatCount, formatRelative } from "@/lib/format";
@@ -78,6 +79,8 @@ export function OverviewView({
           </div>
         </div>
       </section>
+
+      <RoomBriefPanel workspaceId={workspace.id} canEdit={workspace.isOwner || workspace.role === "admin"} />
 
       {data.failedSections.length ? (
         <div className="panel border-warning/45 bg-warning/8 px-5 py-4">

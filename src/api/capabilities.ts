@@ -10,7 +10,7 @@ export type OctoScope = 'read' | 'write' | 'delete' | 'files';
 
 export interface CapabilityDescriptor {
   action: string;
-  method: 'GET' | 'POST' | 'DELETE';
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
   path: string;
   /** Scope required to invoke this action. */
   requiredScope: OctoScope;
@@ -28,6 +28,22 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     path: '/api/workspaces',
     requiredScope: 'read',
     description: 'List workspaces this principal is authorized to use.',
+  },
+  {
+    action: 'workspaces.brief',
+    method: 'GET',
+    path: '/api/workspaces/<id>',
+    requiredScope: 'read',
+    description:
+      "Read a workspace and its pinned brief: who the room is for and what is true now. Read it before acting or advising in the workspace.",
+  },
+  {
+    action: 'workspaces.set_brief',
+    method: 'PATCH',
+    path: '/api/workspaces/<id>',
+    requiredScope: 'write',
+    description:
+      'Set the pinned brief ({ brief }, plain text up to 4,000 characters) or clear it (brief: null). Owner or admin role; a workspace-scoped key only for its own workspace. Returns who changed it and when.',
   },
   {
     action: 'workspaces.create',
@@ -473,7 +489,7 @@ export function capabilitiesForScopes(scopes: string[]): CapabilityDescriptor[] 
 
 /** Workspace role required for the operations exposed by the current inventory. */
 export function minimumRoleForCapability(action: string): 'member' | 'operator' | 'admin' {
-  if (action === 'files.delete' || action === 'rag.delete' || action === 'ux_analytics.enable') return 'admin';
+  if (['files.delete', 'rag.delete', 'ux_analytics.enable', 'workspaces.set_brief'].includes(action)) return 'admin';
   if (
     ['files.upload', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'jobs.enqueue', 'jobs.run', 'epistemic.record', 'graph.project', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
       action

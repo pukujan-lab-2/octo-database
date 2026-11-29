@@ -1,0 +1,79 @@
+# TASK-OCTO-1006 — Story First Home
+
+<!-- continuity:task {"acceptance":["replace this with observable, task-specific acceptance checks"],"depends_on":[],"goal":"The signed-out home leads with Octo's story in obvious.com's look: hero, feature cards, projects built on Octo, events and sign-in","id":"OCTO-1006","issue_url":"https://github.com/pukujan-lab-2/octo-database/issues/102","next_action":"define scope and observable acceptance checks, then begin bounded work","owner":"Pukujan","priority":"P2","protocol_version":"0.1.0-draft","schema":"project-continuity.task.v1","status":"active","why":"The home led with API calls and infrastructure terms, so a newcomer could not tell in a minute what Octo gives a project"} -->
+
+- Status: active
+- Owner: Pukujan
+- Priority: P2
+- Depends on: none
+
+## Goal
+
+The signed-out home leads with Octo's story in obvious.com's look: hero, feature cards, projects built on Octo, events and sign-in
+
+## Why
+
+The home led with API calls and infrastructure terms, so a newcomer could not tell in a minute what Octo gives a project
+
+## Allowed files
+
+- define bounded paths before implementation.
+
+## Human outcome
+
+Describe what becomes easier, safer, clearer, or possible when this task is complete.
+
+## Scope and boundaries
+
+- In scope:
+- Out of scope:
+- Dependencies/uncertainty:
+
+## Acceptance criteria
+
+- [ ] state observable, task-specific outcomes.
+
+## Evidence and sources
+
+Link repository state at a revision and cite external factual claims directly. Record commands and results for claims that need verification.
+
+## Reproduction details (only when needed)
+
+Starting revision, material inputs/configuration, runtime, exact command or prompt, observed result, and limitations.
+
+## Related records
+
+- Required leaf owning issue, parent ancestry and dependencies (or explicitly none):
+- Primary writer / branch / source issue revision / as-of status:
+- Related PR/CI evidence and push receipt (request ID / SHA):
+
+## Checkpoint log
+
+No checkpoints yet.
+
+### 2026-11-29 22:28:59 UTC — agent:claude-code/c239798d-9507-4860-a263-4d3b61da6496
+
+<!-- continuity:checkpoint {"agent":"agent:claude-code/c239798d-9507-4860-a263-4d3b61da6496","blocked":[],"changed":["none"],"completed":["Home copy (content.ts) and the ten photos it uses are committed and pushed in 125144a"],"decisions":["Feature cards name what each part is built on instead of an unverified ship date; Maybe Home and Precedent are not claimed to run on Octo"],"evidence":["git log 125144a on feat/102-story-home"],"evidence_class":"observed","next_action":"Review the Haiku agent's home build against the brand sheet, run the checks and screenshots, then open the PR with Refs #102","protocol_version":"0.1.0-draft","schema":"project-continuity.checkpoint.v1","task_id":"OCTO-1006","timestamp":"2026-11-29T22:28:59Z"} -->
+<!-- continuity:checkpoint-operation {"payload_sha256":"cccd7c56e1016cd4acb9c70e8bd79bf55f220710a21b1fb3998fda3e6b4b516d","request_id":"0da9c7293a5e4ad3a0e6a6cebe741063","schema":"project-continuity.checkpoint-operation.v1","task_id":"OCTO-1006"} -->
+
+Completed:
+- Home copy (content.ts) and the ten photos it uses are committed and pushed in 125144a
+
+Evidence:
+- git log 125144a on feat/102-story-home
+
+Decisions:
+- Feature cards name what each part is built on instead of an unverified ship date; Maybe Home and Precedent are not claimed to run on Octo
+
+Changed:
+- none
+
+Blocked/uncertain:
+- none
+
+Next:
+- Review the Haiku agent's home build against the brand sheet, run the checks and screenshots, then open the PR with Refs #102
+
+## Handoff
+
+Read PROJECT → CURRENT → this task → minimum relevant spec. Checkpoint before stopping.

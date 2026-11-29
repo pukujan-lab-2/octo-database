@@ -58,6 +58,29 @@ Starting revision, material inputs/configuration, runtime, exact command or prom
 
 No checkpoints yet.
 
+### 2026-11-29 22:48:39 UTC — agent:claude-code/feb58e94-0622-47bb-bbef-0354ef13c597
+
+<!-- continuity:checkpoint {"agent":"agent:claude-code/feb58e94-0622-47bb-bbef-0354ef13c597","blocked":[],"changed":["16 files on feat/107-room-brief"],"completed":["Built the room brief: column, GET/PATCH /api/workspaces/<id>, MCP connect line, room_brief and set_room_brief, overview editor, docs, tests; opened PR #109 with auto-merge armed"],"decisions":["New brief column rather than reusing description, which is the one-line create-time summary"],"evidence":["typecheck, lint:imports, npm test (79 files, 905 tests), frontend typecheck and build pass on the PR tree; gates pending on #109"],"evidence_class":"observed","next_action":"After #109 deploys, write the owner's projects-and-rules record into the chatgpt workspace brief","protocol_version":"0.1.0-draft","schema":"project-continuity.checkpoint.v1","task_id":"OCTO-1007","timestamp":"2026-11-29T22:48:39Z"} -->
+<!-- continuity:checkpoint-operation {"payload_sha256":"dfbedb43cd77088c4444dc2753e4976682816d6cb28120da8df8cbcdedb8c672","request_id":"40ffdc8be20040e1a4bc24a896c38064","schema":"project-continuity.checkpoint-operation.v1","task_id":"OCTO-1007"} -->
+
+Completed:
+- Built the room brief: column, GET/PATCH /api/workspaces/<id>, MCP connect line, room_brief and set_room_brief, overview editor, docs, tests; opened PR #109 with auto-merge armed
+
+Evidence:
+- typecheck, lint:imports, npm test (79 files, 905 tests), frontend typecheck and build pass on the PR tree; gates pending on #109
+
+Decisions:
+- New brief column rather than reusing description, which is the one-line create-time summary
+
+Changed:
+- 16 files on feat/107-room-brief
+
+Blocked/uncertain:
+- none
+
+Next:
+- After #109 deploys, write the owner's projects-and-rules record into the chatgpt workspace brief
+
 ## Handoff
 
 Read PROJECT → CURRENT → this task → minimum relevant spec. Checkpoint before stopping.

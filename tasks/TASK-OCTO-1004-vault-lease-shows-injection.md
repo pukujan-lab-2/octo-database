@@ -97,6 +97,29 @@ Blocked/uncertain:
 Next:
 - Merge PR 100 when gates passes, then confirm a lease response on the live server carries proxy.authScheme
 
+### 2026-11-29 18:24:49 UTC — agent:claude-code/48ddf827-14c8-4ce6-b0cf-a23cca8a678c
+
+<!-- continuity:checkpoint {"agent":"agent:claude-code/48ddf827-14c8-4ce6-b0cf-a23cca8a678c","blocked":[],"changed":["none"],"completed":["PR 98 merged to main and PR 100 promoted it to production (production tree equals main at 4cf2f93)"],"decisions":["no new decisions"],"evidence":["gates passed on both PRs; production autodeploy timer polls origin/production every 5 minutes"],"evidence_class":"observed","next_action":"none; the stuck agent can mint a TinyFish key with authScheme x-api-key and authHeader X-API-Key","protocol_version":"0.1.0-draft","schema":"project-continuity.checkpoint.v1","task_id":"OCTO-1004","timestamp":"2026-11-29T18:24:49Z"} -->
+<!-- continuity:checkpoint-operation {"payload_sha256":"a5660d6dd7cb020d405127b543612ba8d8212ec7b2c5116e96daaa049478c313","request_id":"630532cc1caf441496a6e6f61041d5ac","schema":"project-continuity.checkpoint-operation.v1","task_id":"OCTO-1004"} -->
+
+Completed:
+- PR 98 merged to main and PR 100 promoted it to production (production tree equals main at 4cf2f93)
+
+Evidence:
+- gates passed on both PRs; production autodeploy timer polls origin/production every 5 minutes
+
+Decisions:
+- no new decisions
+
+Changed:
+- none
+
+Blocked/uncertain:
+- none
+
+Next:
+- none; the stuck agent can mint a TinyFish key with authScheme x-api-key and authHeader X-API-Key
+
 ## Handoff
 
 Read PROJECT → CURRENT → this task → minimum relevant spec. Checkpoint before stopping.

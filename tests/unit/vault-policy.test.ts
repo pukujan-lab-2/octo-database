@@ -5,6 +5,7 @@ import {
   leaseExpiresAt,
   parseGrantHours,
   parseLeaseDays,
+  parseLeaseRecipe,
   parseUrlKind,
   defaultTargetFromItemUrl,
   parseVaultItem,
@@ -194,5 +195,29 @@ describe('a lease default target from the item url', () => {
     expect(defaultTargetFromItemUrl('ws://localhost:9000')).toBe('ws://localhost:9000');
     expect(defaultTargetFromItemUrl('ftp://files.example.com')).toBeNull();
     expect(defaultTargetFromItemUrl(null)).toBeNull();
+  });
+});
+
+describe('lease-time injection recipe', () => {
+  it('asks for nothing when neither baseUrl nor authScheme is given', () => {
+    expect(parseLeaseRecipe({ label: 'Fish Audio' })).toEqual({ ok: true, value: null });
+  });
+
+  it('keeps authScheme without baseUrl instead of dropping it', () => {
+    expect(parseLeaseRecipe({ label: 'tinyfish_api', authScheme: 'x-api-key', authHeader: 'X-API-Key' })).toEqual({
+      ok: true,
+      value: { baseUrl: null, authScheme: 'x-api-key', authHeader: 'X-API-Key', bodyField: null, basicUsername: null },
+    });
+  });
+
+  it('defaults to bearer when only baseUrl is given', () => {
+    const parsed = parseLeaseRecipe({ baseUrl: 'https://api.vendor.test/v1' });
+    expect(parsed.ok && parsed.value).toMatchObject({ baseUrl: 'https://api.vendor.test/v1', authScheme: 'bearer' });
+  });
+
+  it('refuses a scheme it cannot honour rather than minting a bearer key', () => {
+    expect(parseLeaseRecipe({ authScheme: 'x-api-key' }).ok).toBe(false);
+    expect(parseLeaseRecipe({ authScheme: 'X-API-Key' }).ok).toBe(false);
+    expect(parseLeaseRecipe({ authScheme: 'bearer', baseUrl: 'ftp://a.test' }).ok).toBe(false);
   });
 });

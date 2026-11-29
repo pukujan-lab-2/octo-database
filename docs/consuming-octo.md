@@ -498,6 +498,12 @@ curl -s -X POST https://octo.example/api/vault/open/lease \
 
 `authScheme` defaults to `bearer`; `x-api-key` and `query` also need `authHeader`,
 `basic` can take `basicUsername`, and `body_json` and `path` need `bodyField`.
+`baseUrl` is optional: `{"label": "tinyfish_api", "authScheme": "x-api-key",
+"authHeader": "X-API-Key"}` keeps the item's own target and changes only the scheme.
+
+The scheme is fixed when the key is minted. Headers on a proxy request cannot change
+it. If the vendor answers with a missing-key error, check `proxy.authScheme` in the
+lease response and mint a new key with the scheme the vendor wants.
 
 The response carries the working key and the proxy entry point:
 
@@ -508,7 +514,10 @@ The response carries the working key and the proxy entry point:
   "proxy": {
     "url": "https://octo.example/api/vault/proxy",
     "targetHeader": "x-octo-target",
-    "defaultTarget": "https://api.vendor.example/v1"
+    "defaultTarget": "https://api.vendor.example/v1",
+    "authScheme": "x-api-key",
+    "authHeader": "X-Api-Key",
+    "hint": "To Octo: send this working key as a Bearer token … To the vendor: …"
   },
   "routes": []
 }

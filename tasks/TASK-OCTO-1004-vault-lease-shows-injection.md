@@ -74,6 +74,29 @@ Blocked/uncertain:
 Next:
 - Let gates finish and PR 98 auto-merge, then tell the stuck agent to mint a TinyFish key with authScheme x-api-key and authHeader X-API-Key
 
+### 2026-11-29 18:15:32 UTC — agent:claude-code/48ddf827-14c8-4ce6-b0cf-a23cca8a678c
+
+<!-- continuity:checkpoint {"agent":"agent:claude-code/48ddf827-14c8-4ce6-b0cf-a23cca8a678c","blocked":["PR 100 waits for gates; it merges by hand because production is unprotected"],"changed":["none"],"completed":["PR 98 merged to main; promotion PR 100 (main to production) opened"],"decisions":["no new decisions"],"evidence":["production has no branch protection, so GitHub auto-merge cannot be armed on PR 100; gates is running"],"evidence_class":"observed","next_action":"Merge PR 100 when gates passes, then confirm a lease response on the live server carries proxy.authScheme","protocol_version":"0.1.0-draft","schema":"project-continuity.checkpoint.v1","task_id":"OCTO-1004","timestamp":"2026-11-29T18:15:32Z"} -->
+<!-- continuity:checkpoint-operation {"payload_sha256":"fa4aa36a582630539d14c21f9c0330acc5080de86b9b09d81155181a0b994144","request_id":"8064f988df11446dbb4ae373caca82db","schema":"project-continuity.checkpoint-operation.v1","task_id":"OCTO-1004"} -->
+
+Completed:
+- PR 98 merged to main; promotion PR 100 (main to production) opened
+
+Evidence:
+- production has no branch protection, so GitHub auto-merge cannot be armed on PR 100; gates is running
+
+Decisions:
+- no new decisions
+
+Changed:
+- none
+
+Blocked/uncertain:
+- PR 100 waits for gates; it merges by hand because production is unprotected
+
+Next:
+- Merge PR 100 when gates passes, then confirm a lease response on the live server carries proxy.authScheme
+
 ## Handoff
 
 Read PROJECT → CURRENT → this task → minimum relevant spec. Checkpoint before stopping.

@@ -22,12 +22,13 @@ import {
   parseGrantHours,
   parseLeaseDays,
   parseVaultItem,
+  parseLeaseRecipe,
   parseVaultRoute,
   routeKeySlug,
   STALE_PURGE_MS,
   type VaultItemInput,
   type VaultKind,
-  type VaultRouteInput,
+  type LeaseRecipeInput,
 } from '../lib/vault-policy';
 import { authenticateRequest } from '../server/auth-context';
 import { confirmGate } from '../server/confirm';
@@ -709,42 +710,16 @@ async function openCabinet(req: IncomingMessage, res: ServerResponse, url: URL):
   return true;
 }
 
-type LeaseRouteInput = Pick<
-  VaultRouteInput,
-  'baseUrl' | 'authScheme' | 'authHeader' | 'bodyField' | 'basicUsername'
->;
-
-/**
- * Optional lease-time injection recipe. The caller may name the vendor base URL
- * and scheme it wants the working key to use; the lease stores that recipe and
- * the proxy applies it to whatever upstream the caller names per request.
- */
-function parseLeaseRoute(
-  body: Record<string, unknown>
-): { ok: true; value: LeaseRouteInput | null } | { ok: false; error: string } {
-  const baseUrl = body['baseUrl'];
-  if (baseUrl === undefined || baseUrl === null || baseUrl === '') return { ok: true, value: null };
-  const parsed = parseVaultRoute({
-    name: 'lease route',
-    baseUrl,
-    authScheme: body['authScheme'] ?? 'bearer',
-    authHeader: body['authHeader'],
-    bodyField: body['bodyField'],
-    basicUsername: body['basicUsername'],
-  });
-  if (!parsed.ok) return parsed;
-  return { ok: true, value: parsed.value };
-}
-
 /**
  * The injection recipe a working key carries. It is copied onto the lease, so
  * the key is a free-form credential: the caller names any upstream per request
  * and Octo only needs to know how to place the secret. A lease-time recipe
  * wins, then an existing dashboard route, then the item's own url (bearer).
+ * A lease-time scheme with no baseUrl keeps the route's or item's target.
  */
 function leaseRecipe(
   item: VaultItemRow,
-  supplied: LeaseRouteInput | null,
+  supplied: LeaseRecipeInput | null,
   routes: VaultRouteRow[]
 ): {
   baseUrl: string | null;
@@ -755,7 +730,7 @@ function leaseRecipe(
 } {
   if (supplied) {
     return {
-      baseUrl: supplied.baseUrl,
+      baseUrl: supplied.baseUrl ?? routes[0]?.baseUrl ?? defaultTargetFromItemUrl(item.url),
       authScheme: supplied.authScheme,
       authHeader: supplied.authHeader ?? null,
       bodyField: supplied.bodyField ?? null,
@@ -782,6 +757,24 @@ function leaseRecipe(
 }
 
 /**
+ * Agents read "send it as a Bearer token" as the upstream scheme, so the hint
+ * keeps the two hops apart and says how to change the upstream one.
+ */
+function proxyHint(authScheme: string, authHeader: string | null): string {
+  const upstream =
+    authScheme === 'x-api-key' || authScheme === 'query'
+      ? `${authScheme} (${authHeader ?? 'no header set'})`
+      : authScheme;
+  return (
+    'To Octo: send this working key as a Bearer token and the vendor URL in x-octo-target. ' +
+    `To the vendor: Octo injects the stored secret with authScheme ${upstream}. ` +
+    'Request headers cannot change that. If the vendor wants another scheme, mint a new key with ' +
+    'authScheme and authHeader, e.g. {"authScheme":"x-api-key","authHeader":"X-API-Key"}. ' +
+    'Any http(s) target works; defaultTarget is used when the target is a path suffix.'
+  );
+}
+
+/**
  * Exchanges a grant for one working key scoped to one stored item. The key is
  * shown once; Octo keeps only its hash. Each mint is a separate key, so every
  * consumer of the same (grant, item) can hold its own.
@@ -799,7 +792,7 @@ async function mintLease(req: IncomingMessage, res: ServerResponse, url: URL): P
     sendJson(res, 400, { error: days.error });
     return true;
   }
-  const supplied = parseLeaseRoute(body);
+  const supplied = parseLeaseRecipe(body);
   if (!supplied.ok) {
     sendJson(res, 400, { error: supplied.error });
     return true;
@@ -855,9 +848,9 @@ async function mintLease(req: IncomingMessage, res: ServerResponse, url: URL): P
       url: `${origin}/api/vault/proxy`,
       targetHeader: 'x-octo-target',
       defaultTarget: recipe.baseUrl,
-      hint:
-        'Send the working key as a Bearer token and the vendor URL in x-octo-target. ' +
-        'Any http(s) target works; defaultTarget is used when the target is a path suffix.',
+      authScheme: recipe.authScheme,
+      authHeader: recipe.authHeader,
+      hint: proxyHint(recipe.authScheme, recipe.authHeader),
     },
     routes: routes.map((route) => relayRoute(origin, route)),
   });

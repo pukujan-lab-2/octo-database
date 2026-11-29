@@ -244,6 +244,30 @@ export function parseVaultRoute(
     return { ok: false, error: 'ROUTE_INVALID: baseUrl must start with http://, https://, ws:// or wss://.' };
   }
 
+  const auth = parseRouteAuth(body);
+  if (!auth.ok) return auth;
+
+  const routeKey = optionalText(body['routeKey'], 64, 'routeKey');
+  if (!routeKey.ok) return routeKey;
+  if (routeKey.value && !/^[a-z0-9][a-z0-9-]*$/.test(routeKey.value)) {
+    return { ok: false, error: 'ROUTE_INVALID: routeKey must be lowercase letters, digits, and dashes.' };
+  }
+
+  return {
+    ok: true,
+    value: {
+      routeKey: routeKey.value,
+      name: name.value,
+      baseUrl: baseUrl.value,
+      ...auth.value,
+    },
+  };
+}
+
+type RouteAuth = Pick<VaultRouteInput, 'authScheme' | 'authHeader' | 'bodyField' | 'basicUsername'>;
+
+/** How a route places the secret: the scheme plus the one extra field it needs. */
+function parseRouteAuth(body: Record<string, unknown>): { ok: true; value: RouteAuth } | { ok: false; error: string } {
   const schemeRaw = body['authScheme'];
   if (typeof schemeRaw !== 'string' || !ROUTE_AUTH_SCHEMES.includes(schemeRaw as RouteAuthScheme)) {
     return { ok: false, error: 'ROUTE_INVALID: authScheme must be bearer, token, x-api-key, basic, query, body_json, or path.' };
@@ -269,25 +293,42 @@ export function parseVaultRoute(
       error: `ROUTE_INVALID: ${authScheme} needs bodyField — the JSON leaf or path segment that holds the key.`,
     };
   }
-
-  const routeKey = optionalText(body['routeKey'], 64, 'routeKey');
-  if (!routeKey.ok) return routeKey;
-  if (routeKey.value && !/^[a-z0-9][a-z0-9-]*$/.test(routeKey.value)) {
-    return { ok: false, error: 'ROUTE_INVALID: routeKey must be lowercase letters, digits, and dashes.' };
-  }
-
   return {
     ok: true,
     value: {
-      routeKey: routeKey.value,
-      name: name.value,
-      baseUrl: baseUrl.value,
       authScheme,
       authHeader: authHeader.value,
       bodyField: bodyField.value,
       basicUsername: basicUsername.value,
     },
   };
+}
+
+export type LeaseRecipeInput = RouteAuth & { baseUrl: string | null };
+
+/**
+ * The injection recipe a caller may name when it mints a working key. Either
+ * `baseUrl` or `authScheme` asks for one; `authScheme` alone keeps the item's
+ * default target. Neither means "use the item's route or url" (null).
+ */
+export function parseLeaseRecipe(
+  body: Record<string, unknown>
+): { ok: true; value: LeaseRecipeInput | null } | { ok: false; error: string } {
+  const present = (value: unknown) => value !== undefined && value !== null && value !== '';
+  if (!present(body['baseUrl']) && !present(body['authScheme'])) return { ok: true, value: null };
+
+  let baseUrl: string | null = null;
+  if (present(body['baseUrl'])) {
+    const parsed = optionalText(body['baseUrl'], FIELD_MAX, 'baseUrl');
+    if (!parsed.ok) return parsed;
+    if (!parsed.value || !/^(https?|wss?):\/\//i.test(parsed.value)) {
+      return { ok: false, error: 'ROUTE_INVALID: baseUrl must start with http://, https://, ws:// or wss://.' };
+    }
+    baseUrl = parsed.value;
+  }
+  const auth = parseRouteAuth({ ...body, authScheme: present(body['authScheme']) ? body['authScheme'] : 'bearer' });
+  if (!auth.ok) return auth;
+  return { ok: true, value: { baseUrl, ...auth.value } };
 }
 
 /** `Vendor EU edge` -> `vendor-eu-edge`; the caller appends a suffix for uniqueness. */

@@ -516,7 +516,7 @@ describe('Octo MCP tool surface', () => {
     for (const topic of list.topics) expect(described).toContain(topic);
     expect(list.topics).toEqual(expect.arrayContaining(['traces', 'vault']));
     const vault = JSON.parse(textOf(await client.callTool({ name: 'guide', arguments: { topic: 'vault' } })));
-    for (const part of ['octo_live_', 'octo_vault_', 'octo_tmp_', '/api/vault/open/lease', '/api/vault/proxy', 'x-octo-target', "Octo's own API"]) {
+    for (const part of ['octo_live_', 'octo_vault_', 'octo_tmp_', '/api/vault/open/lease', '/api/vault/proxy', 'x-octo-target', "Octo's own API", 'authScheme']) {
       expect(vault.guide).toContain(part);
     }
   });

@@ -42,6 +42,7 @@ infrastructure replaceable.
 | Capability | What it does |
 |---|---|
 | **Workspaces and identity** | Google OAuth or guest sign-in, principals, roles (`member`/`operator`/`admin`), per-workspace membership, RLS-backed isolation |
+| **Members** | The owner or an admin adds, changes, or removes a workspace member by Google email; an addition for someone who has not signed in yet waits for their first Google sign-in |
 | **Provisioned databases** | Each workspace gets its own PostgreSQL database and scoped role at creation; reach it by connection string (returned once) or the SQL surface |
 | **SQL surface** | `POST /api/workspaces/<id>/query` runs SQL with just an API key — no host, port, or connection string |
 | **Files** | Upload, list, download, delete, thumbnails, and short-lived signed URLs, backed by R2 |
@@ -52,11 +53,13 @@ infrastructure replaceable.
 | **Retrieval** | Ingest documents, chunk and embed them locally, then query by similarity |
 | **Epistemic ledger** | Bitemporal claims, beliefs, and evidence with as-of queries; a correction is a new row, never a rewrite |
 | **Graph** | Rebuildable FalkorDB projection of the ledger, with health reporting and read-only Cypher queries |
+| **Traces and evals** | Agents send OTLP/HTTP traces and eval scores with their Octo key; Octo forwards them to one self-hosted Phoenix, a project per workspace, and serves each workspace's own traces, datasets, and experiments back |
+| **UX analytics** | A self-hosted Umami website per workspace for clicks, session replays, and heatmaps, with members added to its team |
 | **Jobs and operations** | Background job queue plus classified operational failure events and summaries |
-| **Credential vault** | Store credentials, mint leases, and relay working keys to vendor APIs without handing plaintext to an agent |
+| **Credential vault** | Store credentials, mint leases, and relay working keys to vendor APIs over HTTP or WebSocket without handing plaintext to an agent; the auth scheme (`bearer`, `token`, `x-api-key`, `basic`, `query`, `body_json`, `path`) is fixed when the lease is minted and shown as `proxy.authScheme` |
 | **API keys** | Account-wide or workspace-scoped keys over four real scopes, named key classes, MFA step-up, and a human confirmation gate on creation |
-| **MCP server** | 29 tools over Streamable HTTP at `/mcp`, with OAuth 2.1 authorization for hosted clients |
-| **Control dashboard** | Overview, files, gallery, analytics, operations, access, and vault views, with switchable design systems |
+| **MCP server** | 43 tools over Streamable HTTP at `/mcp`, with OAuth 2.1 authorization for hosted clients |
+| **Control dashboard** | Overview, files, gallery, analytics, operations, access, vault, and services views, with switchable design systems |
 
 Capability discovery is live: `GET /api/capabilities` returns the actions,
 methods, paths, and required scopes available to the calling credential, minus
@@ -73,8 +76,8 @@ anything its provider configuration cannot serve.
 | **SQL** | `POST /api/workspaces/<id>/query`, or a direct Postgres connection from the provisioning call |
 | **Web UI** | The dashboard served at the site root |
 
-The API and the MCP server expose the same capabilities; the UI is a client of
-the API.
+The MCP server covers most of the API; the vault, members, shares, and gallery
+have no MCP tools. The UI is a client of the API.
 
 ---
 
@@ -82,11 +85,13 @@ the API.
 
 Octo runs as Docker Compose: a Caddy frontend, a Node API, PostgreSQL with
 pgvector, and FalkorDB, with an optional Cloudflare Tunnel connector. The live
-instance runs on macOS under launchd agents that poll `origin/production` and
-deploy on change, with scheduled database and file backups.
+instance runs on the `octo-vps` server, where the overlay
+`deploy/gravebuster/docker-compose.vps.yml` adds Phoenix and an Ollama embedder
+that sleep when idle. A Komodo action deploys it and timers back up the
+databases; both are kept in pukujan-lab-2/server-management `vps/services.toml`.
 
 - Deployment and promotion runbook: **[docs/self-hosting.md](docs/self-hosting.md)**
-  (the Compose topology and promotion flow; host-specific scripts live in `deploy/mac/`)
+  (the Compose topology and promotion flow; scripts for a macOS host live in `deploy/mac/`)
 - Architecture and enforced repository shape: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 - Consuming Octo from a project: **[docs/consuming-octo.md](docs/consuming-octo.md)**
 

@@ -97,6 +97,29 @@ Blocked/uncertain:
 Next:
 - After #108 merges, build the onboarding deck and move the app to /app with an Open app button, in a new PR on #102
 
+### 2026-11-30 06:29:18 UTC — agent:claude-code/bf9c4415-3445-423c-a23e-a9c2ae721a3a
+
+<!-- continuity:checkpoint {"agent":"agent:claude-code/bf9c4415-3445-423c-a23e-a9c2ae721a3a","blocked":[],"changed":["none"],"completed":["The Octo app now lives at /app; / stays the story home with Open app buttons; sign-in redirects land on /app; e2e opens /app"],"decisions":["Owner settled routes on 2026-11-30: Octo's marketing home moves to the command center at /, app at /app; Owlswift and Design Bakery pages live in their own repos"],"evidence":["typecheck, frontend lint (0 errors), lint:imports clean, 905 unit tests pass, build passes; checked / and /app in the browser and the /#token handoff to /app"],"next_action":"After this PR merges and the command center serves Octo's home at /, remove the home from octo-database so / sends self-hosters to /app","protocol_version":"0.1.0-draft","schema":"project-continuity.checkpoint.v1","task_id":"OCTO-1006","timestamp":"2026-11-30T06:29:18Z"} -->
+<!-- continuity:checkpoint-operation {"payload_sha256":"78cfa505eca7ef444296c852e556409477459a6441e495fa098cbc5c4fb0712a","request_id":"2ef1ae812c184b3193b3b4a28611a426","schema":"project-continuity.checkpoint-operation.v1","task_id":"OCTO-1006"} -->
+
+Completed:
+- The Octo app now lives at /app; / stays the story home with Open app buttons; sign-in redirects land on /app; e2e opens /app
+
+Evidence:
+- typecheck, frontend lint (0 errors), lint:imports clean, 905 unit tests pass, build passes; checked / and /app in the browser and the /#token handoff to /app
+
+Decisions:
+- Owner settled routes on 2026-11-30: Octo's marketing home moves to the command center at /, app at /app; Owlswift and Design Bakery pages live in their own repos
+
+Changed:
+- none
+
+Blocked/uncertain:
+- none
+
+Next:
+- After this PR merges and the command center serves Octo's home at /, remove the home from octo-database so / sends self-hosters to /app
+
 ## Handoff
 
 Read PROJECT → CURRENT → this task → minimum relevant spec. Checkpoint before stopping.

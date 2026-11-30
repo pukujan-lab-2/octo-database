@@ -182,7 +182,7 @@ describe('Server OAuth & Me HTTP Routes', () => {
     const res = await fetch(`${baseUrl}/api/auth/google/callback`, { redirect: 'manual' });
     expect(res.status).toBe(302);
     const location = res.headers.get('location');
-    expect(location).toBe('https://octodb.design-bakery.com/#auth_error=MISSING_CODE');
+    expect(location).toBe('https://octodb.design-bakery.com/app#auth_error=MISSING_CODE');
   });
 
   it('GET /api/auth/google/callback redirects with #auth_error when error param is returned', async () => {
@@ -191,7 +191,7 @@ describe('Server OAuth & Me HTTP Routes', () => {
     const res = await fetch(`${baseUrl}/api/auth/google/callback?error=access_denied`, { redirect: 'manual' });
     expect(res.status).toBe(302);
     const location = res.headers.get('location');
-    expect(location).toBe('https://octodb.design-bakery.com/#auth_error=access_denied');
+    expect(location).toBe('https://octodb.design-bakery.com/app#auth_error=access_denied');
   });
 
   it('GET /api/nonexistent returns 404 JSON and does not trigger SPA fallback', async () => {

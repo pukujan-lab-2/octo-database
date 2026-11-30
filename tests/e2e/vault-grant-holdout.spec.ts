@@ -134,7 +134,7 @@ test.describe('vault grant holdout', () => {
     const refused = await request.get('/api/vault/items', { headers: bearer(liveKey) });
     expect(refused.status()).toBe(403);
 
-    await page.goto('/');
+    await page.goto('/app');
     await page.getByTestId('login-guest').click();
     await expect(page.getByTestId('view-vault').or(page.getByTestId('app-nav'))).toBeVisible();
     await page.getByRole('button', { name: 'Keys', exact: true }).click();

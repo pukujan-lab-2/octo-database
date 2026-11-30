@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { typeConfirmCode } from './confirm-secret';
 
 test('edits one key allowance without minting a new secret', async ({ page }) => {
-  await page.goto('/');
+  await page.goto('/app');
   await page.getByRole('button', { name: 'Continue as Guest' }).click();
   await page.getByRole('button', { name: 'Access', exact: true }).click();
 

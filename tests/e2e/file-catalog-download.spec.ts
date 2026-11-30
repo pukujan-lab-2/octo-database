@@ -11,7 +11,7 @@ test('uploads an arbitrary file and downloads identical bytes from the catalog',
   writeFileSync(sourcePath, sourceBytes);
 
   try {
-    await page.goto('/');
+    await page.goto('/app');
     await page.getByText('Continue as Guest').click();
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
 

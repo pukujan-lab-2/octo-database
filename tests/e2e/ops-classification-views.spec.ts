@@ -284,7 +284,7 @@ test.describe('Ops summary route (slice O3)', () => {
  */
 test.describe('Ops failure panel (slice O5)', () => {
   test('renders the classified failures the summary route returns', async ({ page, request }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
 

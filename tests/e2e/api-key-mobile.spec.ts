@@ -4,7 +4,7 @@ import { typeConfirmCode } from './confirm-secret';
 test('keeps API key creation and the new secret on a phone screen', async ({ page }) => {
   const viewport = { width: 390, height: 700 };
   await page.setViewportSize(viewport);
-  await page.goto('/');
+  await page.goto('/app');
   await page.getByRole('button', { name: 'Continue as Guest' }).click();
   await page.getByRole('button', { name: 'Access', exact: true }).click();
 

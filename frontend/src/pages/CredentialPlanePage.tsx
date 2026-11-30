@@ -34,7 +34,7 @@ export function CredentialPlanePage() {
     <div className="min-h-dvh bg-background text-foreground">
       <header className="border-b border-border">
         <div className="mx-auto flex w-full max-w-6xl items-center justify-between gap-4 px-5 py-4 sm:px-8">
-          <Link to="/" className="group flex items-center gap-2.5">
+          <Link to="/app" className="group flex items-center gap-2.5">
             <Hexagon className="h-5 w-5 text-foreground" strokeWidth={1.5} />
             <span className="font-display text-sm font-semibold uppercase tracking-[0.16em]">
               Octo

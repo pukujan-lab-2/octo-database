@@ -165,7 +165,7 @@ test.describe('MFA step-up for deletion', () => {
 
 /** Logs in as a guest and settles the initial workspace load. */
 async function enterGuest(page: Page): Promise<void> {
-  await page.goto('/');
+  await page.goto('/app');
   await page.click('text=Continue as Guest');
   await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
   await page.waitForLoadState('networkidle');

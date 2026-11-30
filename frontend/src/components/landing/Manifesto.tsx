@@ -129,7 +129,7 @@ export function Manifesto() {
           </p>
           <div className="mt-8 flex flex-col items-center gap-4">
             <Button asChild size="lg">
-              <a href="#sign-in">Deploy your first isolated workspace</a>
+              <a href="/app">Deploy your first isolated workspace</a>
             </Button>
             <a
               href={ARCHITECTURE_URL}

@@ -26,7 +26,7 @@ async function makePng(path: string, rgb: { r: number; g: number; b: number }): 
 
 test.describe('Workspace Gallery', () => {
   test('grid loads thumbnail derivatives while the lightbox loads the original', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
 
@@ -81,7 +81,7 @@ test.describe('Workspace Gallery', () => {
   });
 
   test('media routes reject unsigned and tampered requests', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
 

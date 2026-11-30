@@ -10,7 +10,7 @@ import { expect, test } from '@playwright/test';
 
 test.describe('Agent tokens', () => {
   test('read-only agent token is scoped, attributable, and revocable', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
 
@@ -103,7 +103,7 @@ test.describe('Agent tokens', () => {
   });
 
   test('unknown scopes are rejected at mint time', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
 

@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { typeConfirmCode } from './confirm-secret';
 
 async function openCabinet(page: Page): Promise<void> {
-  await page.goto('/');
+  await page.goto('/app');
   await page.getByTestId('login-guest').click();
   await expect(page.getByTestId('app-nav')).toBeVisible();
   await page.getByRole('button', { name: 'Keys', exact: true }).click();

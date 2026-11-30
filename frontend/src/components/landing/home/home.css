@@ -393,9 +393,6 @@
   font-weight: 600;
 }
 
-/* get started */
-.octo-home .signin { max-width: 520px; }
-
 /* footer */
 .octo-home .foot {
   padding: 72px 0 40px;
@@ -461,13 +458,3 @@
   .octo-home .card { transform: none !important; opacity: 1 !important; }
 }
 
-/* The sign-in card keeps its markup; only its theme tokens switch to ink and bone. */
-.octo-home .signin {
-  --background: 0 0% 4%;
-  --card: 0 0% 8%;
-  --border: 0 0% 18%;
-  --input: 0 0% 22%;
-  --primary: 45 10% 93%;
-  --primary-foreground: 0 0% 4%;
-  --ring: 45 10% 93%;
-}

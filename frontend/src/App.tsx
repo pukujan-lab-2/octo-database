@@ -8,6 +8,7 @@ import NotFound from "./pages/NotFound";
 import { DocsPage } from "./pages/DocsPage";
 import { CredentialPlanePage } from "./pages/CredentialPlanePage";
 import { HowItWorksPage } from "./pages/HowItWorksPage";
+import { HomeRoute } from "./pages/HomeRoute";
 import { PublicShareViewer } from "./views/PublicShareViewer";
 import { useTheme } from "./hooks/useTheme";
 import { ThemeControls } from "./components/portal/ThemeControls";
@@ -47,7 +48,8 @@ const App = () => (
       <Sonner position="bottom-right" />
       <BrowserRouter>
         <Routes>
-          <Route path="/" element={<Index />} />
+          <Route path="/" element={<HomeRoute />} />
+          <Route path="/app" element={<Index />} />
           <Route path="/docs" element={<DocsPage />} />
           <Route path="/docs/:slug" element={<DocsPage />} />
           <Route path="/credential-plane" element={<CredentialPlanePage />} />

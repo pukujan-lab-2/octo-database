@@ -331,8 +331,8 @@ test.describe('OAuth 2.1 authorization for /mcp', () => {
     // The bounce target arrives in the URL hash, so a crafted link must not be
     // able to turn the dashboard into an open redirect for a signed-in visitor.
     await page.addInitScript((token) => localStorage.setItem('octo_token', token), guest.sessionToken);
-    await page.goto('/#oauth_return=' + encodeURIComponent('https://evil.example/oauth/authorize'));
-    await expect(page).toHaveURL(/localhost:3000\/$/);
+    await page.goto('/app#oauth_return=' + encodeURIComponent('https://evil.example/oauth/authorize'));
+    await expect(page).toHaveURL(/localhost:3000\/app$/);
     // The workspace name is the shell's h1 and the overview's h2, so match the first.
     await expect(page.getByRole('heading', { name: 'Personal (Guest)' }).first()).toBeVisible();
   });

@@ -1,7 +1,5 @@
 import { Fragment, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
-import { SignInCard } from "@/components/portal/SignInCard";
-import type { Health } from "@/lib/types";
 import {
   EVENTS_POSTER,
   FEATURES,
@@ -15,15 +13,8 @@ import {
   STATEMENT,
   UPCOMING_EVENTS,
 } from "./content";
+import type { Health } from "@/lib/types";
 import "./home.css";
-
-type HomePageProps = {
-  health: Health | undefined;
-  healthPending: boolean;
-  notice: string | null;
-  signingIn: boolean;
-  onGuest: (input: { displayName?: string; turnstileToken?: string }) => Promise<boolean>;
-};
 
 const REDUCE_QUERY = "(prefers-reduced-motion: reduce)";
 
@@ -145,7 +136,7 @@ function CoverFlow({ reduce }: { reduce: boolean }) {
   );
 }
 
-export function HomePage({ health, healthPending, notice, signingIn, onGuest }: HomePageProps) {
+export function HomePage({ health }: { health: Health | undefined }) {
   const reduce = usePrefersReducedMotion();
 
   return (
@@ -162,9 +153,9 @@ export function HomePage({ health, healthPending, notice, signingIn, onGuest }: 
             <a href="#events">Events</a>
             <Link to="/docs">Docs</Link>
           </div>
-          <a className="pill bone" href="#sign-in">
-            Try Octo
-          </a>
+          <Link className="pill bone" to="/app">
+            Open app
+          </Link>
         </nav>
         <div className="copy">
           <p className="kick">
@@ -173,9 +164,9 @@ export function HomePage({ health, healthPending, notice, signingIn, onGuest }: 
           <h1 className="sr-only">{HERO_LINES[0]}</h1>
           <RotatingHeadline lines={HERO_LINES} reduce={reduce} />
           <div className="cta">
-            <a className="pill bone" href="#sign-in">
-              Try Octo
-            </a>
+            <Link className="pill bone" to="/app">
+              Open app
+            </Link>
             <Link className="pill line" to="/docs">
               Read the docs
             </Link>
@@ -287,22 +278,17 @@ export function HomePage({ health, healthPending, notice, signingIn, onGuest }: 
         </div>
       </section>
 
-      <section id="sign-in" className="sec">
+      <section id="get-started" className="sec">
         <div className="wrap">
           <div className="head">
             <p className="split">
               Get <b>STARTED</b>
             </p>
           </div>
-          <div className="dark signin">
-            <SignInCard
-              health={health}
-              healthPending={healthPending}
-              notice={notice}
-              signingIn={signingIn}
-              onGuest={onGuest}
-              isDark={true}
-            />
+          <div className="cta">
+            <Link className="pill bone" to="/app">
+              Open app
+            </Link>
           </div>
         </div>
       </section>

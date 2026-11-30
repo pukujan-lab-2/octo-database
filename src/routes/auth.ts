@@ -56,7 +56,7 @@ export async function handleAuthRoutes(
         errorParam,
         url.searchParams.get('error_description') ?? ''
       );
-      res.writeHead(302, { Location: `${origin}/#auth_error=${encodeURIComponent(errorParam)}` });
+      res.writeHead(302, { Location: `${origin}/app#auth_error=${encodeURIComponent(errorParam)}` });
       res.end();
       return true;
     }
@@ -68,13 +68,13 @@ export async function handleAuthRoutes(
         .map((pair) => pair.split('=')[0])
         .filter(Boolean);
       console.warn('Google auth callback arrived without a code; query keys:', queryKeys);
-      res.writeHead(302, { Location: `${origin}/#auth_error=MISSING_CODE` });
+      res.writeHead(302, { Location: `${origin}/app#auth_error=MISSING_CODE` });
       res.end();
       return true;
     }
     const { clientId, clientSecret } = getGoogleClientCredentials();
     if (!clientId || !clientSecret) {
-      res.writeHead(302, { Location: `${origin}/#auth_error=GOOGLE_AUTH_NOT_CONFIGURED` });
+      res.writeHead(302, { Location: `${origin}/app#auth_error=GOOGLE_AUTH_NOT_CONFIGURED` });
       res.end();
       return true;
     }
@@ -95,7 +95,7 @@ export async function handleAuthRoutes(
       if (!tokenResponse.ok) {
         const errText = await tokenResponse.text();
         console.error('Google token exchange failed:', tokenResponse.status, errText);
-        res.writeHead(302, { Location: `${origin}/#auth_error=TOKEN_EXCHANGE_FAILED` });
+        res.writeHead(302, { Location: `${origin}/app#auth_error=TOKEN_EXCHANGE_FAILED` });
         res.end();
         return true;
       }
@@ -145,7 +145,7 @@ export async function handleAuthRoutes(
 
       if (!sub || !email) {
         console.warn('Google profile incomplete:', { hasSub: Boolean(sub), hasEmail: Boolean(email) });
-        res.writeHead(302, { Location: `${origin}/#auth_error=MISSING_PROFILE` });
+        res.writeHead(302, { Location: `${origin}/app#auth_error=MISSING_PROFILE` });
         res.end();
         return true;
       }
@@ -180,12 +180,12 @@ export async function handleAuthRoutes(
         provisionedWorkspace: workspaces.length === 0,
         joinedWorkspaces: joined.length,
       });
-      res.writeHead(302, { Location: `${origin}/#token=${signSessionToken(principal.id)}` });
+      res.writeHead(302, { Location: `${origin}/app#token=${signSessionToken(principal.id)}` });
       res.end();
       return true;
     } catch (err) {
       console.error('Google auth callback error:', err);
-      res.writeHead(302, { Location: `${origin}/#auth_error=INTERNAL_ERROR` });
+      res.writeHead(302, { Location: `${origin}/app#auth_error=INTERNAL_ERROR` });
       res.end();
       return true;
     }

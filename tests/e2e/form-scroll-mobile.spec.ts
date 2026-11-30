@@ -4,7 +4,7 @@ test.use({ viewport: { width: 390, height: 640 }, hasTouch: true });
 
 test('a phone can swipe a tall form inside the dialog', async ({ page }) => {
   const viewportHeight = 640;
-  await page.goto('/');
+  await page.goto('/app');
   await page.getByRole('button', { name: 'Continue as Guest' }).click();
   await page.getByRole('button', { name: /new workspace/i }).first().click();
 

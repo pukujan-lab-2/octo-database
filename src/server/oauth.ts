@@ -397,7 +397,7 @@ async function handleAuthorizeGet(req: IncomingMessage, res: ServerResponse, url
   if (!principalId) {
     // Not signed in: bounce through Octo's own login and come straight back.
     const returnTo = `${origin}/oauth/authorize?${url.searchParams.toString()}`;
-    res.writeHead(302, { Location: `${origin}/#oauth_return=${encodeURIComponent(returnTo)}` });
+    res.writeHead(302, { Location: `${origin}/app#oauth_return=${encodeURIComponent(returnTo)}` });
     res.end();
     return;
   }

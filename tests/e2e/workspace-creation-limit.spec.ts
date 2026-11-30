@@ -68,7 +68,7 @@ test.describe('Workspace creation daily limit', () => {
   });
 
   test('the refusal is shown in the create modal', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
     // Guest login kicks off an async workspace load that re-renders the whole

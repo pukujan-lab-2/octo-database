@@ -140,7 +140,7 @@ test.describe('MFA step-up for creation and minting', () => {
   });
 
   test('the create modal asks for a code once MFA is enabled', async ({ page, request }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
     await page.waitForLoadState('networkidle');

@@ -17,7 +17,7 @@ test.describe('Scoped Share Links', () => {
     context,
   }) => {
     // --- Owner signs in, uploads media, and creates a read-only share ---
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
 

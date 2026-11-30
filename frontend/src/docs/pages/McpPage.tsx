@@ -149,8 +149,8 @@ This project's durable data lives in Octo, not in a database you run. Do not pro
 scaffold, or recommend a self-hosted Postgres (or any other datastore) for this project —
 not for "independence", and not co-located on the Octo host.
 
-**Your key is minted by a human, once.** An API key can never create a workspace or mint a
-key. If you have no OCTO_API_KEY in the project .env, stop and ask the human to create the
+**Your key is minted by a human, once.** Your API key can't create a workspace or mint a
+key; both need a person's session. If you have no OCTO_API_KEY in the project .env, stop and ask the human to create the
 workspace and mint a workspace-scoped key in the Octo dashboard — do not stand up your own
 database to work around it.
 

@@ -18,7 +18,7 @@ test.describe('Workspace-scoped key pinning', () => {
   test('a key bound to one workspace is refused on another across shares, jobs, and RAG', async ({
     page,
   }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
 

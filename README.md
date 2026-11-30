@@ -1,9 +1,11 @@
 # Octo
 
-Octo is a self-hosted workspace data platform. One server gives every project,
-person, and agent a workspace with its own database, files, analytics, retrieval,
-graph, and credentials — reached through one capability API instead of rebuilt
-plumbing.
+Octo is the data layer for your projects, built for AI agents first. Every
+project gets a workspace with its own Postgres database, plus document search,
+memory, analytics, traces, files, and a vault, all reached with one Octo key. An
+agent sets the project up over MCP and the HTTP API: it creates the tables,
+ingests the documents, and sends its traces, and it never needs a database
+password or a cloud credential to do it.
 
 ![Octo Control Plane](docs/assets/octo-hero-banner.png)
 
@@ -11,29 +13,46 @@ plumbing.
 
 ## Why this exists
 
-Personal files, family media, work projects, research systems, and AI agents end
-up scattered across local disks and unrelated services. Octo gives them one
-durable identity and workspace boundary while keeping the underlying
-infrastructure replaceable.
+Start a project with a coding agent and it reaches for the same pile every
+time: a Postgres container, a bucket for uploads, a vector store, somewhere to
+send traces, and a `.env` full of vendor keys. **Every project rebuilds that
+plumbing**, and every copy is one more thing to back up and secure. In November
+2026 a Study OS agent planned a new R2 bucket for lesson media because it
+didn't know Octo already stored files
+([docs/consuming-octo.md](docs/consuming-octo.md) tells the story).
 
-- **PostgreSQL + pgvector** — canonical metadata, workspace membership, optional
-  vector search, and fail-closed Row-Level Security.
-- **A database per workspace** — provisioned at creation and owned by its own
-  scoped role, reachable with an Octo key and no connection string.
-- **Cloudflare R2** — hot object storage, plus a public bucket for published files.
-- **Google Drive** — cold archival tier for files that leave active storage.
-- **FalkorDB** — an optional, rebuildable graph projection over the epistemic ledger.
-- **DuckDB + Parquet** — immutable dataset versions and named analytical queries.
-- **One Platform API and scoped agent keys** — users and autonomous agents work
-  with logical IDs and workspace machine tokens. Master database and cloud
+Octo keeps that plumbing in one place. A project gets a workspace, and the
+workspace holds what the project and its agents need:
+
+- **Its own Postgres database**: provisioned with the workspace and owned by its
+  own role. Run SQL with an Octo key and no connection string, or connect with
+  any Postgres client. pgvector is enabled.
+- **Search and memory**: ingest documents and query them by similarity, and
+  record claims, beliefs, and evidence in a ledger that keeps every correction.
+  An optional FalkorDB graph is rebuilt from the ledger.
+- **Analytics**: immutable Parquet dataset versions and named DuckDB queries.
+- **Traces and evals**: agents send OpenTelemetry traces with their Octo key, and
+  each workspace gets its own Phoenix project.
+- **A vault**: store vendor keys once; agents call vendor APIs through a relay
+  without seeing the secret.
+- **Files**: upload, publish, share, and archive, on Cloudflare R2 with Google
+  Drive as the cold tier.
+- **One API for people and agents**: HTTP, MCP, and SQL go through the same
+  authorization, with Row-Level Security underneath. Master database and cloud
   credentials stay on the server.
 
+Each piece runs on ordinary open-source or provider infrastructure, so it stays
+replaceable.
+
 > **Building a project that Octo serves?** Octo is that project's data layer. Do
-> not stand up a database of your own — provision the workspace database through
-> Octo, then run SQL with your Octo API key or connect with an ordinary Postgres
-> client. A human mints the project's workspace-scoped key once (creating a
-> workspace and minting a key are human-stamped; an API key can never do either).
-> See **[docs/consuming-octo.md](docs/consuming-octo.md)**.
+> not stand up a database of your own: use the workspace's database through
+> Octo, by running SQL with your Octo API key or connecting with an ordinary
+> Postgres client. A person creates the workspace and mints the project's
+> workspace-scoped key once, in the dashboard. A project's API key can't do
+> either: a workspace-scoped key is refused outright, and an account-wide key
+> fails the human confirmation gate. The one exception is an account-wide key
+> the server lists in `OCTO_OWNER_AGENT_KEYS`, which acts as the owner's own
+> session. See **[docs/consuming-octo.md](docs/consuming-octo.md)**.
 
 ---
 
@@ -42,6 +61,7 @@ infrastructure replaceable.
 | Capability | What it does |
 |---|---|
 | **Workspaces and identity** | Google OAuth or guest sign-in, principals, roles (`member`/`operator`/`admin`), per-workspace membership, RLS-backed isolation |
+| **Members** | The owner or an admin adds, changes, or removes a workspace member by Google email; an addition for someone who has not signed in yet waits for their first Google sign-in |
 | **Provisioned databases** | Each workspace gets its own PostgreSQL database and scoped role at creation; reach it by connection string (returned once) or the SQL surface |
 | **SQL surface** | `POST /api/workspaces/<id>/query` runs SQL with just an API key — no host, port, or connection string |
 | **Files** | Upload, list, download, delete, thumbnails, and short-lived signed URLs, backed by R2 |
@@ -52,11 +72,13 @@ infrastructure replaceable.
 | **Retrieval** | Ingest documents, chunk and embed them locally, then query by similarity |
 | **Epistemic ledger** | Bitemporal claims, beliefs, and evidence with as-of queries; a correction is a new row, never a rewrite |
 | **Graph** | Rebuildable FalkorDB projection of the ledger, with health reporting and read-only Cypher queries |
+| **Traces and evals** | Agents send OTLP/HTTP traces and eval scores with their Octo key; Octo forwards them to one self-hosted Phoenix, a project per workspace, and serves each workspace's own traces, datasets, and experiments back |
+| **UX analytics** | A self-hosted Umami website per workspace for clicks, session replays, and heatmaps, with members added to its team |
 | **Jobs and operations** | Background job queue plus classified operational failure events and summaries |
-| **Credential vault** | Store credentials, mint leases, and relay working keys to vendor APIs without handing plaintext to an agent |
+| **Credential vault** | Store credentials, mint leases, and relay working keys to vendor APIs over HTTP or WebSocket without handing plaintext to an agent; the auth scheme (`bearer`, `token`, `x-api-key`, `basic`, `query`, `body_json`, `path`) is fixed when the lease is minted and shown as `proxy.authScheme` |
 | **API keys** | Account-wide or workspace-scoped keys over four real scopes, named key classes, MFA step-up, and a human confirmation gate on creation |
-| **MCP server** | 29 tools over Streamable HTTP at `/mcp`, with OAuth 2.1 authorization for hosted clients |
-| **Control dashboard** | Overview, files, gallery, analytics, operations, access, and vault views, with switchable design systems |
+| **MCP server** | 43 tools over Streamable HTTP at `/mcp`, with OAuth 2.1 authorization for hosted clients |
+| **Control dashboard** | Overview, files, gallery, analytics, operations, access, vault, and services views, with switchable design systems |
 
 Capability discovery is live: `GET /api/capabilities` returns the actions,
 methods, paths, and required scopes available to the calling credential, minus
@@ -73,8 +95,8 @@ anything its provider configuration cannot serve.
 | **SQL** | `POST /api/workspaces/<id>/query`, or a direct Postgres connection from the provisioning call |
 | **Web UI** | The dashboard served at the site root |
 
-The API and the MCP server expose the same capabilities; the UI is a client of
-the API.
+The MCP server covers most of the API; the vault, members, shares, and gallery
+have no MCP tools. The UI is a client of the API.
 
 ---
 
@@ -82,11 +104,13 @@ the API.
 
 Octo runs as Docker Compose: a Caddy frontend, a Node API, PostgreSQL with
 pgvector, and FalkorDB, with an optional Cloudflare Tunnel connector. The live
-instance runs on macOS under launchd agents that poll `origin/production` and
-deploy on change, with scheduled database and file backups.
+instance runs on the `octo-vps` server, where the overlay
+`deploy/gravebuster/docker-compose.vps.yml` adds Phoenix and an Ollama embedder
+that sleep when idle. A Komodo action deploys it and timers back up the
+databases; both are kept in pukujan-lab-2/server-management `vps/services.toml`.
 
 - Deployment and promotion runbook: **[docs/self-hosting.md](docs/self-hosting.md)**
-  (the Compose topology and promotion flow; host-specific scripts live in `deploy/mac/`)
+  (the Compose topology and promotion flow; scripts for a macOS host live in `deploy/mac/`)
 - Architecture and enforced repository shape: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 - Consuming Octo from a project: **[docs/consuming-octo.md](docs/consuming-octo.md)**
 

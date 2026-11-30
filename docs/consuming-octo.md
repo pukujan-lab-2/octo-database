@@ -3,16 +3,21 @@
 **Audience:** coding agents and humans working in a project that Octo serves
 (design-bakery and any future adopter).
 
-If a project is served by Octo, its durable data lives in Octo. You do not run the
-database; Octo provisions one for the project, and you reach it either through Octo's
-SQL surface or — when you need a direct connection — with its own connection string.
+Octo is the data layer for projects, built for AI agents first. If a project is served
+by Octo, its durable data lives in an Octo workspace: its own Postgres database, plus
+document search, memory (a ledger of claims and evidence), analytics, traces, files, and a
+vault. Your agent reaches all of it with one Octo key, over MCP, HTTP, or SQL.
+
+You do not run any of that. Octo provisions the database for the project, and you reach it
+either through Octo's SQL surface or, when you need a direct connection, with its own
+connection string.
 
 ---
 
 ## Octo is the product, octo-vps is the machine
 
-Two things in this stack are called "octo". **Octo** is the workspace data
-platform — this repository, `octo-database`. `octo-vps` is the Tailscale
+Two things in this stack are called "octo". **Octo** is the data layer for
+projects — this repository, `octo-database`. `octo-vps` is the Tailscale
 hostname of the VPS that runs Octo alongside a dozen unrelated services
 (server-management `vps/PLAN.md`). Deploy docs, Komodo stacks, and server
 inventories say "octo" when they mean the host. The host is not the product.
@@ -111,12 +116,22 @@ option.
 ## Getting your key (a human does this once)
 
 You need an Octo API key before you can do any of the below. **Creating a workspace
-and minting a key are human-stamped** — a human browser session plus the account's
-confirmation secret (and a TOTP code when MFA is enrolled). **An API key can never
-create a workspace or mint a key** (`403`, by design — the same gate that stops a
-blind agent deleting a workspace).
+and minting a key pass the human confirmation gate**: a browser session plus the
+one-time confirmation code (or the account's stored confirmation secret), and a TOTP
+code when MFA is enrolled. That is the same gate that stops a blind agent deleting a
+workspace.
 
-So the bootstrap is a human step, done once per project:
+A project's API key can't pass it. On `POST /api/workspaces` (MCP `create_workspace`),
+a workspace-scoped key gets `403` before the gate is reached, and an account-wide key
+gets `403` at the gate, because API keys never confirm. Minting a key works the same
+way.
+
+The one exception is an **owner agent key**: an account-wide key whose id the server
+lists in `OCTO_OWNER_AGENT_KEYS`. It acts as the owner's own session and passes the
+gate, so the owner's own agent can create a workspace over MCP. An adopter's agent does
+not hold one.
+
+So for an adopting project the bootstrap is a human step, done once:
 
 1. The human opens the Octo dashboard, creates (or already has) the project's
    workspace, and mints a **workspace-scoped key** (`octo_live_ws_`) for it, with the
@@ -128,6 +143,28 @@ So the bootstrap is a human step, done once per project:
 
 If you do not have a key, **stop and ask the human** — that is the intended path, not
 a broken system. Do not provision a database of your own to work around it.
+
+## Read the room brief first
+
+Each workspace has a pinned **brief**: plain text, up to 4,000 characters, that says
+who the room is for and what is true now. Which projects are products, which are
+personal research, what the owner has corrected. A workspace holds months of files and
+rows, and the oldest of them can be wrong; the brief is the one place that is kept
+current.
+
+- **Read it before you act or advise.** MCP `room_brief` (a workspace-scoped token
+  reads its own workspace; an account-wide token passes `workspaceId`), or
+  `GET /api/workspaces/<id>`. When the brief disagrees with an older file or row, the
+  brief wins. The MCP connect-time instructions tell every agent this.
+- **A correction belongs in the brief.** When the owner corrects you, write the whole
+  updated brief back with MCP `set_room_brief` or `PATCH /api/workspaces/<id>`
+  `{ "brief": "..." }` (`null` clears it), so the next agent starts from it instead of
+  repeating the mistake. It needs `write` scope and an owner or admin role, and a key
+  bound to another workspace gets `403`.
+- The response says who changed it and when (`briefUpdatedBy`: the principal and, when
+  a key made the change, the key's name). The owner sees the same line under the brief
+  on the workspace overview in the app, where they can edit it too.
+- A change applies to the next call. There is nothing to reconnect or redeploy.
 
 ## How to consume Octo's database
 
@@ -697,8 +734,8 @@ This project's durable data lives in Octo, not in a database you run. Do not
 provision, scaffold, or recommend a self-hosted Postgres (or any other datastore)
 for this project — not for "independence", and not co-located on the Octo host.
 
-**Your key is minted by a human, once.** An API key can never create a workspace or
-mint a key (human-stamped by design). If you have no `OCTO_API_KEY` in the project
+**Your key is minted by a human, once.** Your API key can't create a workspace or
+mint a key; both need a person's session and the confirmation gate. If you have no `OCTO_API_KEY` in the project
 `.env`, stop and ask the human to create the workspace and mint a workspace-scoped
 key in the Octo dashboard — do not stand up your own database to work around it.
 
@@ -719,6 +756,11 @@ HTTPS URL, scoped share links, gallery, cold archive. Use the `files` scope — 
 `upload_file` / `list_files` / `download_file`, HTTP under `/api/files`. Do not
 create a project R2/S3 bucket or hold raw cloud storage credentials; Octo keeps
 those on the server.
+
+**Read the room brief first.** Before you act or advise, call MCP `room_brief`
+(HTTP `GET /api/workspaces/<id>`). It is the owner's current word on this workspace
+and outranks older files. When the owner corrects you, write the correction into the
+brief with `set_room_brief`.
 
 **Octo is the product, not the host.** `octo-vps` is the machine Octo runs on,
 and deploy docs often say "octo" when they mean that machine. Before claiming

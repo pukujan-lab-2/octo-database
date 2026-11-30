@@ -1,5 +1,6 @@
 /**
- * Workspaces: list, create, delete, and per-workspace database provisioning.
+ * Workspaces: list, create, read and set the pinned brief, delete, and
+ * per-workspace database provisioning.
  *
  * One route family, dispatched by src/server/index.ts. Returns true when this
  * family handled the request.
@@ -8,15 +9,18 @@
 import { hashApiKeySecret } from '../api/keys';
 import { encryptSecret } from '../lib/mfa';
 import { deleteUmamiWebsite, umamiConfigured } from '../lib/umami';
-import { authenticateRequest, effectiveWorkspaceRole, requireScope, scopeDenied } from '../server/auth-context';
+import { authenticateRequest, effectiveWorkspaceRole, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
 import { autoProvisionWorkspaceDatabase } from '../server/auto-provision';
 import { confirmGate } from '../server/confirm';
-import { dbCountTransientFiles, dbCreateWorkspaceAtomic, dbDeleteWorkspaceAtomic, dbGetAuthorizedWorkspaces, dbGetWorkspaceById, dbGetWorkspaceDatabase, dbGetWorkspaceMembership, dbGetWorkspaceUmami, dbInsertWorkspaceDatabase, dbListWorkspaceDatabases, dbListWorkspaceStorageKeys, dbRecordActivity, dbSetWorkspaceDatabaseCredential, query } from '../server/db';
+import { dbCountTransientFiles, dbCreateWorkspaceAtomic, dbDeleteWorkspaceAtomic, dbGetAuthorizedWorkspaces, dbGetWorkspaceBrief, dbGetWorkspaceById, dbGetWorkspaceDatabase, dbGetWorkspaceMembership, dbGetWorkspaceUmami, dbInsertWorkspaceDatabase, dbListWorkspaceDatabases, dbListWorkspaceStorageKeys, dbRecordActivity, dbSetWorkspaceBrief, dbSetWorkspaceDatabaseCredential, query } from '../server/db';
 import { readJsonObject, sendJson } from '../server/http';
 import { databaseSizes, dropProvisionedDatabase, provisionDatabase, provisioningConfigured } from '../server/provisioning';
 import { graphClient, UUID_PATTERN } from '../server/runtime';
 import { randomUUID } from 'crypto';
 import { IncomingMessage, ServerResponse } from 'http';
+
+/** The pinned brief's cap (#107), so an agent can read it in one call. Matches the column check. */
+export const BRIEF_MAX_CHARS = 4000;
 
 export async function handleWorkspacesRoutes(
   req: IncomingMessage,
@@ -247,6 +251,85 @@ export async function handleWorkspacesRoutes(
       }
       throw err;
     }
+    return true;
+  }
+
+  // 3b'. Read one workspace with its pinned brief: GET /api/workspaces/:id
+  // Set or clear the brief: PATCH /api/workspaces/:id { brief } (#107)
+  // The brief is what an agent reads first on joining the room. Any member reads
+  // it; an owner or admin sets it, from the app or with a write-scope key on this
+  // workspace. A key bound to another workspace is refused. Only a UUID segment
+  // is claimed: GET /api/workspaces/shares belongs to the shares family.
+  if (
+    /^\/api\/workspaces\/[^/]+$/.test(pathname) &&
+    UUID_PATTERN.test(pathname.slice('/api/workspaces/'.length)) &&
+    (req.method === 'GET' || req.method === 'PATCH')
+  ) {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    const writing = req.method === 'PATCH';
+    const scope = writing ? 'write' : 'read';
+    if (!requireScope(auth, scope)) {
+      scopeDenied(res, scope);
+      return true;
+    }
+    const workspaceId = pathname.slice('/api/workspaces/'.length);
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Not a member of this workspace' });
+      return true;
+    }
+
+    if (!writing) {
+      const workspace = await dbGetWorkspaceById(workspaceId);
+      const brief = await dbGetWorkspaceBrief(workspaceId);
+      if (!workspace || !brief) {
+        sendJson(res, 404, { error: 'WORKSPACE_NOT_FOUND' });
+        return true;
+      }
+      const role = effectiveWorkspaceRole(auth, mem.role);
+      sendJson(res, 200, { ...workspace, role, isOwner: role === 'owner', ...brief });
+      return true;
+    }
+
+    if (!roleAllows(auth, mem.role, 'admin')) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Owner or admin role required to change the brief' });
+      return true;
+    }
+    const parsed = await readJsonObject(req);
+    if (parsed.brief !== null && typeof parsed.brief !== 'string') {
+      sendJson(res, 400, { error: 'BAD_REQUEST: brief must be a string, or null to clear it' });
+      return true;
+    }
+    const text = typeof parsed.brief === 'string' ? parsed.brief.trim() : '';
+    if (text.length > BRIEF_MAX_CHARS) {
+      sendJson(res, 400, {
+        error: `BRIEF_TOO_LONG: the brief is ${text.length} characters; the limit is ${BRIEF_MAX_CHARS}`,
+      });
+      return true;
+    }
+    const keyName = auth.apiKey?.name ?? null;
+    const saved = await dbSetWorkspaceBrief(workspaceId, text || null, auth.principal.id, keyName);
+    if (!saved) {
+      sendJson(res, 404, { error: 'WORKSPACE_NOT_FOUND' });
+      return true;
+    }
+    await dbRecordActivity(
+      workspaceId,
+      'workspace.brief_updated',
+      text ? 'Room brief updated' : 'Room brief cleared',
+      null,
+      auth.principal.id,
+      { keyName, length: text.length }
+    );
+    sendJson(res, 200, { workspaceId, ...saved });
     return true;
   }
 

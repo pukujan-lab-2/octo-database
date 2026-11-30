@@ -24,7 +24,7 @@ test.describe('Octo Full-Stack Dashboard E2E & Vision QA', () => {
   }) => {
     test.setTimeout(180000);
     // 1. Navigate to application
-    await page.goto('/');
+    await page.goto('/app');
     await expect(page.getByTestId('login-screen')).toBeVisible();
 
     // Google sign-in is only offered when an OAuth client is provisioned; otherwise
@@ -102,7 +102,7 @@ test.describe('Octo Full-Stack Dashboard E2E & Vision QA', () => {
     // The design-system attribute drives which palette the whole document uses. It
     // was set only when the authenticated shell rendered, so a returning user who
     // chose the paper theme still saw the dark login screen on a fresh load.
-    await page.goto('/');
+    await page.goto('/app');
     await page.evaluate(() => localStorage.setItem('octo_design_system', 'paper'));
     await page.reload();
 
@@ -116,7 +116,7 @@ test.describe('Octo Full-Stack Dashboard E2E & Vision QA', () => {
     // A single failing workspace request (here the file listing) must not be
     // silently coerced to an empty list: an empty workspace and a failed one look
     // identical to the user, and only the latter needs attention.
-    await page.goto('/');
+    await page.goto('/app');
     await page.route(/\/api\/files\?/, (route) =>
       route.fulfill({
         status: 500,
@@ -138,7 +138,7 @@ test.describe('Octo Full-Stack Dashboard E2E & Vision QA', () => {
     // auth is off, so its label must stay readable. A blanket opacity dims the text
     // toward the panel until it can no longer be read; measure the rendered
     // contrast and require comfortably legible text.
-    await page.goto('/');
+    await page.goto('/app');
     const google = page.getByTestId('login-google');
     test.skip(!(await google.isDisabled()), 'Google sign-in is configured in this environment');
     await expect(google).toBeDisabled();
@@ -174,7 +174,7 @@ test.describe('Octo Full-Stack Dashboard E2E & Vision QA', () => {
     // app kept the stale principal and rendered the authenticated shell; the
     // server is the authority, so an expired token must return the caller to the
     // login screen.
-    await page.goto('/');
+    await page.goto('/app');
     await page.evaluate(() => {
       localStorage.setItem('octo_token', '00000000-0000-0000-0000-000000000000');
       localStorage.setItem(
@@ -210,7 +210,7 @@ test.describe('Octo Full-Stack Dashboard E2E & Vision QA', () => {
     // clears only the token and principal, the secret stays in memory and the
     // Access view renders it for the next person who signs in on this machine —
     // a one-time key disclosed to a different session. Sign-out must clear it.
-    await page.goto('/');
+    await page.goto('/app');
     await page.getByTestId('login-guest').click();
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
     await page.getByRole('button', { name: 'Access', exact: true }).click();

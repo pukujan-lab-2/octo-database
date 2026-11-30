@@ -2682,6 +2682,64 @@ export async function dbSetWorkspaceUmami(workspaceId: string, teamId: string, w
   return rows.length > 0;
 }
 
+/** The workspace's pinned brief (#107) and who changed it last. */
+export interface WorkspaceBrief {
+  brief: string | null;
+  briefUpdatedAt: string | null;
+  briefUpdatedBy: { principalId: string; email: string | null; keyName: string | null } | null;
+}
+
+const BRIEF_COLUMNS = `w.brief, w.brief_updated_at AS "briefUpdatedAt", w.brief_updated_by AS "principalId",
+       w.brief_updated_by_key AS "keyName", p.email`;
+
+type BriefRow = {
+  brief: string | null;
+  briefUpdatedAt: Date | string | null;
+  principalId: string | null;
+  keyName: string | null;
+  email: string | null;
+};
+
+function toBrief(row: BriefRow): WorkspaceBrief {
+  return {
+    brief: row.brief,
+    briefUpdatedAt: row.briefUpdatedAt ? new Date(row.briefUpdatedAt).toISOString() : null,
+    briefUpdatedBy: row.principalId
+      ? { principalId: row.principalId, email: row.email, keyName: row.keyName }
+      : null,
+  };
+}
+
+export async function dbGetWorkspaceBrief(workspaceId: string): Promise<WorkspaceBrief | null> {
+  const rows = await query<BriefRow>(
+    `SELECT ${BRIEF_COLUMNS}
+     FROM octo.workspaces w LEFT JOIN octo.principals p ON p.id = w.brief_updated_by
+     WHERE w.id = $1`,
+    [workspaceId]
+  );
+  return rows[0] ? toBrief(rows[0]) : null;
+}
+
+/** Sets the brief, or clears it with null. Null when the update matched no row. */
+export async function dbSetWorkspaceBrief(
+  workspaceId: string,
+  brief: string | null,
+  principalId: string,
+  keyName: string | null
+): Promise<WorkspaceBrief | null> {
+  const rows = await query<BriefRow>(
+    `WITH w AS (
+       UPDATE octo.workspaces
+       SET brief = $2, brief_updated_at = now(), brief_updated_by = $3, brief_updated_by_key = $4
+       WHERE id = $1
+       RETURNING brief, brief_updated_at, brief_updated_by, brief_updated_by_key
+     )
+     SELECT ${BRIEF_COLUMNS} FROM w LEFT JOIN octo.principals p ON p.id = w.brief_updated_by`,
+    [workspaceId, brief, principalId, keyName]
+  );
+  return rows[0] ? toBrief(rows[0]) : null;
+}
+
 /** Members with their emails, for adding them to the workspace's Umami team. */
 export async function dbListWorkspaceMemberEmails(
   workspaceId: string

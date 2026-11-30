@@ -32,8 +32,8 @@ export function QuickstartPage() {
       <H2 id="before-you-start">Before you start</H2>
       <P>
         You need two things: an Octo instance you can reach, and a human who can sign in to it.
-        Workspace creation and key minting are human-stamped by design — an API key can never
-        create a workspace or mint another key. Everything after that is yours to automate.
+        Workspace creation and key minting are human-stamped by design — a project's API key
+        can't create a workspace or mint another key. Everything after that is yours to automate.
       </P>
 
       <Step n={1} title="Sign in and create a workspace">

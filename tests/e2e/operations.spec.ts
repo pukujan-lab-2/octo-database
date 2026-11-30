@@ -14,7 +14,7 @@ import { join } from 'path';
 
 test.describe('Operations page', () => {
   test('shows job state and activity, and completes a worker pass', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
 

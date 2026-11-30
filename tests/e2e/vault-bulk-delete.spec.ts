@@ -133,7 +133,7 @@ test.describe('vault bulk delete', () => {
     const second = `Beta ${randomUUID().slice(0, 8)}`;
     const keep = `Gamma ${randomUUID().slice(0, 8)}`;
 
-    await page.goto('/');
+    await page.goto('/app');
     await page.getByTestId('login-guest').click();
     await expect(page.getByTestId('app-nav')).toBeVisible();
     await page.getByRole('button', { name: 'Keys', exact: true }).click();

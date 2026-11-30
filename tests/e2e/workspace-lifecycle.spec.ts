@@ -35,7 +35,7 @@ async function selectWorkspace(page: Page, name: string): Promise<void> {
 test.describe('Workspace data plane', () => {
   test('create workspace, reveal its key, and drive a file through the tiers', async ({ page }) => {
     test.setTimeout(180000);
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
 
@@ -163,7 +163,7 @@ test.describe('Workspace data plane', () => {
   });
 
   test('MR-1 idempotent create: a duplicate create leaves exactly one workspace', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
     await exemptFromDailyLimit(page);
@@ -205,7 +205,7 @@ test.describe('Workspace data plane', () => {
   });
 
   test('MR-3 & MR-7: a workspace key is pinned and can never delete a workspace', async ({ page }) => {
-    await page.goto('/');
+    await page.goto('/app');
     await page.click('text=Continue as Guest');
     await expect(page.locator('[data-testid="app-nav"]')).toBeVisible();
     await exemptFromDailyLimit(page);

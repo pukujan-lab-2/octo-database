@@ -7,7 +7,7 @@ agent sets the project up over MCP and the HTTP API: it creates the tables,
 ingests the documents, and sends its traces, and it never needs a database
 password or a cloud credential to do it.
 
-For the logo, colors, and typography, see the [Octo brand guide](https://octodb.design-bakery.com/brand-guide).
+For the logo, colors, and typography, see the [Octo brand guide](docs/brand.md).
 
 ![Octo Control Plane](docs/assets/octo-hero-banner.png)
 

@@ -2,7 +2,7 @@
 
 **Version 2.0.0 (2026-12-01)**
 
-This identity is used on the [Octo website](https://octodb.design-bakery.com/). The website repository maintains the design and visual sheet.
+This guide defines the visual identity for the [Octo website](https://octodb.design-bakery.com/). The website repository maintains the design and visual sheet.
 
 Octo is the open-source data layer for AI projects. Each project gets a workspace with its own Postgres database, files, search, and tools for agents. The workspace boundary and the connections through it are the organizing idea for Octo’s identity.
 

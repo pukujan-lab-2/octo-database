@@ -17,6 +17,7 @@
     "mcp": "tsx scripts/octo-mcp.ts",
     "typecheck": "tsc --noEmit",
     "lint:imports": "depcruise src scripts --config .dependency-cruiser.cjs",
+    "verify:quint": "bash verification/quint/check.sh",
     "test": "vitest run"
   },
   "dependencies": {
@@ -33,6 +34,7 @@
     "sharp": "^0.35.5"
   },
   "devDependencies": {
+    "@informalsystems/quint": "^0.35.0",
     "@playwright/test": "^1.63.0",
     "@types/node": "^22.10.0",
     "dependency-cruiser": "^18.6.0",

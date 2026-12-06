@@ -15,7 +15,7 @@ import { derivedThumbnailKey } from '../../src/media/thumbnail-service';
 import { ClaimedJob } from '../../src/jobs/job-service';
 import { drainQueue, JobOutcome, processJob, WorkerDeps } from '../../src/jobs/worker';
 import { GRAPH_SCHEMA_VERSION, ProjectionInput } from '../../src/graph/projector';
-import type { GraphClient } from '../../src/graph/falkordb-client';
+import type { GraphClient } from '../../src/graph/arcadedb-client';
 import type { GraphProjectionRecord } from '../../src/server/db';
 
 class InMemoryObjectStore implements ObjectStore {

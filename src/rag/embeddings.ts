@@ -16,9 +16,9 @@ export interface EmbeddingConfig {
   dimensions: number;
 }
 
-// Stored as halfvec(512) (#386). qwen3-embedding returns 1024 dimensions and is
-// trained for shorter prefixes, so longer vectors are cut and re-normalized.
-export const DEFAULT_EMBEDDING_DIMENSIONS = 512;
+// Stored as halfvec(1024) (Slice M1). qwen3-embedding:0.6b and Qwen3-VL-Embedding-2B
+// both produce 1024d vectors (MRL-truncated when a model returns wider vectors).
+export const DEFAULT_EMBEDDING_DIMENSIONS = 1024;
 
 /**
  * Loads embedding provider configuration from the environment.
@@ -120,4 +120,133 @@ export function truncateEmbedding(vector: number[], dimensions: number): number[
   const head = vector.slice(0, dimensions);
   const norm = Math.sqrt(head.reduce((sum, x) => sum + x * x, 0));
   return norm > 0 ? head.map((x) => x / norm) : head;
+}
+
+export const DEFAULT_MULTIMODAL_TIMEOUT_MS = 30_000;
+
+export interface MultimodalEmbeddingConfig {
+  apiKey: string;
+  baseUrls: string[];
+  model: string;
+  dimensions: number;
+  timeoutMs?: number;
+}
+
+export interface MultimodalInput {
+  text?: string;
+  imageUrl?: string;
+  imageBase64?: string;
+  mimeType?: string;
+}
+
+/**
+ * Loads optional multimodal embedding configuration (e.g., Qwen3-VL-Embedding-2B
+ * served via vLLM or an OpenAI-compatible multimodal endpoint). Supports a
+ * comma-separated failover list of URLs, matching OCTO_READER_URL / OCTO_RERANK_URL.
+ */
+export function loadMultimodalEmbeddingConfigFromEnv(): MultimodalEmbeddingConfig | null {
+  const rawUrls = process.env['OCTO_MULTIMODAL_EMBEDDING_URL'] ?? '';
+  const baseUrls = rawUrls
+    .split(',')
+    .map((u) => u.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (baseUrls.length === 0) return null;
+
+  const rawTimeout = process.env['OCTO_MULTIMODAL_EMBEDDING_TIMEOUT_MS'];
+  const parsedTimeout = rawTimeout !== undefined ? Number(rawTimeout) : Number.NaN;
+  const timeoutMs =
+    Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : undefined;
+
+  return {
+    apiKey: process.env['OCTO_MULTIMODAL_EMBEDDING_API_KEY'] ?? '',
+    baseUrls,
+    model: process.env['OCTO_MULTIMODAL_EMBEDDING_MODEL'] ?? 'Qwen/Qwen3-VL-Embedding-2B',
+    dimensions: Number(
+      process.env['OCTO_MULTIMODAL_EMBEDDING_DIMENSIONS'] ?? DEFAULT_EMBEDDING_DIMENSIONS
+    ),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  };
+}
+
+function serializeMultimodalItem(item: MultimodalInput): unknown {
+  if (item.imageUrl || item.imageBase64) {
+    const parts: Array<Record<string, unknown>> = [];
+    if (item.text) parts.push({ type: 'text', text: item.text });
+    if (item.imageUrl) parts.push({ type: 'image_url', image_url: { url: item.imageUrl } });
+    if (item.imageBase64) {
+      const mime = item.mimeType || 'image/png';
+      const url = item.imageBase64.startsWith('data:')
+        ? item.imageBase64
+        : `data:${mime};base64,${item.imageBase64}`;
+      parts.push({ type: 'image_url', image_url: { url } });
+    }
+    return parts;
+  }
+  return item.text ?? '';
+}
+
+/**
+ * Embeds text and/or visual inputs into the workspace's multimodal vector space,
+ * trying configured endpoints in order with bounded timeouts so an asleep GPU
+ * host falls back cleanly.
+ */
+export async function embedMultimodalInputs(
+  config: MultimodalEmbeddingConfig,
+  items: MultimodalInput[]
+): Promise<EmbeddingResult> {
+  if (items.length === 0) {
+    return { vectors: [], model: config.model, dimensions: config.dimensions };
+  }
+
+  let lastError: Error | null = null;
+  const input = items.map(serializeMultimodalItem);
+  const timeoutMs = config.timeoutMs ?? DEFAULT_MULTIMODAL_TIMEOUT_MS;
+
+  for (const baseUrl of config.baseUrls) {
+    try {
+      const response = await fetch(`${baseUrl}/embeddings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+        },
+        body: JSON.stringify({ model: config.model, input }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!response.ok) {
+        const detail = await response.text();
+        lastError = new Error(`MULTIMODAL_EMBEDDING_ERROR: ${response.status} ${detail.slice(0, 200)}`);
+        continue;
+      }
+
+      const payload = (await response.json()) as {
+        data?: Array<{ embedding?: number[] }>;
+        model?: string;
+      };
+      const vectors = (payload.data ?? []).map((item) =>
+        truncateEmbedding(item.embedding ?? [], config.dimensions)
+      );
+      if (vectors.length !== items.length) {
+        throw new Error(
+          `MULTIMODAL_EMBEDDING_COUNT_MISMATCH: requested ${items.length} embeddings, received ${vectors.length}`
+        );
+      }
+      for (const vector of vectors) {
+        if (vector.length !== config.dimensions) {
+          throw new Error(
+            `MULTIMODAL_EMBEDDING_DIMENSION_MISMATCH: expected ${config.dimensions}, received ${vector.length}`
+          );
+        }
+      }
+      return {
+        vectors,
+        model: payload.model ?? config.model,
+        dimensions: config.dimensions,
+      };
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  throw lastError ?? new Error('MULTIMODAL_EMBEDDING_UNAVAILABLE: no multimodal embedding endpoint answered');
 }

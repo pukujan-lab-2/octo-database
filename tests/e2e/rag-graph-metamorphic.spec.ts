@@ -16,7 +16,7 @@
  * Search runs the SQL function POST /api/rag/query calls, with fixtures seeded
  * directly, because CI has no embedding provider (as rag-hybrid-retrieval.spec.ts
  * does). Reranking's "only reorders" relation is a unit test:
- * tests/unit/rerank-metamorphic.test.ts. The graph half needs FalkorDB and is
+ * tests/unit/rerank-metamorphic.test.ts. The graph half needs ArcadeDB and is
  * skipped where none is configured.
  */
 
@@ -37,9 +37,9 @@ test.afterAll(async () => {
   await queryService(`DELETE FROM octo.principals WHERE id = ANY($1)`, [seeded.map((s) => s.principalId)]);
 });
 
-/** A 512-dimension one-hot vector. */
+/** A 1024-dimension one-hot vector. */
 function oneHot(axis: number): string {
-  return `[${Array.from({ length: 512 }, (_, i) => (i + 1 === axis ? '1' : '0')).join(',')}]`;
+  return `[${Array.from({ length: 1024 }, (_, i) => (i + 1 === axis ? '1' : '0')).join(',')}]`;
 }
 
 interface Workspace {
@@ -63,7 +63,7 @@ async function seedWorkspace(): Promise<Workspace> {
   const config = await queryService<{ id: string }>(
     `INSERT INTO octo.embedding_configs
        (workspace_id, model, model_version, dimensions, chunker, chunk_size, chunk_overlap)
-     VALUES ($1, 'metamorphic-e2e', 'v1', 512, 'paragraph-aware', 800, 100) RETURNING id`,
+     VALUES ($1, 'metamorphic-e2e', 'v1', 1024, 'paragraph-aware', 800, 100) RETURNING id`,
     [workspaceId]
   );
   seeded.push({ workspaceId, principalId });
@@ -254,7 +254,7 @@ test.describe('Graph metamorphic relations', () => {
   test('MR-G1 and MR-G2: projection is repeatable and ignores other workspaces', async ({ request }) => {
     const mine = await writerFor(request);
     const probe = await project(request, mine.token, mine.workspaceId);
-    test.skip(probe.status() === 503, 'A FalkorDB engine is required for the graph relations');
+    test.skip(probe.status() === 503, 'An ArcadeDB engine is required for the graph relations');
     expect(probe.status()).toBe(200);
 
     await recordLedger(request, mine.token, mine.workspaceId, 'north');

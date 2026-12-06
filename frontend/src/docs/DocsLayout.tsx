@@ -128,7 +128,7 @@ export function DocsLayout({
               </SheetTrigger>
               <SheetContent side="left" className="w-[19rem] overflow-y-auto bg-background px-5 py-6">
                 <SheetTitle className="sr-only">Documentation</SheetTitle>
-                <Link to="/" className="mb-8 flex items-center gap-2.5">
+                <Link to="/app" className="mb-8 flex items-center gap-2.5">
                   <Hexagon className="h-5 w-5 text-foreground" strokeWidth={1.5} />
                   <span className="font-display text-sm font-semibold uppercase tracking-[0.16em]">
                     Octo
@@ -142,7 +142,7 @@ export function DocsLayout({
               </SheetContent>
             </Sheet>
 
-            <Link to="/" className="flex min-w-0 items-center gap-2.5">
+            <Link to="/app" className="flex min-w-0 items-center gap-2.5">
               <Hexagon className="hidden h-5 w-5 shrink-0 text-foreground sm:block" strokeWidth={1.5} />
               <span className="whitespace-nowrap font-display text-sm font-semibold uppercase tracking-[0.16em]">
                 Octo

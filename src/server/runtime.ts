@@ -12,13 +12,19 @@
  * module evaluated after this one, read the loaded `.env`.
  */
 
-import { GraphClient, loadGraphConfigFromEnv } from '../graph/falkordb-client';
+import { GraphClient, loadGraphConfigFromEnv } from '../graph/arcadedb-client';
 import { ArchiveDeps } from '../storage/archive-service';
 import { GoogleDriveProvider, loadGoogleDriveConfigFromEnv } from '../storage/google-drive-provider';
 import { LocalObjectStore, ObjectStore, R2ObjectStore } from '../storage/object-store';
 import { resolvePublicTarget } from '../storage/publish-service';
 import { loadR2ConfigFromEnv, R2StorageProvider } from '../storage/r2-client';
-import { dbUpdateArchiveState } from './db';
+import {
+  dbDeleteGraphNamespaceService,
+  dbGetGraphNamespaceService,
+  dbListGraphNamespacesService,
+  dbUpdateArchiveState,
+  dbUpsertGraphNamespaceService,
+} from './db';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -82,14 +88,24 @@ try {
 }
 
 /**
- * Graph engine (issue #12). Optional, like the embedding provider: unset
- * `OCTO_GRAPH_URL` leaves the graph surface reporting "not configured" rather
- * than a half-wired engine. The client derives each graph name from the
- * authenticated workspace UUID, so no request value can name a graph.
+ * Graph engine (Slice M2 — ArcadeDB). Optional, like the embedding provider:
+ * unset `OCTO_GRAPH_URL` leaves the graph surface reporting "not configured"
+ * rather than a half-wired engine. The client derives each ArcadeDB database
+ * name from the authenticated workspace UUID and validated namespace slug and
+ * provisions per-DB `_ro`/`_rw` users stored encrypted in Postgres.
  */
 export const graphConfig = loadGraphConfigFromEnv();
 
-export const graphClient: GraphClient | null = graphConfig ? new GraphClient(graphConfig) : null;
+export const graphClient: GraphClient | null = graphConfig
+  ? new GraphClient(graphConfig, {
+      store: {
+        getNamespace: dbGetGraphNamespaceService,
+        listNamespaces: dbListGraphNamespacesService,
+        upsertNamespace: dbUpsertGraphNamespaceService,
+        deleteNamespace: dbDeleteGraphNamespaceService,
+      },
+    })
+  : null;
 
 /**
  * Archive lifecycle wiring for the worker and the on-demand restore path. Null

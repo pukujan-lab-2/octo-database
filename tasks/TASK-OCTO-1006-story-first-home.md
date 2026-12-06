@@ -120,6 +120,29 @@ Blocked/uncertain:
 Next:
 - After this PR merges and the command center serves Octo's home at /, remove the home from octo-database so / sends self-hosters to /app
 
+### 2026-11-30 11:11:30 UTC — agent:claude-code/bf9c4415-3445-423c-a23e-a9c2ae721a3a
+
+<!-- continuity:checkpoint {"agent":"agent:claude-code/bf9c4415-3445-423c-a23e-a9c2ae721a3a","blocked":[],"changed":["none"],"completed":["work completed"],"decisions":["no new decisions"],"evidence":["no external evidence recorded"],"next_action":"After this PR merges and is promoted to production, a self-hoster's / opens /app. Octo's feature pages and motion are the command center's work.","protocol_version":"0.1.0-draft","schema":"project-continuity.checkpoint.v1","task_id":"OCTO-1006","timestamp":"2026-11-30T11:11:30Z"} -->
+<!-- continuity:checkpoint-operation {"payload_sha256":"6bef89803e89f2abce9e144dd89a558d86c4db868275c74260773459deaa4503","request_id":"0953d0778a60499a8d7d3de119edce86","schema":"project-continuity.checkpoint-operation.v1","task_id":"OCTO-1006"} -->
+
+Completed:
+- work completed
+
+Evidence:
+- no external evidence recorded
+
+Decisions:
+- no new decisions
+
+Changed:
+- none
+
+Blocked/uncertain:
+- none
+
+Next:
+- After this PR merges and is promoted to production, a self-hoster's / opens /app. Octo's feature pages and motion are the command center's work.
+
 ## Handoff
 
 Read PROJECT → CURRENT → this task → minimum relevant spec. Checkpoint before stopping.

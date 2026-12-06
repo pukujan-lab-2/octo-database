@@ -55,16 +55,16 @@ async function mintKey(
 async function ensureEmbeddingConfig(workspaceId: string): Promise<string> {
   const inserted = await queryService<{ id: string }>(
     `INSERT INTO octo.embedding_configs
-       (workspace_id, model, model_version, dimensions, chunker, chunk_size, chunk_overlap)
-     VALUES ($1, 'text-embedding-3-small', 'v1', 512, 'paragraph-aware', 800, 100)
-     ON CONFLICT (workspace_id, model, model_version, chunker, chunk_size, chunk_overlap) DO NOTHING
+       (workspace_id, embedding_space, model, model_version, dimensions, chunker, chunk_size, chunk_overlap)
+     VALUES ($1, 'text', 'qwen3-embedding:0.6b', 'v1', 1024, 'paragraph-aware', 800, 100)
+     ON CONFLICT (workspace_id, embedding_space, model, model_version, chunker, chunk_size, chunk_overlap) DO NOTHING
      RETURNING id`,
     [workspaceId]
   );
   if (inserted[0]) return inserted[0].id;
   const found = await queryService<{ id: string }>(
     `SELECT id FROM octo.embedding_configs
-     WHERE workspace_id = $1 AND model = 'text-embedding-3-small' AND model_version = 'v1'
+     WHERE workspace_id = $1 AND embedding_space = 'text' AND model = 'qwen3-embedding:0.6b' AND model_version = 'v1'
        AND chunker = 'paragraph-aware' AND chunk_size = 800 AND chunk_overlap = 100`,
     [workspaceId]
   );
@@ -78,7 +78,7 @@ async function seedDocument(
   title: string
 ): Promise<{ documentId: string }> {
   const configId = await ensureEmbeddingConfig(workspaceId);
-  const zeroVector = `[${Array(512).fill('0').join(',')}]`;
+  const zeroVector = `[${Array(1024).fill('0').join(',')}]`;
 
   const doc = await queryService<{ id: string }>(
     `INSERT INTO octo.documents (workspace_id, title, created_by) VALUES ($1, $2, $3) RETURNING id`,

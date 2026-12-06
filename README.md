@@ -7,6 +7,8 @@ agent sets the project up over MCP and the HTTP API: it creates the tables,
 ingests the documents, and sends its traces, and it never needs a database
 password or a cloud credential to do it.
 
+For the logo, colors, and typography, see the [Octo brand guide](docs/brand.md).
+
 ![Octo Control Plane](docs/assets/octo-hero-banner.png)
 
 ---
@@ -26,10 +28,14 @@ workspace holds what the project and its agents need:
 
 - **Its own Postgres database**: provisioned with the workspace and owned by its
   own role. Run SQL with an Octo key and no connection string, or connect with
-  any Postgres client. pgvector is enabled.
-- **Search and memory**: ingest documents and query them by similarity, and
-  record claims, beliefs, and evidence in a ledger that keeps every correction.
-  An optional FalkorDB graph is rebuilt from the ledger.
+  any Postgres client. `pgvector`, VectorChord (`vchord` RaBitQ), and ParadeDB
+  (`pg_search` BM25) are enabled.
+- **Search, multimodal retrieval, and graph**: ingest text, PDFs, and images
+  into collection- and metadata-filtered `halfvec(1024)` hybrid search (ParadeDB
+  BM25 + VectorChord RaBitQ, dual `text`/`multimodal` spaces, and short-lived
+  `files`-scoped signed `mediaUrl` handles). Run isolated per-workspace,
+  per-namespace **ArcadeDB (Apache 2.0)** property graphs (OpenCypher, SQL, and
+  Gremlin) alongside the bitemporal epistemic ledger (`ledger` namespace).
 - **Analytics**: immutable Parquet dataset versions and named DuckDB queries.
 - **Traces and evals**: agents send OpenTelemetry traces with their Octo key, and
   each workspace gets its own Phoenix project.
@@ -69,15 +75,15 @@ replaceable.
 | **Archival** | Move files to Google Drive cold storage and restore them on demand |
 | **Gallery and shares** | Image and video gallery with thumbnails, plus scoped public share links |
 | **Analytics** | Register immutable Parquet dataset versions, run named query specs through DuckDB, fetch result artifacts |
-| **Retrieval** | Ingest documents, chunk and embed them locally, then query by similarity |
+| **Retrieval (RAG v2)** | Collection-scoped, metadata-filtered hybrid search (ParadeDB BM25 + VectorChord RaBitQ `halfvec(1024)`), batch ingest, `externalId` upsert, dual `text`/`multimodal` spaces (`Qwen3-VL-Embedding-2B` + visual rerank failover), and `files`-scoped signed `mediaUrl` handles |
 | **Epistemic ledger** | Bitemporal claims, beliefs, and evidence with as-of queries; a correction is a new row, never a rewrite |
-| **Graph** | Rebuildable FalkorDB projection of the ledger, with health reporting and read-only Cypher queries |
+| **Graph (ArcadeDB)** | Isolated per-workspace, per-namespace Apache 2.0 ArcadeDB databases with per-DB `_ro`/`_rw` users, read/write OpenCypher/SQL/Gremlin, structured batch upsert, schema introspection, and a reserved rebuildable `ledger` projection namespace |
 | **Traces and evals** | Agents send OTLP/HTTP traces and eval scores with their Octo key; Octo forwards them to one self-hosted Phoenix, a project per workspace, and serves each workspace's own traces, datasets, and experiments back |
 | **UX analytics** | A self-hosted Umami website per workspace for clicks, session replays, and heatmaps, with members added to its team |
 | **Jobs and operations** | Background job queue plus classified operational failure events and summaries |
 | **Credential vault** | Store credentials, mint leases, and relay working keys to vendor APIs over HTTP or WebSocket without handing plaintext to an agent; the auth scheme (`bearer`, `token`, `x-api-key`, `basic`, `query`, `body_json`, `path`) is fixed when the lease is minted and shown as `proxy.authScheme` |
 | **API keys** | Account-wide or workspace-scoped keys over four real scopes, named key classes, MFA step-up, and a human confirmation gate on creation |
-| **MCP server** | 43 tools over Streamable HTTP at `/mcp`, with OAuth 2.1 authorization for hosted clients |
+| **MCP server** | 49 tools over Streamable HTTP at `/mcp`, with OAuth 2.1 authorization for hosted clients |
 | **Control dashboard** | Overview, files, gallery, analytics, operations, access, vault, and services views, with switchable design systems |
 
 Capability discovery is live: `GET /api/capabilities` returns the actions,
@@ -102,16 +108,18 @@ have no MCP tools. The UI is a client of the API.
 
 ## Deploying and running
 
-Octo runs as Docker Compose: a Caddy frontend, a Node API, PostgreSQL with
-pgvector, and FalkorDB, with an optional Cloudflare Tunnel connector. The live
+Octo runs as Docker Compose: a Caddy frontend, a Node API, PostgreSQL 16 with
+ParadeDB (`pg_search`), VectorChord (`vchord`), and `pgvector`, and ArcadeDB
+(Apache 2.0), with an optional Cloudflare Tunnel connector. The live
 instance runs on the `octo-vps` server, where the overlay
 `deploy/gravebuster/docker-compose.vps.yml` adds Phoenix and an Ollama embedder
 that sleep when idle. A Komodo action deploys it and timers back up the
 databases; both are kept in pukujan-lab-2/server-management `vps/services.toml`.
 
 - Deployment and promotion runbook: **[docs/self-hosting.md](docs/self-hosting.md)**
-  (the Compose topology and promotion flow; scripts for a macOS host live in `deploy/mac/`)
+  (the Compose topology, live cutover runbook, and promotion flow; scripts for a macOS host live in `deploy/mac/`)
 - Architecture and enforced repository shape: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
+- Machinery upgrade research, decisions, and metrics: **[docs/research/2026-12-05-machinery-upgrade-decisions-and-metrics.md](docs/research/2026-12-05-machinery-upgrade-decisions-and-metrics.md)**
 - Consuming Octo from a project: **[docs/consuming-octo.md](docs/consuming-octo.md)**
 
 ---
@@ -157,6 +165,7 @@ npm run dev               # frontend on :3000, proxying the API
 
 npm run typecheck         # TypeScript
 npm run lint:imports      # dependency-cruiser layer rule
+npm run verify:quint      # Quint multi-component formal specs (safe + negative controls)
 npm test                  # Vitest unit and integration tests
 
 python scripts/check_json.py
@@ -168,8 +177,10 @@ mypy
 npx playwright test       # browser suite; needs a running stack
 ```
 
-CI runs all of the above as the single required `gates` check, along with the
-live isolation, provisioning, SQL-surface, and analytics verifiers in `scripts/`.
+CI runs all of the above as the single required `gates` check, along with TLA+
+(TLC) models in `verification/tla/`, Quint multi-component models in
+`verification/quint/`, and the live isolation, provisioning, SQL-surface, and
+analytics verifiers in `scripts/`.
 
 ---
 

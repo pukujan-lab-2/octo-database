@@ -7,8 +7,8 @@
 
 import { OctoScope } from '../api/capabilities';
 import { signMediaUrl } from '../media/media-token';
-import { loadEmbeddingConfigFromEnv } from '../rag/embeddings';
-import { isIndexable } from '../rag/ingest';
+import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from '../rag/embeddings';
+import { isIndexable, isIndexableImage } from '../rag/ingest';
 import { ensureThumbnail } from '../media/thumbnail-service';
 import { authenticateRequest, authorizeMediaRequest, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
 import { dbClearFilePublished, dbDeleteFileIfIdle, dbEnqueueJob, dbFinishFileDelete, dbGetFile, dbGetWorkspaceMembership, dbInsertFile, dbListWorkspaceFiles, dbMarkFilePublished, dbRecordActivity } from '../server/db';
@@ -162,9 +162,12 @@ export async function handleFilesRoutes(
       `File ${name} uploaded by agent principal`
     );
 
-    // PDF and text uploads are queued for document search when embeddings are
-    // configured (issue #227). Best-effort: indexing never fails the upload.
-    if (isIndexable(contentType) && loadEmbeddingConfigFromEnv()) {
+    // PDF, text, and multimodal-indexed image uploads are queued for search
+    // indexing when the matching embedding provider is configured (issue #227,
+    // Slice M4). Best-effort: indexing never fails the upload.
+    const canIndexText = isIndexable(contentType) && Boolean(loadEmbeddingConfigFromEnv());
+    const canIndexImage = isIndexableImage(contentType) && Boolean(loadMultimodalEmbeddingConfigFromEnv());
+    if (canIndexText || canIndexImage) {
       try {
         await dbEnqueueJob(randomUUID(), workspaceId, 'rag_ingest_file', `rag:${fileId}`, { fileId }, auth.principal.id);
       } catch (err) {
@@ -261,6 +264,7 @@ export async function handleFilesRoutes(
     res.writeHead(200, {
       'Content-Type': file.mimeType || 'application/octet-stream',
       'Content-Length': String(bytes.byteLength),
+      'Cache-Control': 'private, no-store',
       'Access-Control-Allow-Origin': '*',
     });
     res.end(bytes);
@@ -309,7 +313,13 @@ export async function handleFilesRoutes(
       // capped at the share's own expiry.
       const fallback = auth.share
         ? { kind: 'share' as const, fileId, workspaceId, shareId: auth.share.shareId }
-        : { kind: 'principal' as const, fileId, workspaceId, principalId };
+        : {
+            kind: 'principal' as const,
+            fileId,
+            workspaceId,
+            principalId,
+            ...(auth.keyId ? { keyId: auth.keyId } : {}),
+          };
       res.writeHead(302, {
         Location: signMediaUrl('/api/files/content', fallback, 3600, auth.share?.validUntil ?? null),
       });

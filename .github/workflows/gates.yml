@@ -27,21 +27,22 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 5
-      falkordb:
-        # The graph engine for issue #12's configured-path eval. The engine inherits
-        # none of the octo.* RLS fence, so the eval proves the mediated read derives
-        # each graph name from the authenticated workspace UUID and never from a
-        # request value. Without it CI would only exercise the fail-closed path.
-        image: falkordb/falkordb-server:6.0.1
+      arcadedb:
+        # The graph engine (Slice M2): Apache 2.0 multi-model graph database with
+        # server-derived per-workspace, per-namespace databases and scoped _ro/_rw
+        # engine users. Without it CI would only exercise the fail-closed path.
+        image: arcadedata/arcadedb:26.11.1
         env:
-          REDIS_ARGS: "--requirepass ci-graph-password"
+          ARCADEDB_SETTINGS: "-Darcadedb.server.rootPassword=ci-graph-password"
+          JAVA_OPTS: "-Xms256m -Xmx768m"
         ports:
-          - 6379:6379
+          - 2480:2480
         options: >-
-          --health-cmd "redis-cli -a ci-graph-password ping"
+          --health-cmd "wget -qO- http://localhost:2480/api/v1/ready || exit 1"
           --health-interval 5s
           --health-timeout 5s
-          --health-retries 10
+          --health-retries 20
+          --health-start-period 15s
     steps:
       - name: Check out Octo
         uses: actions/checkout@v4
@@ -99,6 +100,9 @@ jobs:
 
       - name: Install Node dependencies
         run: npm install --no-audit --no-fund
+
+      - name: Quint multi-component models
+        run: bash verification/quint/check.sh
 
       - name: Install frontend dependencies
         # The e2e webServer starts the frontend dev server, so its tree must be
@@ -225,7 +229,7 @@ jobs:
           # The optional graph engine, so the configured-path graph eval runs here
           # instead of skipping. Unset elsewhere leaves the surface reporting
           # not-configured, which the same spec also asserts.
-          OCTO_GRAPH_URL: redis://:ci-graph-password@localhost:6379
+          OCTO_GRAPH_URL: http://root:ci-graph-password@localhost:2480
         run: npx playwright test
       - name: Validate stack-manifest against the certified release train
         shell: bash

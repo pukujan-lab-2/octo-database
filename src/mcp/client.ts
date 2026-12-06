@@ -170,18 +170,38 @@ export class OctoApi {
 
   query(input: {
     workspaceId: string;
-    query: string;
+    query?: string;
     limit?: number;
-    filter?: { documentIds?: string[]; titlePrefix?: string; latestVersionOnly?: boolean };
+    filter?: {
+      documentIds?: string[];
+      titlePrefix?: string;
+      latestVersionOnly?: boolean;
+      collection?: string;
+      collections?: string[];
+      metadata?: Record<string, unknown>;
+      modality?: 'text' | 'image' | 'pdf_page' | 'audio' | 'video';
+    };
     rerank?: boolean;
+    minSimilarity?: number;
+    minScore?: number;
+    minRerankScore?: number;
+    space?: 'text' | 'multimodal' | 'both';
+    imageUrl?: string;
+    includeMediaUrls?: boolean;
     graph?: boolean | { relations?: string[]; seeds?: number; hops?: 1 | 2 };
   }): Promise<unknown> {
     return this.request('POST', '/api/rag/query', {
       workspaceId: input.workspaceId,
-      query: input.query,
+      ...(input.query === undefined ? {} : { query: input.query }),
       ...(input.limit === undefined ? {} : { limit: input.limit }),
       ...(input.filter === undefined ? {} : { filter: input.filter }),
       ...(input.rerank === undefined ? {} : { rerank: input.rerank }),
+      ...(input.minSimilarity === undefined ? {} : { minSimilarity: input.minSimilarity }),
+      ...(input.minScore === undefined ? {} : { minScore: input.minScore }),
+      ...(input.minRerankScore === undefined ? {} : { minRerankScore: input.minRerankScore }),
+      ...(input.space === undefined ? {} : { space: input.space }),
+      ...(input.imageUrl === undefined ? {} : { imageUrl: input.imageUrl }),
+      ...(input.includeMediaUrls === undefined ? {} : { includeMediaUrls: input.includeMediaUrls }),
       ...(input.graph === undefined ? {} : { graph: input.graph }),
     });
   }
@@ -192,6 +212,12 @@ export class OctoApi {
     text?: string;
     mimeType?: string;
     fileId?: string;
+    collection?: string;
+    metadata?: Record<string, unknown>;
+    externalId?: string;
+    modality?: 'text' | 'image' | 'pdf_page' | 'audio' | 'video';
+    mediaFileId?: string;
+    locator?: Record<string, unknown>;
   }): Promise<unknown> {
     return this.request('POST', '/api/rag/documents', {
       workspaceId: input.workspaceId,
@@ -199,11 +225,20 @@ export class OctoApi {
       ...(input.text === undefined ? {} : { text: input.text }),
       ...(input.mimeType === undefined ? {} : { mimeType: input.mimeType }),
       ...(input.fileId === undefined ? {} : { fileId: input.fileId }),
+      ...(input.collection === undefined ? {} : { collection: input.collection }),
+      ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+      ...(input.externalId === undefined ? {} : { externalId: input.externalId }),
+      ...(input.modality === undefined ? {} : { modality: input.modality }),
+      ...(input.mediaFileId === undefined ? {} : { mediaFileId: input.mediaFileId }),
+      ...(input.locator === undefined ? {} : { locator: input.locator }),
     });
   }
 
-  listDocuments(workspaceId: string): Promise<unknown> {
-    return this.request('GET', `/api/rag/documents?workspaceId=${encodeURIComponent(workspaceId)}`);
+  listDocuments(workspaceId: string, options: { collection?: string; titlePrefix?: string } = {}): Promise<unknown> {
+    const qs = new URLSearchParams({ workspaceId });
+    if (options.collection) qs.set('collection', options.collection);
+    if (options.titlePrefix) qs.set('titlePrefix', options.titlePrefix);
+    return this.request('GET', `/api/rag/documents?${qs.toString()}`);
   }
 
   getDocument(input: { workspaceId: string; documentId: string }): Promise<unknown> {

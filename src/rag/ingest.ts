@@ -139,6 +139,9 @@ export interface RagIngestDeps {
     byteSize: number;
     extractedText: string;
     fileId: string;
+    collection?: string;
+    metadata?: Record<string, unknown>;
+    externalId?: string | null;
   }) => Promise<{ versionId: string; documentId: string; created: boolean }>;
   replaceChunks: (workspaceId: string, versionId: string, configId: string, chunks: PagedChunk[], vectors: number[][]) => Promise<number>;
 }
@@ -184,6 +187,15 @@ export async function runRagIngestJob(
     byteSize: bytes.byteLength,
     extractedText: prepared.extractedText,
     fileId,
+    ...(typeof job.payload['collection'] === 'string' && job.payload['collection']
+      ? { collection: job.payload['collection'] }
+      : {}),
+    ...(job.payload['metadata'] && typeof job.payload['metadata'] === 'object' && !Array.isArray(job.payload['metadata'])
+      ? { metadata: job.payload['metadata'] as Record<string, unknown> }
+      : {}),
+    ...(typeof job.payload['externalId'] === 'string' && job.payload['externalId']
+      ? { externalId: job.payload['externalId'] }
+      : {}),
   });
 
   const chunks = prepared.chunks.map((c) => ({ ...c, chunkKey: chunkKey(version.versionId, configId, c.chunkIndex) }));

@@ -243,6 +243,39 @@ describe('read-only statement guard', () => {
     }
     expect(() => assertReadOnlyQuery('gremlin', "g.addV('Evil')")).toThrow(/READ_ONLY_VIOLATION/);
   });
+
+  it('detects mutating keywords hidden behind comment markers inside string literals', () => {
+    // Regression: comment stripping used to run before literal stripping, so
+    // `//`, `--`, or `/*` inside a quoted string swallowed the rest of the statement.
+    for (const stmt of [
+      "MATCH (n:Url) WHERE n.url = 'http://x' SET n.visited = true",
+      "MATCH (n) WHERE n.code = '--' DETACH DELETE n",
+      "MATCH (n) WHERE n.snippet = '/* not a comment */' CREATE (m:Evil)",
+      "MATCH (n) WHERE n.path = \"a//b\" SET n.x = 1",
+      "SELECT * FROM Person WHERE url = 'http://x' UPDATE Person SET name = 'evil'",
+    ]) {
+      const lang = stmt.startsWith('SELECT') ? 'sql' : 'cypher';
+      expect(() => assertReadOnlyQuery(lang, stmt)).toThrow(/READ_ONLY_VIOLATION/);
+    }
+  });
+
+  it('still allows genuine comments and literals containing comment markers in read-only queries', () => {
+    expect(
+      isMutatingGraphQuery('cypher', "MATCH (n) WHERE n.url = 'http://x' RETURN n // list nodes")
+    ).toBe(false);
+    expect(
+      isMutatingGraphQuery('sql', "SELECT * FROM Person WHERE note = '-- dash' -- real comment")
+    ).toBe(false);
+    expect(
+      isMutatingGraphQuery('cypher', "MATCH (n) /* block comment */ WHERE n.a = '/*' RETURN n")
+    ).toBe(false);
+  });
+
+  it('fails closed on unterminated literals: raw tail stays visible to the keyword check', () => {
+    expect(() =>
+      assertReadOnlyQuery('cypher', "MATCH (n) WHERE n.x = ' SET n.hacked = true")
+    ).toThrow(/READ_ONLY_VIOLATION/);
+  });
 });
 
 describe('tenant routing, provisioning, and _ro/_rw credential separation', () => {

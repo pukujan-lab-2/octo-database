@@ -96,6 +96,18 @@ function parseTimeoutMs(raw: unknown): number | undefined {
   return Math.floor(num);
 }
 
+/**
+ * Resolves a JSON-body namespace field: absent/null falls back, present values must
+ * be strings — `String(...)` coercion of numbers/objects/arrays is rejected instead.
+ */
+function parseNamespaceField(raw: unknown, fallback: string): string {
+  if (raw === undefined || raw === null) return validateNamespace(fallback);
+  if (typeof raw !== 'string') {
+    throw new GraphError('INVALID_NAMESPACE', 'namespace must be a string');
+  }
+  return validateNamespace(raw);
+}
+
 export async function handleGraphRoutes(
   req: IncomingMessage,
   res: ServerResponse,
@@ -276,11 +288,7 @@ export async function handleGraphRoutes(
     let namespace: string;
     let language: 'cypher' | 'sql' | 'gremlin';
     try {
-      namespace = validateNamespace(
-        parsed['namespace'] === undefined || parsed['namespace'] === null
-          ? LEDGER_NAMESPACE
-          : String(parsed['namespace'])
-      );
+      namespace = parseNamespaceField(parsed['namespace'], LEDGER_NAMESPACE);
       language = validateGraphLanguage(parsed['language'] ?? 'cypher');
       assertReadOnlyQuery(language, rawQuery);
     } catch (error) {
@@ -358,11 +366,7 @@ export async function handleGraphRoutes(
     let namespace: string;
     let language: 'cypher' | 'sql' | 'gremlin';
     try {
-      namespace = validateNamespace(
-        parsed['namespace'] === undefined || parsed['namespace'] === null
-          ? DEFAULT_APP_NAMESPACE
-          : String(parsed['namespace'])
-      );
+      namespace = parseNamespaceField(parsed['namespace'], DEFAULT_APP_NAMESPACE);
       if (namespace === LEDGER_NAMESPACE) {
         throw new GraphError(
           'RESERVED_NAMESPACE',
@@ -442,11 +446,7 @@ export async function handleGraphRoutes(
 
     let namespace: string;
     try {
-      namespace = validateNamespace(
-        parsed['namespace'] === undefined || parsed['namespace'] === null
-          ? DEFAULT_APP_NAMESPACE
-          : String(parsed['namespace'])
-      );
+      namespace = parseNamespaceField(parsed['namespace'], DEFAULT_APP_NAMESPACE);
       if (namespace === LEDGER_NAMESPACE) {
         throw new GraphError(
           'RESERVED_NAMESPACE',
@@ -518,7 +518,9 @@ export async function handleGraphRoutes(
     const rawNamespace = url.searchParams.get('namespace');
     let namespace: string;
     try {
-      namespace = validateNamespace(rawNamespace ? rawNamespace : DEFAULT_APP_NAMESPACE);
+      // `null` means the param is absent (use the default); an explicit `?namespace=`
+      // empty string must fail validation instead of silently coercing to 'default'.
+      namespace = validateNamespace(rawNamespace === null ? DEFAULT_APP_NAMESPACE : rawNamespace);
     } catch (error) {
       sendGraphError(res, error, 'INVALID_NAMESPACE', 'Invalid graph namespace');
       return true;

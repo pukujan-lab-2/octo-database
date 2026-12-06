@@ -208,6 +208,33 @@ test.describe('Slice M2 — ArcadeDB Graph Machinery', () => {
     expect(badNs.status()).toBe(400);
     expect((await badNs.json()).error).toBe('INVALID_NAMESPACE');
 
+    // Non-string namespace values must be rejected, not String()-coerced (e.g. 42 -> '42').
+    const numNs = await request.post('/api/graph/upsert', {
+      headers: bearer(writeKey.rawSecret),
+      data: { workspaceId: ws, namespace: 42, nodes: [], edges: [] },
+    });
+    expect(numNs.status()).toBe(400);
+    expect((await numNs.json()).error).toBe('INVALID_NAMESPACE');
+
+    // Explicit empty ?namespace= must be rejected, not silently defaulted to 'default'.
+    const emptyNs = await request.get(`/api/graph/schema?workspaceId=${ws}&namespace=`, {
+      headers: bearer(readKey.rawSecret),
+    });
+    expect(emptyNs.status()).toBe(400);
+    expect((await emptyNs.json()).error).toBe('INVALID_NAMESPACE');
+
+    // Read-only guard catches mutations hidden behind comment markers inside string literals.
+    const smuggled = await request.post('/api/graph/query', {
+      headers: bearer(readKey.rawSecret),
+      data: {
+        workspaceId: ws,
+        language: 'cypher',
+        query: "MATCH (n:Url) WHERE n.url = 'http://x' SET n.hacked = true",
+      },
+    });
+    expect(smuggled.status()).toBe(403);
+    expect((await smuggled.json()).error).toBe('READ_ONLY_VIOLATION');
+
     // Reserved `ledger` namespace -> 400 RESERVED_NAMESPACE on execute & upsert.
     const ledgerExec = await request.post('/api/graph/execute', {
       headers: bearer(writeKey.rawSecret),

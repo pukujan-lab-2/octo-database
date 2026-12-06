@@ -26,19 +26,19 @@ Octo runs as a three-container Docker Compose project on gravebuster:
                                       ▼
                           ┌───────────────────────┐
                           │  octo-db              │  internal only
-                          │  pgvector/pgvector:16 │  volume: octo-db-data
+                          │  PG16 ParadeDB+VChord │  volume: octo-db-data
                           └───────────────────────┘
 
                           ┌───────────────────────┐
                           │  octo-graph           │  internal only
-                          │  falkordb-server:6.0.1│  in-memory, rebuildable
+                          │  arcadedb:26.11.1     │  volume: octo-graph-data
                           └───────────────────────┘
 ```
 
 - **`octo-web`** (`caddy:2-alpine`): Serves Vite static production assets from `/srv`, serves `/healthz` for container liveness, and reverse-proxies `/api/*` and `/health` to `octo-api:3001`.
 - **`octo-api`** (`node:22-bookworm-slim`): Platform server running `tsx src/server/index.ts`.
-- **`octo-db`** (`pgvector/pgvector:pg16`): Dedicated Postgres database with Supabase auth scaffolding and canonical migrations loaded on init.
-- **`octo-graph`** (`falkordb/falkordb-server:6.0.1`): The per-workspace graph engine, on the internal network only with no published port. Agents reach a graph only through Octo's mediated API/MCP, which derives the graph name from the authenticated workspace and holds the password. It is an in-memory, rebuildable projection of Postgres, and the API does not depend on it. Its save file sits on the `octo-graph-data` volume so a recreate keeps the graph instead of forcing a rebuild.
+- **`octo-db`** (`deploy/gravebuster/Dockerfile.db`, PG16 with `pg_search` BM25 + `vchord` RaBitQ + `pgvector` `halfvec(1024)`): Dedicated Postgres database with Supabase auth scaffolding and canonical migrations loaded on init (`shared_preload_libraries=pg_search,vchord`).
+- **`octo-graph`** (`arcadedata/arcadedb:26.11.1`, Apache 2.0): Per-workspace, per-namespace property graph engine on the internal network only with no published port. Agents reach a graph only through Octo's mediated API/MCP, which derives the database name from the authenticated workspace and validated namespace slug (`octo_ws_<uuid_hex>__<namespace>`) and authenticates with per-DB `_ro`/`_rw` credentials stored encrypted in Postgres. The reserved `ledger` namespace is a rebuildable projection of the canonical epistemic ledger; app-owned namespaces persist on `octo-graph-data` and are backed up online via `BACKUP DATABASE`.
 
 ---
 
@@ -171,7 +171,82 @@ cd ~/apps/octo/deploy/gravebuster
 
 ---
 
-## 6. Local Podman Testing (WSL)
+## 6. `octo-vps` Live Cutover Runbook (PG16 ParadeDB + VectorChord, 1024d Re-embed, ArcadeDB, Multimodal)
+
+Follow these ordered steps when cutting `octo-vps` over to RAG v2 (`halfvec(1024)`), ArcadeDB, and multimodal retrieval:
+
+### Step 1: Capture a pre-cutover backup
+```bash
+cd ~/apps/octo
+./deploy/mac/backup.sh
+```
+Verify the timestamped `octo-<stamp>.dump` archive is non-empty (and copied to R2 if `rclone` is configured).
+
+### Step 2: Configure `.env` for 1024d RAG v2, ArcadeDB, and optional multimodal endpoints
+In `deploy/gravebuster/.env`:
+```dotenv
+# Text embeddings (1024d halfvec)
+OCTO_EMBEDDING_BASE_URL=http://octo-web:11434/v1
+OCTO_EMBEDDING_MODEL=qwen3-embedding:0.6b
+OCTO_EMBEDDING_DIMENSIONS=1024
+
+# ArcadeDB graph engine (Slice M2)
+OCTO_GRAPH_PASSWORD=<strong_random_password>
+OCTO_GRAPH_URL=http://root:<strong_random_password>@octo-graph:2480
+OCTO_GRAPH_MEMORY_LIMIT=1g
+OCTO_GRAPH_HEAP_MAX=768m
+
+# Optional multimodal embedder + visual reranker (Slice M4, comma-separated failover lists)
+OCTO_MULTIMODAL_EMBEDDING_URL=http://<mac-pro-tailscale>:8092/v1,http://<fallback-host>:8092/v1
+OCTO_MULTIMODAL_EMBEDDING_MODEL=Qwen/Qwen3-VL-Embedding-2B
+OCTO_MULTIMODAL_EMBEDDING_DIMENSIONS=1024
+OCTO_MULTIMODAL_RERANK_URL=http://<mac-pro-tailscale>:8096/v1
+OCTO_MULTIMODAL_RERANK_MODEL=Qwen/Qwen3-VL-Reranker-2B
+```
+
+### Step 3: Deploy the PG16 ParadeDB + VectorChord image and apply migrations
+```bash
+cd ~/apps/octo/deploy/gravebuster
+./deploy.sh
+```
+Confirm PostgreSQL 16 is running with `vector`, `vchord`, and `pg_search` active and `octo.embeddings.embedding` is `halfvec(1024)`:
+```bash
+docker compose exec -T octo-db psql -U postgres -d postgres -c \
+  "SELECT extname, extversion FROM pg_extension WHERE extname IN ('vector','vchord','pg_search') ORDER BY 1;"
+docker compose exec -T octo-db psql -U postgres -d postgres -c \
+  "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'octo.embeddings'::regclass AND attname = 'embedding';"
+```
+
+### Step 4: Run direct in-place 1024d RAG backfill
+Derived 512d vectors are pruned cleanly by the M1 migration; re-embed all canonical `octo.chunks` rows directly in place without dropping chunks or re-running PDF OCR:
+```bash
+docker compose exec -T octo-api npm run reembed -- --space text --batch 32
+```
+Verify hybrid ParadeDB BM25 + 1024d `vchordrq` retrieval returns hits on a real workspace via `POST /api/rag/query`.
+
+### Step 5: Verify ArcadeDB and project canonical epistemic ledgers
+Confirm `octo-graph` is healthy and project each workspace's canonical epistemic ledger into its reserved `ledger` namespace:
+```bash
+docker compose exec -T octo-graph wget -qO- http://localhost:2480/api/v1/ready
+# For each workspace with epistemic rows:
+curl -sf -X POST https://octodb.design-bakery.com/api/graph/project \
+  -H "Authorization: Bearer <workspace_rw_key>" \
+  -H "Content-Type: application/json" \
+  -d '{"workspaceId":"<workspace-uuid>"}'
+curl -sf "https://octodb.design-bakery.com/api/graph/health?workspaceId=<workspace-uuid>" \
+  -H "Authorization: Bearer <workspace_ro_key>"
+```
+
+### Step 6: Verify multimodal retrieval-to-reasoning round-trip & backups
+1. Upload a PNG diagram via `POST /api/files/upload` (triggers `rag_ingest_file` into `embedding_space = 'multimodal'` when `OCTO_MULTIMODAL_EMBEDDING_URL` is configured).
+2. Query with a key holding `['read', 'files']` scopes:
+   `POST /api/rag/query` with `{"workspaceId":"...","query":"architecture diagram","space":"both","includeMediaUrls":true}`.
+3. Fetch the returned `match.mediaUrl` without a `Bearer` header and confirm HTTP `200` with matching SHA-256 bytes; confirm a `['read']`-only key gets `403`.
+4. Run `./deploy/mac/backup.sh` and confirm both `octo-<stamp>.dump` (Postgres) and `octo-graph-<stamp>.tar.gz` (ArcadeDB online `BACKUP DATABASE`) are written and copied offsite.
+
+---
+
+## 7. Local Podman Testing (WSL)
 
 To test the container stack locally before deployment:
 ```bash

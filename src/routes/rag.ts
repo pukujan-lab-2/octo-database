@@ -33,9 +33,24 @@ import {
   type ChunkModality,
 } from '../rag/filters';
 import { fuseGraphMatches, GraphHit, parseGraphOption, RELATION_RE, seedDocuments } from '../rag/graph';
-import { RAG_CHUNKER, RAG_CHUNK_OVERLAP, RAG_CHUNK_SIZE, RAG_MODEL_VERSION, embedInBatches, ragChunkConfig } from '../rag/ingest';
+import {
+  RAG_CHUNKER,
+  RAG_CHUNK_OVERLAP,
+  RAG_CHUNK_SIZE,
+  RAG_MODEL_VERSION,
+  embedInBatches,
+  isIndexableImage,
+  ragChunkConfig,
+} from '../rag/ingest';
 import { chunkKey, chunkText, contentHash, extractText } from '../rag/pipeline';
-import { applyRerankScores, loadRerankConfigFromEnv, rerankCandidateCount, rerankScores } from '../rag/rerank';
+import {
+  applyRerankScores,
+  loadMultimodalRerankConfigFromEnv,
+  loadRerankConfigFromEnv,
+  multimodalRerankScores,
+  rerankCandidateCount,
+  rerankScores,
+} from '../rag/rerank';
 import { authenticateRequest, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
 import {
   dbAddDocumentLinks,
@@ -218,18 +233,32 @@ export async function handleRagRoutes(
     }
 
     const embeddingConfig = loadEmbeddingConfigFromEnv();
-    if (!embeddingConfig) {
-      sendJson(res, 503, {
-        error: 'EMBEDDING_PROVIDER_NOT_CONFIGURED: set OCTO_EMBEDDING_BASE_URL and OCTO_EMBEDDING_MODEL to ingest documents',
-      });
-      return true;
-    }
+    const multimodalConfig = loadMultimodalEmbeddingConfigFromEnv();
 
-    // An uploaded file (PDF, text) is indexed by the queue worker.
+    // An uploaded file (PDF, text, or image) is indexed by the queue worker.
     if (fileId && !isBatch) {
+      if (!embeddingConfig && !multimodalConfig) {
+        sendJson(res, 503, {
+          error: 'EMBEDDING_PROVIDER_NOT_CONFIGURED: set OCTO_EMBEDDING_BASE_URL and OCTO_EMBEDDING_MODEL to ingest documents',
+        });
+        return true;
+      }
       const file = await dbGetArchiveRecord(workspaceId, fileId);
       if (!file) {
         sendJson(res, 404, { error: 'NOT_FOUND: file not found in this workspace' });
+        return true;
+      }
+      const imageFile = isIndexableImage(file.mimeType);
+      if (imageFile && !multimodalConfig) {
+        sendJson(res, 503, {
+          error: 'MULTIMODAL_EMBEDDING_NOT_CONFIGURED: set OCTO_MULTIMODAL_EMBEDDING_URL to index image files',
+        });
+        return true;
+      }
+      if (!imageFile && !embeddingConfig) {
+        sendJson(res, 503, {
+          error: 'EMBEDDING_PROVIDER_NOT_CONFIGURED: set OCTO_EMBEDDING_BASE_URL and OCTO_EMBEDDING_MODEL to ingest documents',
+        });
         return true;
       }
       const { job } = await dbEnqueueJob(
@@ -240,6 +269,12 @@ export async function handleRagRoutes(
         {
           fileId,
           ...(typeof title === 'string' && title ? { title } : {}),
+          ...(typeof parsed['caption'] === 'string' && parsed['caption'].trim()
+            ? { caption: parsed['caption'].trim() }
+            : {}),
+          ...(parsed['locator'] && typeof parsed['locator'] === 'object' && !Array.isArray(parsed['locator'])
+            ? { locator: parsed['locator'] }
+            : {}),
           collection: defaultCol.value,
           ...(parsed['metadata'] ? { metadata: parsed['metadata'] } : {}),
           ...(typeof parsed['externalId'] === 'string' && parsed['externalId'].trim()
@@ -249,6 +284,13 @@ export async function handleRagRoutes(
         auth.principal.id
       );
       sendJson(res, 202, { jobId: job.id, state: job.state, fileId, collection: defaultCol.value });
+      return true;
+    }
+
+    if (!embeddingConfig) {
+      sendJson(res, 503, {
+        error: 'EMBEDDING_PROVIDER_NOT_CONFIGURED: set OCTO_EMBEDDING_BASE_URL and OCTO_EMBEDDING_MODEL to ingest documents',
+      });
       return true;
     }
 
@@ -489,6 +531,17 @@ export async function handleRagRoutes(
       return true;
     }
 
+    // Signing a /api/files/content URL grants byte-read access to octo.files.
+    // Enforce the `files` scope BEFORE body validation or provider probing.
+    if (includeMediaUrls !== undefined && typeof includeMediaUrls !== 'boolean') {
+      sendJson(res, 400, { error: 'includeMediaUrls must be a boolean' });
+      return true;
+    }
+    if (includeMediaUrls === true && !requireScope(auth, 'files')) {
+      scopeDenied(res, 'files');
+      return true;
+    }
+
     const graph = parseGraphOption(parsed['graph']);
     const spaceCheck = validateQuerySpace(parsed['space']);
     if (!spaceCheck.ok) {
@@ -510,10 +563,6 @@ export async function handleRagRoutes(
     }
     if (rerank !== undefined && typeof rerank !== 'boolean') {
       sendJson(res, 400, { error: 'rerank must be a boolean' });
-      return true;
-    }
-    if (includeMediaUrls !== undefined && typeof includeMediaUrls !== 'boolean') {
-      sendJson(res, 400, { error: 'includeMediaUrls must be a boolean' });
       return true;
     }
     if (typeof graph === 'string') {
@@ -588,7 +637,7 @@ export async function handleRagRoutes(
     }
 
     const multimodalConfig = needsMultimodal ? loadMultimodalEmbeddingConfigFromEnv() : null;
-    if (needsMultimodal && !multimodalConfig) {
+    if (querySpace === 'multimodal' && !multimodalConfig) {
       sendJson(res, 503, {
         error: 'MULTIMODAL_EMBEDDING_NOT_CONFIGURED: set OCTO_MULTIMODAL_EMBEDDING_URL to query the multimodal space',
       });
@@ -596,13 +645,15 @@ export async function handleRagRoutes(
     }
 
     const rerankConfig = rerank === false ? null : loadRerankConfigFromEnv();
-    if (rerank === true && !rerankConfig) {
+    const multimodalRerankConfig = rerank === false ? null : loadMultimodalRerankConfigFromEnv();
+    const hasActiveReranker = Boolean(rerankConfig || (querySpace !== 'text' && multimodalRerankConfig));
+    if (rerank === true && !hasActiveReranker) {
       sendJson(res, 503, { error: 'RERANK_NOT_CONFIGURED: set OCTO_RERANK_URL to rerank results' });
       return true;
     }
 
     const matchLimit = limit ?? 10;
-    const candidateCount = rerankConfig ? rerankCandidateCount(matchLimit) : matchLimit;
+    const candidateCount = hasActiveReranker ? rerankCandidateCount(matchLimit) : matchLimit;
     const baseFilter: RagDbFilter = {
       documentIds,
       titlePrefix,
@@ -623,6 +674,7 @@ export async function handleRagRoutes(
 
     let results: QueryMatch[] = [];
     let primaryVector: number[] = [];
+    let multimodalDegraded = false;
 
     if (querySpace === 'text') {
       const { vectors } = await embedTexts(embeddingConfig!, [queryText]);
@@ -632,31 +684,59 @@ export async function handleRagRoutes(
         embeddingSpace: 'text',
       });
     } else if (querySpace === 'multimodal') {
-      const { vectors } = await embedMultimodalInputs(multimodalConfig!, [
-        { text: queryText ?? undefined, imageUrl, imageBase64 },
-      ]);
-      primaryVector = vectors[0]!;
+      let mmVectors: number[][];
+      try {
+        ({ vectors: mmVectors } = await embedMultimodalInputs(multimodalConfig!, [
+          { text: queryText ?? undefined, imageUrl, imageBase64 },
+        ]));
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        sendJson(res, 503, { error: `MULTIMODAL_EMBEDDING_UNAVAILABLE: ${detail}` });
+        return true;
+      }
+      primaryVector = mmVectors[0]!;
       results = await dbMatchChunksHybrid(workspaceId, queryText ?? '', primaryVector, candidateCount, {
         ...baseFilter,
         embeddingSpace: 'multimodal',
       });
     } else {
-      const [textEmb, mmEmb] = await Promise.all([
-        embedTexts(embeddingConfig!, [queryText]),
-        embedMultimodalInputs(multimodalConfig!, [{ text: queryText, imageUrl, imageBase64 }]),
-      ]);
+      // space === 'both': embed text (required) and multimodal (fail-open with
+      // multimodalDegraded: true when the multimodal endpoint is unset or offline).
+      const textPromise = embedTexts(embeddingConfig!, [queryText]);
+      const mmPromise: Promise<number[] | null> = multimodalConfig
+        ? embedMultimodalInputs(multimodalConfig, [{ text: queryText, imageUrl, imageBase64 }])
+            .then((res) => res.vectors[0] ?? null)
+            .catch(() => {
+              multimodalDegraded = true;
+              return null;
+            })
+        : (() => {
+            multimodalDegraded = true;
+            return Promise.resolve(null);
+          })();
+
+      const [textEmb, mmVector] = await Promise.all([textPromise, mmPromise]);
       primaryVector = textEmb.vectors[0]!;
-      const [textHits, mmHits] = await Promise.all([
-        dbMatchChunksHybrid(workspaceId, queryText, primaryVector, candidateCount, {
+
+      if (mmVector) {
+        const [textHits, mmHits] = await Promise.all([
+          dbMatchChunksHybrid(workspaceId, queryText, primaryVector, candidateCount, {
+            ...baseFilter,
+            embeddingSpace: 'text',
+          }),
+          dbMatchChunksHybrid(workspaceId, queryText, mmVector, candidateCount, {
+            ...baseFilter,
+            embeddingSpace: 'multimodal',
+          }),
+        ]);
+        results = fuseSpaceMatches(textHits, mmHits).slice(0, candidateCount);
+      } else {
+        const textHits = await dbMatchChunksHybrid(workspaceId, queryText, primaryVector, candidateCount, {
           ...baseFilter,
           embeddingSpace: 'text',
-        }),
-        dbMatchChunksHybrid(workspaceId, queryText, mmEmb.vectors[0]!, candidateCount, {
-          ...baseFilter,
-          embeddingSpace: 'multimodal',
-        }),
-      ]);
-      results = fuseSpaceMatches(textHits, mmHits).slice(0, candidateCount);
+        });
+        results = textHits.slice(0, candidateCount);
+      }
     }
 
     if (graph && primaryVector.length > 0) {
@@ -673,7 +753,29 @@ export async function handleRagRoutes(
     }
 
     let reranked = false;
-    if (rerankConfig && queryText) {
+    const hasVisualCandidates = results.some((r) => r.modality && r.modality !== 'text');
+    const useMultimodalReranker = Boolean(
+      multimodalRerankConfig &&
+        (querySpace === 'multimodal' || (querySpace === 'both' && (hasVisualCandidates || !rerankConfig)))
+    );
+
+    if (useMultimodalReranker && results.length > 0) {
+      const scores = await multimodalRerankScores(
+        multimodalRerankConfig!,
+        { text: queryText ?? undefined, imageUrl, imageBase64 },
+        results.map((r) => ({ text: r.content, modality: r.modality }))
+      );
+      if (scores) {
+        results = applyRerankScores(results, scores);
+        reranked = true;
+      } else if (rerankConfig && queryText) {
+        const fallbackScores = await rerankScores(rerankConfig, queryText, results.map((r) => r.content));
+        if (fallbackScores) {
+          results = applyRerankScores(results, fallbackScores);
+          reranked = true;
+        }
+      }
+    } else if (rerankConfig && queryText && results.length > 0) {
       const scores = await rerankScores(rerankConfig, queryText, results.map((r) => r.content));
       if (scores) {
         results = applyRerankScores(results, scores);
@@ -703,7 +805,8 @@ export async function handleRagRoutes(
       query: queryText ?? null,
       space: querySpace,
       mode: graph ? 'hybrid+graph' : 'hybrid',
-      ...(rerankConfig ? { reranked } : {}),
+      ...(hasActiveReranker ? { reranked } : {}),
+      ...(multimodalDegraded ? { multimodalDegraded: true } : {}),
       matches: results,
     });
     return true;

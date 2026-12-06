@@ -219,8 +219,14 @@ function toArcadeLanguage(language: GraphLanguage): string {
  * markers inside strings (`'http://x'`, `'--'`, `'/*'`) can never swallow a trailing
  * mutating keyword the way order-sensitive regexes did. An unterminated literal keeps
  * its raw tail visible so hidden keywords still trip the guard.
+ *
+ * Comment syntax follows each engine's grammar: `--` is a line comment only in SQL;
+ * in Cypher it is the anonymous undirected relationship pattern (`MATCH (a)--(b)`) and
+ * in Gremlin-Groovy the decrement operator, so stripping it there would hide live
+ * keywords from the guard. Slash-slash line comments and slash-star block comments
+ * are comments in all three languages.
  */
-function stripLiteralsAndComments(statement: string): string {
+function stripLiteralsAndComments(statement: string, language: GraphLanguage): string {
   const n = statement.length;
   let out = '';
   let i = 0;
@@ -255,7 +261,10 @@ function stripLiteralsAndComments(statement: string): string {
       out += ' ';
       continue;
     }
-    if ((ch === '/' && statement[i + 1] === '/') || (ch === '-' && statement[i + 1] === '-')) {
+    if (
+      (ch === '/' && statement[i + 1] === '/') ||
+      (language === 'sql' && ch === '-' && statement[i + 1] === '-')
+    ) {
       const end = statement.indexOf('\n', i);
       i = end === -1 ? n : end;
       out += ' ';
@@ -273,7 +282,7 @@ function stripLiteralsAndComments(statement: string): string {
  * `readonly` security group.
  */
 export function isMutatingGraphQuery(language: GraphLanguage, statement: string): boolean {
-  const cleaned = stripLiteralsAndComments(statement);
+  const cleaned = stripLiteralsAndComments(statement, language);
   if (language === 'cypher') {
     return /\b(CREATE|MERGE|DELETE|DETACH|SET|REMOVE|DROP|ALTER|LOAD\s+CSV|CALL\s+dbms\.security)\b/i.test(cleaned);
   }

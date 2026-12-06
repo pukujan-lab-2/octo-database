@@ -276,6 +276,27 @@ describe('read-only statement guard', () => {
       assertReadOnlyQuery('cypher', "MATCH (n) WHERE n.x = ' SET n.hacked = true")
     ).toThrow(/READ_ONLY_VIOLATION/);
   });
+
+  it('does not treat Cypher undirected patterns or Gremlin decrement as comments (residual M2-H1)', () => {
+    // `--` is a line comment only in SQL: in Cypher it is the anonymous undirected
+    // relationship pattern; in Gremlin-Groovy the decrement operator.
+    for (const stmt of [
+      "MATCH (a)--(b) SET a.name = 'x' RETURN a",
+      'MATCH (a)-->(b) DETACH DELETE b',
+      "MATCH (a)--(b) MERGE (c:Evil {k:'e'})",
+    ]) {
+      expect(() => assertReadOnlyQuery('cypher', stmt)).toThrow(/READ_ONLY_VIOLATION/);
+    }
+    expect(() =>
+      assertReadOnlyQuery('gremlin', "def c=g.V().count().next();c--;g.addV('evil')")
+    ).toThrow(/READ_ONLY_VIOLATION/);
+  });
+
+  it('still allows read-only Cypher undirected patterns, Gremlin decrements, and SQL -- comments', () => {
+    expect(isMutatingGraphQuery('cypher', 'MATCH (a)--(b) RETURN a, b')).toBe(false);
+    expect(isMutatingGraphQuery('gremlin', 'def c=g.V().count().next();c--;c')).toBe(false);
+    expect(isMutatingGraphQuery('sql', 'SELECT * FROM Person -- DROP TYPE Evil')).toBe(false);
+  });
 });
 
 describe('tenant routing, provisioning, and _ro/_rw credential separation', () => {

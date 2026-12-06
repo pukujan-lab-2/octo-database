@@ -235,6 +235,18 @@ test.describe('Slice M2 — ArcadeDB Graph Machinery', () => {
     expect(smuggled.status()).toBe(403);
     expect((await smuggled.json()).error).toBe('READ_ONLY_VIOLATION');
 
+    // Read-only guard must not treat Cypher's undirected pattern `--` as a comment.
+    const undirected = await request.post('/api/graph/query', {
+      headers: bearer(readKey.rawSecret),
+      data: {
+        workspaceId: ws,
+        language: 'cypher',
+        query: "MATCH (a)--(b) SET a.hacked = true RETURN a",
+      },
+    });
+    expect(undirected.status()).toBe(403);
+    expect((await undirected.json()).error).toBe('READ_ONLY_VIOLATION');
+
     // Reserved `ledger` namespace -> 400 RESERVED_NAMESPACE on execute & upsert.
     const ledgerExec = await request.post('/api/graph/execute', {
       headers: bearer(writeKey.rawSecret),

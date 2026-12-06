@@ -10,13 +10,13 @@ Say an agent working on another project needs to store files, search documents a
 |---|---|
 | `octo-web` | Caddy serving the built Vite single-page app (`frontend/`) |
 | `octo-api` | Node running `src/server/index.ts`: the HTTP API, the MCP endpoint, the job queue and schedulers |
-| `octo-db` | Postgres 16 with pgvector. Holds the control database and every workspace database |
-| `octo-graph` | FalkorDB, one graph per workspace, on the `octo-graph-data` volume |
+| `octo-db` | Postgres 16 with ParadeDB (`pg_search` BM25), VectorChord (`vchord` RaBitQ), and `pgvector` (`halfvec(1024)`). Holds the control database and every workspace database |
+| `octo-graph` | ArcadeDB (`arcadedata/arcadedb:26.11.1`, Apache 2.0), per-workspace + per-namespace isolated databases (`octo_ws_<uuid_hex>__<namespace>`) with per-DB `_ro`/`_rw` credentials, on the `octo-graph-data` volume |
 | `octo-embed` | The embedding model (an OpenAI-compatible `/embeddings` endpoint) |
 | `octo-phoenix` | Phoenix, the trace viewer |
 | `octo-cloudflared` | The Cloudflare tunnel that serves `octodb.design-bakery.com` |
 
-The compose file is `deploy/gravebuster/docker-compose.yml`; the VPS adds `docker-compose.vps.yml`. A push to the `production` branch makes Komodo redeploy (`octo-deploy-on-push`). Umami, the PDF reader and the reranker run outside this compose file; Octo reaches them by URL (`OCTO_UMAMI_URL`, `OCTO_READER_URL`, `OCTO_RERANK_URL`).
+The compose file is `deploy/gravebuster/docker-compose.yml`; the VPS adds `docker-compose.vps.yml`. A push to the `production` branch makes Komodo redeploy (`octo-deploy-on-push`). Umami, the PDF reader, the text/multimodal rerankers, and the optional multimodal embedder run outside this compose file; Octo reaches them by URL (`OCTO_UMAMI_URL`, `OCTO_READER_URL`, `OCTO_RERANK_URL`, `OCTO_MULTIMODAL_EMBEDDING_URL`, `OCTO_MULTIMODAL_RERANK_URL`).
 
 ## Who can call Octo
 
@@ -76,7 +76,7 @@ So a query that forgets its `WHERE workspace_id = …` still returns only the ca
 
 What `octo_service` still does on a request: login and key lookup before an identity exists, the membership check itself, public share and media lookups, the jobs and activity control writes, MFA and confirm secrets, and reading other members' emails for the Umami team. On those paths the workspace boundary is the query's own filter.
 
-**3. A database per workspace.** `src/server/provisioning.ts` creates `octo_ws_<slug>_<random>` with its own login role `<db>_rw` (`NOSUPERUSER NOCREATEDB NOCREATEROLE`), revokes `CONNECT` from everyone else, and enables `vector`. This runs on a separate admin connection (`OCTO_ADMIN_URL`). The catalog row goes into `octo.workspace_databases`, and the role's password is stored encrypted. A workspace gets its database automatically when it is created through the API (`src/server/auto-provision.ts`, best effort); sign-in sandboxes do not.
+**3. A database per workspace.** `src/server/provisioning.ts` creates `octo_ws_<slug>_<random>` with its own login role `<db>_rw` (`NOSUPERUSER NOCREATEDB NOCREATEROLE`), revokes `CONNECT` from everyone else, and best-effort enables `vector`, `vchord`, and `pg_search`. This runs on a separate admin connection (`OCTO_ADMIN_URL`). The catalog row goes into `octo.workspace_databases`, and the role's password is stored encrypted. A workspace gets its database automatically when it is created through the API (`src/server/auto-provision.ts`, best effort); sign-in sandboxes do not.
 
 **The SQL surface** (`POST /api/workspaces/:id/query`, `src/server/query.ts`) connects as that workspace's `_rw` role, never as an admin. Without the `write` scope the statement runs in `BEGIN READ ONLY`. Results cap at 1,000 rows by default and 10,000 at most; statements time out after 30 seconds.
 
@@ -88,19 +88,24 @@ What `octo_service` still does on a request: login and key lookup before an iden
 
 Upload (`src/routes/files.ts`) writes the bytes to R2 first, then the catalog row, and deletes the object if the row fails. Publishing copies the object to the public bucket and returns `<public base>/<fileId>` (`src/storage/publish-service.ts`). Archiving moves cold files to Google Drive: copy, verify by SHA-256, record the state, then delete the R2 copy. Restoring copies back and keeps the Drive copy (`src/storage/archive-service.ts`). Archive and restore run as queued jobs (`src/jobs/worker.ts`); the queue drains every minute and the retention sweep runs hourly (`src/server/queue.ts`). File states: `active_r2`, `archiving`, `archived_drive`, `restoring`, `reconciliation_required`.
 
-### Document search (RAG)
+### Document search (RAG v2 & multimodal)
 
-**Ingest** (`src/rag/ingest.ts`): text is chunked by paragraph (800 characters, 100 overlap). PDFs are read page by page by a PaddleOCR-VL reader (`OCTO_READER_URL`), falling back to the PDF's text layer, and passages whose numbers are not on the page are dropped. Uploading an indexable file queues an ingest job automatically.
+**Ingest** (`src/rag/ingest.ts`): text is chunked by paragraph (800 characters, 100 overlap) with optional `collection`, `externalId` upsert, and JSONB `metadata`; single or batch (1–100) ingest is supported. PDFs are read page by page by a PaddleOCR-VL reader (`OCTO_READER_URL`), falling back to the PDF's text layer, and passages whose numbers are not on the page are dropped. When `OCTO_MULTIMODAL_EMBEDDING_URL` is configured (comma-separated failover list), image uploads (`image/png`, `image/jpeg`, `image/webp`) and rendered PDF pages are also indexed into `embedding_space = 'multimodal'` with `modality` (`image` / `pdf_page`), `media_file_id`, and `locator`; unreachable multimodal endpoints degrade gracefully without blocking uploads or `text`-space indexing.
 
-**Embeddings** (`src/rag/embeddings.ts`) come from any OpenAI-compatible endpoint (`OCTO_EMBEDDING_*`; default model `qwen3-embedding:0.6b`). Vectors are cut to 512 dimensions, normalized, and stored as `halfvec(512)` with an HNSW cosine index.
+**Embeddings** (`src/rag/embeddings.ts`) come from any OpenAI-compatible endpoint (`OCTO_EMBEDDING_*`; default CPU text model `qwen3-embedding:0.6b`, native 1024d; optional `Qwen3-VL-Embedding-2B` at 1024d MRL for `multimodal`). Vectors are normalized and stored as `halfvec(1024)` indexed with VectorChord RaBitQ (`vchordrq`, falling back cleanly to `hnsw` on stock `pgvector:pg16` clusters). `scripts/reembed-rag.ts` rebuilds derived embeddings directly in place from canonical `octo.chunks` without touching chunks or re-running OCR.
 
-**Search** is one SQL function, `octo.match_chunks_hybrid`. It runs a vector search and a full-text search (`ts_rank`, not true BM25), each taking 4× the limit, and fuses them with reciprocal rank fusion (k=60). Filters (`documentIds`, `titlePrefix`, `latestVersionOnly`) apply inside the search, before the limit. The function checks workspace access once per search instead of per row. It is `SECURITY DEFINER`, which took a 133k-row search from about 80 s to about 1 s (#396).
+**Search** is `octo.match_chunks_hybrid` (with `octo.search_chunks_bm25` and `octo.metadata_matches`). It runs a vector search and a ParadeDB BM25 lexical search (`pg_search`, falling back cleanly to pre-limit filtered `content_tsv` FTS on stock PG16 or if BM25 yields fewer than `4 × limit` filtered rows), each taking 4× the limit, and fuses them with reciprocal rank fusion (k=60). Filters (`collection`, `collections`, `metadata` JSONB operators, `modality`, `documentIds`, `titlePrefix`, `latestVersionOnly`), `minSimilarity`, and `space` (`text` | `multimodal` | `both`) apply inside retrieval before the final limit. When `space: 'both'` encounters an unreachable multimodal endpoint, the query degrades cleanly to `text` matches (`multimodalDegraded: true`); `space: 'multimodal'` fails closed with `503`. Requesting `includeMediaUrls: true` requires both `read` and `files` scopes and returns short-lived HMAC-signed `/api/files/content` URLs bound to the issuing API key's `keyId` (re-checked live against `octo.api_keys` and workspace membership on every fetch).
 
-**Reranking** (`src/rag/rerank.ts`) is on by default when `OCTO_RERANK_URL` is set. It may list several URLs, tried in order. It reranks `min(max(limit×2, 20), 50)` candidates. If no reranker answers, the fused order stands. `rerank: false` skips it.
+**Reranking** (`src/rag/rerank.ts`) is on by default when `OCTO_RERANK_URL` is set (and uses `OCTO_MULTIMODAL_RERANK_URL` first for visual/multimodal hits when configured). Both accept comma-separated failover URLs and fall back cleanly to fused RRF order if unreachable. `rerank: false` skips reranking.
 
-### Knowledge ledger and graph
+### Knowledge ledger and graph (ArcadeDB)
 
-Claims, evidence, beliefs and their links are recorded in Postgres with valid time, and you can ask what was believed as of a date (`query_claims_as_of`, `query_belief_as_of`). **Postgres is canonical; the graph is a rebuildable copy.** The projector (`src/graph/projector.ts`) deletes a workspace's graph `octo_ws_<uuid>` in FalkorDB and rebuilds it from the ledger rows, so the same rows always give the same graph. Projection runs on request (`POST /api/graph/project`) or as a `graph_rebuild` job, not automatically on writes. `/api/graph/health` reports how stale the graph is. Reads go through Octo with `GRAPH.RO_QUERY` (`src/routes/graph.ts`); the graph name comes from the authenticated workspace, never from the caller.
+Claims, evidence, beliefs and their links are recorded in Postgres with valid time, and you can ask what was believed as of a date (`query_claims_as_of`, `query_belief_as_of`).
+
+**ArcadeDB (`src/graph/arcadedb-client.ts`, `src/routes/graph.ts`)** provides isolated per-workspace, per-namespace databases (`octo_ws_<uuid_hex>__<namespace>`), derived strictly server-side from the authenticated workspace and validated namespace slug, with encrypted per-DB `_ro` (`readonly`) and `_rw` (`admin`) credentials cataloged in `octo.workspace_graph_namespaces` under RLS + `tenant_scope_fence`:
+
+- **Reserved `ledger` namespace:** **Postgres is canonical; the `ledger` graph is a rebuildable copy.** `POST /api/graph/project` (`src/graph/projector.ts`) rebuilds only `octo_ws_<uuid_hex>__ledger` and never touches app-owned namespaces. `/api/graph/execute` and `/api/graph/upsert` refuse `namespace: 'ledger'` (`400 RESERVED_NAMESPACE`).
+- **App-owned namespaces (`default`, `code`, `editorial`, ...):** Adopters define their own vertex/edge schemas and direct typed edges via `POST /api/graph/upsert` and `POST /api/graph/execute` (`_rw` user, `/api/v1/command/<db>`), inspect them via `GET /api/graph/schema` and `GET /api/graph/namespaces`, and run read-only OpenCypher, ArcadeDB SQL, or Gremlin queries via `POST /api/graph/query` (single-pass read-only guard + `_ro` user on `/api/v1/query/<db>`). `/api/graph/health` reports `engine: 'arcadedb'`, watermark staleness, and namespace count.
 
 ### Analytics
 
@@ -125,7 +130,7 @@ The relay (`/api/vault/relay/<route>`, `src/routes/vault-relay.ts`) swaps the le
 
 ## MCP
 
-`src/mcp/server.ts` builds one MCP server with 35 tools: workspaces, keys, workspace SQL, files, documents and search, the ledger and graph, ops, and analytics. It runs two ways: Streamable HTTP at `/mcp` (stateless, a fresh server per request) and stdio (`npm run mcp`).
+`src/mcp/server.ts` builds one MCP server with 49 tools: workspaces, keys, workspace SQL, files, documents and search (RAG v2 + multimodal), the ledger and ArcadeDB graph, ops, and analytics. It runs two ways: Streamable HTTP at `/mcp` (stateless, a fresh server per request) and stdio (`npm run mcp`).
 
 **The MCP adapter adds no policy of its own.** Each tool calls the HTTP API over loopback with the caller's own token (`src/mcp/client.ts`), so a tool is refused exactly when the matching route would be.
 
@@ -192,7 +197,7 @@ No web framework, no DI container, no ORM, no event bus. The raw-`http` ordered 
 
 ## Known gaps
 
-These are true of `main` today. Each is a fact to plan around, not a decision. The race and failure ones are pinned as expected failures in `verification/tla/` (see `docs/PDD.md` section 8).
+These are true of `main` today. Each is a fact to plan around, not a decision. The race and failure ones are pinned as expected failures in `verification/tla/` (single-component TLC models) and `verification/quint/` (multi-component Quint models, see `verification/quint/README.md` and `docs/research/2026-12-05-machinery-upgrade-decisions-and-metrics.md`).
 
 - **The nightly backup misses workspace databases.** `deploy/mac/backup.sh` runs `pg_dump -d postgres`, so only the control database is saved (#202).
 - **Row-level security depends on configuration.** If `OCTO_DB_URL` and `OCTO_SERVICE_URL` are unset, both pools fall back to `DATABASE_URL`, a superuser, and RLS filters nothing (#111). Production sets both.
@@ -204,4 +209,3 @@ These are true of `main` today. Each is a fact to plan around, not a decision. T
 - **Confirm codes and the fifteen-minute window are in memory**, lost on restart and not shared between processes. Revoking a key needs the `delete` scope but no confirmation.
 - **Google sign-in sends no OAuth `state` parameter**, and reads the `id_token` without checking its signature (it comes straight from Google's token endpoint).
 - **`files.content_hash` is not a hash**; it holds `stored-<bytes>`. The real SHA-256 is `archive_hash`.
-- The root `.env.example` still says `OCTO_EMBEDDING_DIMENSIONS=1024`; the code and the deploy example use 512.

@@ -28,6 +28,8 @@ export interface PrincipalMediaClaims {
   fileId: string;
   workspaceId: string;
   principalId: string;
+  /** Present when issued for a DB-backed API key; re-verified live on fetch. */
+  keyId?: string;
 }
 
 export interface ShareMediaClaims {
@@ -44,9 +46,11 @@ function sign(payload: string): string {
 }
 
 function encodeClaims(claims: MediaClaims, expiresAt: number): string {
-  return claims.kind === 'principal'
-    ? `principal:${claims.fileId}:${claims.workspaceId}:${claims.principalId}:${expiresAt}`
-    : `share:${claims.fileId}:${claims.workspaceId}:${claims.shareId}:${expiresAt}`;
+  if (claims.kind === 'principal') {
+    const base = `principal:${claims.fileId}:${claims.workspaceId}:${claims.principalId}:${expiresAt}`;
+    return claims.keyId ? `${base}:${claims.keyId}` : base;
+  }
+  return `share:${claims.fileId}:${claims.workspaceId}:${claims.shareId}:${expiresAt}`;
 }
 
 /**
@@ -77,6 +81,9 @@ export function signMediaUrl(
 
   if (claims.kind === 'principal') {
     params.set('principalId', claims.principalId);
+    if (claims.keyId) {
+      params.set('keyId', claims.keyId);
+    }
   } else {
     params.set('shareId', claims.shareId);
   }
@@ -92,6 +99,7 @@ export function verifyMediaToken(params: URLSearchParams): MediaClaims | null {
   const sig = params.get('sig');
   const principalId = params.get('principalId');
   const shareId = params.get('shareId');
+  const keyId = params.get('keyId');
 
   if (!fileId || !workspaceId || !exp || !sig) return null;
 
@@ -102,7 +110,9 @@ export function verifyMediaToken(params: URLSearchParams): MediaClaims | null {
 
   let claims: MediaClaims;
   if (principalId) {
-    claims = { kind: 'principal', fileId, workspaceId, principalId };
+    claims = keyId
+      ? { kind: 'principal', fileId, workspaceId, principalId, keyId }
+      : { kind: 'principal', fileId, workspaceId, principalId };
   } else if (shareId) {
     claims = { kind: 'share', fileId, workspaceId, shareId };
   } else {

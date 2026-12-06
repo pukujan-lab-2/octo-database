@@ -313,7 +313,13 @@ export async function handleFilesRoutes(
       // capped at the share's own expiry.
       const fallback = auth.share
         ? { kind: 'share' as const, fileId, workspaceId, shareId: auth.share.shareId }
-        : { kind: 'principal' as const, fileId, workspaceId, principalId };
+        : {
+            kind: 'principal' as const,
+            fileId,
+            workspaceId,
+            principalId,
+            ...(auth.keyId ? { keyId: auth.keyId } : {}),
+          };
       res.writeHead(302, {
         Location: signMediaUrl('/api/files/content', fallback, 3600, auth.share?.validUntil ?? null),
       });

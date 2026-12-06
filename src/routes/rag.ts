@@ -786,6 +786,8 @@ export async function handleRagRoutes(
     results = applyScoreThresholds(results, thresholds).slice(0, matchLimit);
 
     if (includeMediaUrls) {
+      const signingKeyId =
+        auth.apiKey?.keyId && UUID_RE.test(auth.apiKey.keyId) ? auth.apiKey.keyId : undefined;
       results = results.map((match) =>
         match.mediaFileId
           ? {
@@ -795,6 +797,7 @@ export async function handleRagRoutes(
                 fileId: match.mediaFileId,
                 workspaceId,
                 principalId: auth.principal.id,
+                ...(signingKeyId ? { keyId: signingKeyId } : {}),
               }),
             }
           : match

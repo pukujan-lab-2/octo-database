@@ -12,7 +12,7 @@ import { deleteUmamiWebsite, umamiConfigured } from '../lib/umami';
 import { authenticateRequest, effectiveWorkspaceRole, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
 import { autoProvisionWorkspaceDatabase } from '../server/auto-provision';
 import { confirmGate } from '../server/confirm';
-import { dbCountTransientFiles, dbCreateWorkspaceAtomic, dbDeleteWorkspaceAtomic, dbGetAuthorizedWorkspaces, dbGetWorkspaceBrief, dbGetWorkspaceById, dbGetWorkspaceDatabase, dbGetWorkspaceMembership, dbGetWorkspaceUmami, dbInsertWorkspaceDatabase, dbListWorkspaceDatabases, dbListWorkspaceStorageKeys, dbRecordActivity, dbSetWorkspaceBrief, dbSetWorkspaceDatabaseCredential, query } from '../server/db';
+import { dbCountTransientFiles, dbCreateWorkspaceAtomic, dbDeleteWorkspaceAtomic, dbGetAuthorizedWorkspaces, dbGetWorkspaceBrief, dbGetWorkspaceById, dbGetWorkspaceDatabase, dbGetWorkspaceMembership, dbGetWorkspaceUmami, dbInsertWorkspaceDatabase, dbListGraphNamespaces, dbListWorkspaceDatabases, dbListWorkspaceStorageKeys, dbRecordActivity, dbSetWorkspaceBrief, dbSetWorkspaceDatabaseCredential, query } from '../server/db';
 import { readJsonObject, sendJson } from '../server/http';
 import { databaseSizes, dropProvisionedDatabase, provisionDatabase, provisioningConfigured } from '../server/provisioning';
 import { graphClient, UUID_PATTERN } from '../server/runtime';
@@ -391,9 +391,10 @@ export async function handleWorkspacesRoutes(
 
     const storageKeys = await dbListWorkspaceStorageKeys(workspaceId);
 
-    // Read the catalog row before the delete: the cascade removes it, and the
-    // database and role it names are not reachable by any cascade.
+    // Read the catalog rows before the delete: the cascade removes them, and the
+    // external databases/roles they name are not reachable by any cascade.
     const provisioned = await dbGetWorkspaceDatabase(workspaceId);
+    const graphNamespaces = graphClient ? await dbListGraphNamespaces(workspaceId) : [];
     const umami = await dbGetWorkspaceUmami(workspaceId);
 
     // The transaction re-checks the transient state, closing the window between
@@ -433,7 +434,10 @@ export async function handleWorkspacesRoutes(
     let orphanedGraph = false;
     if (graphClient) {
       try {
-        await graphClient.deleteGraph(workspaceId);
+        await graphClient.deleteWorkspaceGraphs(
+          workspaceId,
+          graphNamespaces.map((entry) => entry.namespace)
+        );
       } catch (err) {
         console.error(
           `[workspaces] failed to delete graph for ${workspaceId}:`,

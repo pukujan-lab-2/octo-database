@@ -51,32 +51,32 @@ services:
     networks:
       - octo-internal
 
-  # FalkorDB: the per-workspace graph engine (issue #12). One graph per workspace,
-  # named server-side from the authenticated workspace UUID inside Octo's mediation
-  # path. It joins the internal network only -- no published port -- so the sole way
-  # to reach a graph is through Octo's API/MCP, which holds the password. requirepass
-  # is an access gate, not a tenant boundary: anyone holding it can query every
-  # graph, so nothing outside octo_internal may have it.
+  # ArcadeDB (Apache 2.0): per-workspace, per-namespace property graph engine (Slice M2).
+  # Database names are derived strictly server-side from the authenticated workspace UUID
+  # and validated namespace slug (`octo_ws_<uuid_hex>__<namespace>`), with per-DB `_ro`
+  # and `_rw` engine users stored encrypted in Postgres.
   #
-  # Pinned to an explicit upstream tag, never ${IMAGE_TAG}, so rollback.sh keeps
-  # addressing the same engine build. No depends_on from octo-api: the graph is
-  # optional and must never gate API startup. A graph is a rebuildable projection of
-  # canonical Postgres, so AOF is off and there is no data volume -- durability is
-  # Postgres, not this container.
+  # Joins the internal network only -- no published port -- so the sole way to reach a
+  # graph is through Octo's API/MCP. Pinned to an explicit upstream tag, never ${IMAGE_TAG},
+  # so rollback.sh keeps addressing the same engine build. No depends_on from octo-api:
+  # the graph is optional and must never gate API startup.
   octo-graph:
-    image: falkordb/falkordb-server:6.0.1
+    image: arcadedata/arcadedb:26.11.1
     container_name: octo-graph
     restart: unless-stopped
     environment:
-      # --maxmemory sits below the container cap so the engine refuses writes and
-      # degrades, instead of growing into an OOM kill. It is in-memory: the cap
-      # protects the host.
-      REDIS_ARGS: "--requirepass ${OCTO_GRAPH_PASSWORD:-graphpassword} --maxmemory ${OCTO_GRAPH_MAXMEMORY:-768mb}"
+      ARCADEDB_SETTINGS: "-Darcadedb.server.rootPassword=${OCTO_GRAPH_PASSWORD:-graphpassword}"
+      JAVA_OPTS: "-Xms256m -Xmx${OCTO_GRAPH_HEAP_MAX:-768m}"
     mem_limit: ${OCTO_GRAPH_MEMORY_LIMIT:-1g}
     volumes:
-      # Keeps the save file across a recreate (image update, --force-recreate).
-      # Postgres stays canonical; this only spares a rebuild.
-      - octo-graph-data:/var/lib/falkordb/data
+      - octo-graph-data:/home/arcadedb/databases
+      - octo-graph-config:/home/arcadedb/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:2480/api/v1/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
     networks:
       - octo-internal
 
@@ -126,3 +126,5 @@ volumes:
     name: octo-file-data
   octo-graph-data:
     name: octo-graph-data
+  octo-graph-config:
+    name: octo-graph-config

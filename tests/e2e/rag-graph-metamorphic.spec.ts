@@ -16,7 +16,7 @@
  * Search runs the SQL function POST /api/rag/query calls, with fixtures seeded
  * directly, because CI has no embedding provider (as rag-hybrid-retrieval.spec.ts
  * does). Reranking's "only reorders" relation is a unit test:
- * tests/unit/rerank-metamorphic.test.ts. The graph half needs FalkorDB and is
+ * tests/unit/rerank-metamorphic.test.ts. The graph half needs ArcadeDB and is
  * skipped where none is configured.
  */
 
@@ -254,7 +254,7 @@ test.describe('Graph metamorphic relations', () => {
   test('MR-G1 and MR-G2: projection is repeatable and ignores other workspaces', async ({ request }) => {
     const mine = await writerFor(request);
     const probe = await project(request, mine.token, mine.workspaceId);
-    test.skip(probe.status() === 503, 'A FalkorDB engine is required for the graph relations');
+    test.skip(probe.status() === 503, 'An ArcadeDB engine is required for the graph relations');
     expect(probe.status()).toBe(200);
 
     await recordLedger(request, mine.token, mine.workspaceId, 'north');

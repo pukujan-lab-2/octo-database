@@ -1,27 +1,26 @@
 /**
- * Graph projector (issue #12, slice C).
+ * Graph projector (issue #12 / Slice M2 ArcadeDB).
  *
- * PostgreSQL is canonical; the graph is a rebuildable read model of the epistemic
- * ledger. This module turns canonical rows into a FalkorDB graph, and its only
+ * PostgreSQL is canonical; the `ledger` namespace graph is a rebuildable read model
+ * of the epistemic ledger. This module turns canonical rows into the workspace's
+ * isolated `ledger` ArcadeDB database (`octo_ws_<uuid_hex>__ledger`), and its only
  * contract is that a rebuild from the same canonical rows yields the same graph --
  * the graph carries no state a rebuild cannot reproduce.
  *
- * The shape is deliberately destroy-and-rebuild rather than incremental: the ledger
- * is append-only and per-workspace graphs are small, so "delete, then write" is both
- * simpler and always correct, where an incremental path would have to reason about
- * revisions, supersessions, and deletes that the ledger never performs.
- *
- * The graph name is derived from the workspace by the client, never accepted here, so
- * a projection cannot name another workspace's graph.
+ * App-owned namespaces (`default`, `code`, `editorial`, ...) live in separate
+ * ArcadeDB databases and are NEVER touched by a ledger projection rebuild.
  */
 
-import type { GraphClient } from './falkordb-client';
+import { LEDGER_NAMESPACE, type GraphClient } from './arcadedb-client';
 
 /** Bumped when the node/edge shape changes; stored so staleness is visible. */
 export const GRAPH_SCHEMA_VERSION = '1';
 
-/** The labels whose `id` the projector MERGEs and MATCHes on. */
-const INDEXED_LABELS = ['Entity', 'Claim', 'Evidence', 'Perspective', 'Belief'] as const;
+/** The vertex types whose `id` the projector MERGEs and MATCHes on. */
+const VERTEX_TYPES = ['Entity', 'Claim', 'Evidence', 'Perspective', 'Belief'] as const;
+
+/** The edge types emitted by the ledger projection. */
+const EDGE_TYPES = ['SUBJECT', 'ABOUT', 'HELD_BY', 'CITES', 'RELATES'] as const;
 
 export interface ProjectionInput {
   entities: Array<{ id: string; name: string; entityType: string }>;
@@ -82,7 +81,7 @@ function batches<T>(rows: T[], size = 500): T[][] {
 /**
  * Graph properties hold only primitives, so every row is flattened before it is
  * sent: `pg` hands back timestamps as `Date` objects and provenance as an object,
- * neither of which the engine accepts.
+ * neither of which OpenCypher accepts as property values.
  */
 function graphRows(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   return rows.map((row) => {
@@ -97,23 +96,36 @@ function graphRows(rows: Array<Record<string, unknown>>): Array<Record<string, u
 }
 
 /**
- * Rebuilds one workspace's graph from canonical rows. Deletes the existing graph
- * first, so a partially-written prior projection cannot survive, then writes nodes
- * and edges. Returns the projected counts for the health row.
+ * Rebuilds one workspace's `ledger` namespace graph from canonical rows. Drops
+ * ONLY the `ledger` database first (never touching app namespaces), creates the
+ * vertex/edge types and unique `id` indexes, then writes nodes and edges.
+ * Returns the projected counts for the health row.
  */
 export async function projectWorkspaceGraph(
   client: GraphClient,
   workspaceId: string,
   data: ProjectionInput
 ): Promise<ProjectionCounts> {
-  await client.deleteGraph(workspaceId);
+  await client.deleteGraph(workspaceId, LEDGER_NAMESPACE);
 
-  // Index the `id` the projector MERGEs and MATCHes on. Without an index every MERGE
-  // scans the whole label, making a rebuild quadratic in the workspace's row count.
-  // The graph was just deleted, so no index exists yet -- a rebuild always starts
-  // from a clean graph, so these never collide with an existing index.
-  for (const label of INDEXED_LABELS) {
-    await client.rwQuery(workspaceId, `CREATE INDEX FOR (n:${label}) ON (n.id)`);
+  // Create vertex types and unique `id` indexes upfront so every MERGE uses an
+  // index lookup and queries against an empty ledger still resolve schema types.
+  for (const label of VERTEX_TYPES) {
+    await client.rwQuery(workspaceId, `CREATE VERTEX TYPE ${label} IF NOT EXISTS`, undefined, {
+      language: 'sql',
+    });
+    await client.rwQuery(workspaceId, `CREATE PROPERTY ${label}.id IF NOT EXISTS STRING`, undefined, {
+      language: 'sql',
+    });
+    await client.rwQuery(workspaceId, `CREATE INDEX IF NOT EXISTS ON ${label} (id) UNIQUE`, undefined, {
+      language: 'sql',
+    });
+  }
+
+  for (const edgeType of EDGE_TYPES) {
+    await client.rwQuery(workspaceId, `CREATE EDGE TYPE ${edgeType} IF NOT EXISTS`, undefined, {
+      language: 'sql',
+    });
   }
 
   for (const chunk of batches(data.entities)) {

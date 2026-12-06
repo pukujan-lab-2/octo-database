@@ -1,16 +1,100 @@
 /**
- * The projected workspace graph: rebuild, health, and query.
+ * Workspace graph machinery (Slice M2 — ArcadeDB).
  *
- * One route family, dispatched by src/server/index.ts. Returns true when this
- * family handled the request.
+ * Seven routes, one family, dispatched by src/server/index.ts:
+ *   - POST /api/graph/query       (read,  member+)   read-only Cypher/SQL/Gremlin as `_ro`
+ *   - POST /api/graph/execute     (write, operator+) read-write Cypher/SQL/Gremlin/DDL as `_rw` (refuses `ledger`)
+ *   - POST /api/graph/upsert      (write, operator+) idempotent batch node + typed edge upsert (refuses `ledger`)
+ *   - GET  /api/graph/schema      (read,  member+)   vertex types, edge types, properties, indexes, counts
+ *   - GET  /api/graph/namespaces  (read,  member+)   provisioned graph namespaces for the workspace
+ *   - POST /api/graph/project     (write, operator+) rebuild reserved `ledger` namespace from epistemic ledger
+ *   - GET  /api/graph/health      (read,  member+)   projection staleness/watermark + ArcadeDB status & namespace count
+ *
+ * Every route enforces authentication, scope, workspace binding, and workspace
+ * membership BEFORE input validation of non-workspace fields and BEFORE checking
+ * whether the graph engine is configured (`503 GRAPH_NOT_CONFIGURED`).
  */
 
+import {
+  assertReadOnlyQuery,
+  DEFAULT_APP_NAMESPACE,
+  GraphError,
+  GraphParam,
+  LEDGER_NAMESPACE,
+  validateGraphLanguage,
+  validateNamespace,
+} from '../graph/arcadedb-client';
 import { GRAPH_SCHEMA_VERSION, projectWorkspaceGraph } from '../graph/projector';
-import { authenticateRequest, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
-import { dbEpistemicWatermark, dbGetGraphProjection, dbGetWorkspaceMembership, dbReadEpistemicGraph, dbUpsertGraphProjection, query } from '../server/db';
+import {
+  authenticateRequest,
+  keyWorkspaceMatches,
+  requireScope,
+  roleAllows,
+  scopeDenied,
+} from '../server/auth-context';
+import {
+  dbEpistemicWatermark,
+  dbGetGraphProjection,
+  dbGetWorkspaceMembership,
+  dbListGraphNamespaces,
+  dbReadEpistemicGraph,
+  dbUpsertGraphProjection,
+} from '../server/db';
 import { readJsonObject, requireUuid, sendJson } from '../server/http';
 import { graphClient } from '../server/runtime';
+import type { GraphUpsertEdge, GraphUpsertNode } from '../types/graph';
 import { IncomingMessage, ServerResponse } from 'http';
+
+function sendGraphError(
+  res: ServerResponse,
+  error: unknown,
+  fallbackCode: string,
+  fallbackMessage: string
+): void {
+  if (error instanceof GraphError) {
+    if (
+      error.code === 'INVALID_NAMESPACE' ||
+      error.code === 'INVALID_LANGUAGE' ||
+      error.code === 'RESERVED_NAMESPACE' ||
+      error.code === 'INVALID_UPSERT_PAYLOAD' ||
+      error.code === 'INVALID_WORKSPACE_ID'
+    ) {
+      sendJson(res, 400, { error: error.code, message: error.message });
+      return;
+    }
+    if (error.code === 'READ_ONLY_VIOLATION') {
+      sendJson(res, 403, { error: error.code, message: error.message });
+      return;
+    }
+    sendJson(res, 502, { error: fallbackCode, message: error.message });
+    return;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  sendJson(res, 502, { error: fallbackCode, message: message || fallbackMessage });
+}
+
+function sanitizeReadParams(raw: unknown): Record<string, GraphParam> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, GraphParam> = {};
+  for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) {
+      out[name] = value as string | number | boolean | null;
+    } else if (
+      Array.isArray(value) &&
+      value.every((item) => item === null || ['string', 'number', 'boolean'].includes(typeof item))
+    ) {
+      out[name] = value as Array<string | number | boolean | null>;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function parseTimeoutMs(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return Math.floor(num);
+}
 
 export async function handleGraphRoutes(
   req: IncomingMessage,
@@ -19,9 +103,7 @@ export async function handleGraphRoutes(
 ): Promise<boolean> {
   const pathname = url.pathname;
 
-  // Graph: POST /api/graph/project -- rebuild one workspace's graph from the
-  // canonical epistemic ledger. Destroy-and-rebuild: the graph is a read model, so
-  // a rebuild always converges to the same graph for the same canonical rows.
+  // 1. POST /api/graph/project -- rebuild reserved `ledger` namespace from canonical epistemic rows.
   if (pathname === '/api/graph/project' && req.method === 'POST') {
     const auth = await authenticateRequest(req);
     if (!auth) {
@@ -33,10 +115,10 @@ export async function handleGraphRoutes(
       return true;
     }
 
-    const body = (await readJsonObject(req)) as Record<string, any>;
-    const { workspaceId } = body;
+    const body = (await readJsonObject(req)) as Record<string, unknown>;
+    const workspaceId = body['workspaceId'];
 
-    if (!workspaceId) {
+    if (!workspaceId || typeof workspaceId !== 'string') {
       sendJson(res, 400, { error: 'workspaceId is required' });
       return true;
     }
@@ -53,8 +135,6 @@ export async function handleGraphRoutes(
       return true;
     }
 
-    // Authorize before probing provider configuration: an unauthorized caller
-    // must not learn whether the graph engine is configured.
     if (!graphClient) {
       sendJson(res, 503, {
         error: 'GRAPH_NOT_CONFIGURED: set OCTO_GRAPH_URL to project a workspace graph',
@@ -75,10 +155,15 @@ export async function handleGraphRoutes(
         status: 'projected',
         lastError: null,
       });
-      sendJson(res, 200, { workspaceId, sourceWatermark: watermark, schemaVersion: GRAPH_SCHEMA_VERSION, ...counts, status: 'projected' });
+      sendJson(res, 200, {
+        workspaceId,
+        namespace: LEDGER_NAMESPACE,
+        sourceWatermark: watermark,
+        schemaVersion: GRAPH_SCHEMA_VERSION,
+        ...counts,
+        status: 'projected',
+      });
     } catch (error) {
-      // A failed projection is recorded, not hidden: health reports the failure so
-      // an operator can retry, and the previous watermark shows the graph is stale.
       const message = error instanceof Error ? error.message : String(error);
       await dbUpsertGraphProjection({
         workspaceId,
@@ -96,8 +181,7 @@ export async function handleGraphRoutes(
     return true;
   }
 
-  // Graph: GET /api/graph/health -- the projection's watermark and counts, plus
-  // whether the graph is stale against the live canonical ledger.
+  // 2. GET /api/graph/health -- projection staleness/watermark + ArcadeDB engine & namespace count.
   if (pathname === '/api/graph/health' && req.method === 'GET') {
     const auth = await authenticateRequest(req);
     if (!auth) {
@@ -127,11 +211,11 @@ export async function handleGraphRoutes(
       return true;
     }
 
-    const projection = await dbGetGraphProjection(workspaceId);
-    const liveWatermark = await dbEpistemicWatermark(workspaceId);
-    // Stale when the canonical ledger has moved past the watermark the graph was
-    // built from -- the graph may not reflect the newest rows. Compare instants,
-    // not the second-granularity string form.
+    const [projection, liveWatermark, namespaces] = await Promise.all([
+      dbGetGraphProjection(workspaceId),
+      dbEpistemicWatermark(workspaceId),
+      dbListGraphNamespaces(workspaceId),
+    ]);
     const stale =
       !projection ||
       (liveWatermark !== null &&
@@ -139,15 +223,18 @@ export async function handleGraphRoutes(
 
     sendJson(res, 200, {
       workspaceId,
+      engine: 'arcadedb',
       configured: Boolean(graphClient),
       stale,
       liveWatermark,
       projection,
+      namespaceCount: namespaces.length,
+      namespaces: namespaces.map((entry) => entry.namespace),
     });
     return true;
   }
 
-  // Graph: POST /api/graph/query -- a mediated read against one workspace's graph.
+  // 3. POST /api/graph/query -- mediated read-only Cypher/SQL/Gremlin query as `_ro`.
   if (pathname === '/api/graph/query' && req.method === 'POST') {
     const auth = await authenticateRequest(req);
     if (!auth) {
@@ -159,11 +246,11 @@ export async function handleGraphRoutes(
       return true;
     }
 
-    const parsed = (await readJsonObject(req)) as Record<string, any>;
-    const { workspaceId, query: cypher, params } = parsed;
+    const parsed = (await readJsonObject(req)) as Record<string, unknown>;
+    const workspaceId = parsed['workspaceId'];
 
-    if (!workspaceId || !cypher) {
-      sendJson(res, 400, { error: 'workspaceId and query are required' });
+    if (!workspaceId || typeof workspaceId !== 'string') {
+      sendJson(res, 400, { error: 'workspaceId is required' });
       return true;
     }
     if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
@@ -179,8 +266,27 @@ export async function handleGraphRoutes(
       return true;
     }
 
-    // Authorize before probing provider configuration: an unauthorized caller
-    // must not learn whether the graph engine is configured.
+    const rawQuery = parsed['query'];
+    if (!rawQuery || typeof rawQuery !== 'string' || rawQuery.trim().length === 0) {
+      sendJson(res, 400, { error: 'workspaceId and query are required' });
+      return true;
+    }
+
+    let namespace: string;
+    let language: 'cypher' | 'sql' | 'gremlin';
+    try {
+      namespace = validateNamespace(
+        parsed['namespace'] === undefined || parsed['namespace'] === null
+          ? LEDGER_NAMESPACE
+          : String(parsed['namespace'])
+      );
+      language = validateGraphLanguage(parsed['language'] ?? 'cypher');
+      assertReadOnlyQuery(language, rawQuery);
+    } catch (error) {
+      sendGraphError(res, error, 'INVALID_GRAPH_QUERY', 'Invalid graph query');
+      return true;
+    }
+
     if (!graphClient) {
       sendJson(res, 503, {
         error: 'GRAPH_NOT_CONFIGURED: set OCTO_GRAPH_URL to query a workspace graph',
@@ -188,27 +294,288 @@ export async function handleGraphRoutes(
       return true;
     }
 
-    // Only scalar parameters reach the engine; the client's read-only path
-    // (GRAPH.RO_QUERY) and the derived graph name are the isolation boundary.
-    const safeParams: Record<string, string | number | boolean | null> = {};
-    if (params && typeof params === 'object') {
-      for (const [name, value] of Object.entries(params as Record<string, unknown>)) {
-        if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) {
-          safeParams[name] = value as string | number | boolean | null;
-        }
+    const safeParams = sanitizeReadParams(parsed['params']);
+    const timeoutMs = parseTimeoutMs(parsed['timeoutMs']);
+
+    try {
+      const result = await graphClient.roQuery(workspaceId, rawQuery, safeParams, {
+        namespace,
+        language,
+        timeoutMs,
+      });
+      sendJson(res, 200, {
+        query: rawQuery,
+        namespace,
+        language,
+        rows: result.rows,
+        metadata: result.metadata,
+      });
+    } catch (error) {
+      sendGraphError(res, error, 'GRAPH_QUERY_FAILED', 'the graph engine rejected the query');
+    }
+    return true;
+  }
+
+  // 4. POST /api/graph/execute -- read-write Cypher/SQL/Gremlin or schema DDL as `_rw` (refuses `ledger`).
+  if (pathname === '/api/graph/execute' && req.method === 'POST') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'write')) {
+      scopeDenied(res, 'write');
+      return true;
+    }
+
+    const parsed = (await readJsonObject(req)) as Record<string, unknown>;
+    const workspaceId = parsed['workspaceId'];
+
+    if (!workspaceId || typeof workspaceId !== 'string') {
+      sendJson(res, 400, { error: 'workspaceId is required' });
+      return true;
+    }
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem || !roleAllows(auth, mem.role, 'operator')) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Operator role or higher required to execute graph commands' });
+      return true;
+    }
+
+    const rawCommand = parsed['command'] ?? parsed['query'];
+    if (!rawCommand || typeof rawCommand !== 'string' || rawCommand.trim().length === 0) {
+      sendJson(res, 400, { error: 'command is required' });
+      return true;
+    }
+
+    let namespace: string;
+    let language: 'cypher' | 'sql' | 'gremlin';
+    try {
+      namespace = validateNamespace(
+        parsed['namespace'] === undefined || parsed['namespace'] === null
+          ? DEFAULT_APP_NAMESPACE
+          : String(parsed['namespace'])
+      );
+      if (namespace === LEDGER_NAMESPACE) {
+        throw new GraphError(
+          'RESERVED_NAMESPACE',
+          "The 'ledger' namespace is reserved for POST /api/graph/project and cannot be mutated directly."
+        );
       }
+      language = validateGraphLanguage(parsed['language'] ?? 'cypher');
+    } catch (error) {
+      sendGraphError(res, error, 'INVALID_GRAPH_COMMAND', 'Invalid graph command');
+      return true;
+    }
+
+    if (!graphClient) {
+      sendJson(res, 503, {
+        error: 'GRAPH_NOT_CONFIGURED: set OCTO_GRAPH_URL to execute graph commands',
+      });
+      return true;
+    }
+
+    const rawParams = parsed['params'];
+    const params =
+      rawParams && typeof rawParams === 'object' && !Array.isArray(rawParams)
+        ? (rawParams as Record<string, unknown>)
+        : undefined;
+    const timeoutMs = parseTimeoutMs(parsed['timeoutMs']);
+
+    try {
+      const result = await graphClient.execute(workspaceId, rawCommand, params, {
+        namespace,
+        language,
+        timeoutMs,
+      });
+      sendJson(res, 200, {
+        command: rawCommand,
+        namespace,
+        language,
+        rows: result.rows,
+        metadata: result.metadata,
+      });
+    } catch (error) {
+      sendGraphError(res, error, 'GRAPH_EXECUTE_FAILED', 'the graph engine rejected the command');
+    }
+    return true;
+  }
+
+  // 5. POST /api/graph/upsert -- structured idempotent batch node + typed edge upsert (refuses `ledger`).
+  if (pathname === '/api/graph/upsert' && req.method === 'POST') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'write')) {
+      scopeDenied(res, 'write');
+      return true;
+    }
+
+    const parsed = (await readJsonObject(req)) as Record<string, unknown>;
+    const workspaceId = parsed['workspaceId'];
+
+    if (!workspaceId || typeof workspaceId !== 'string') {
+      sendJson(res, 400, { error: 'workspaceId is required' });
+      return true;
+    }
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem || !roleAllows(auth, mem.role, 'operator')) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Operator role or higher required to upsert graph data' });
+      return true;
+    }
+
+    let namespace: string;
+    try {
+      namespace = validateNamespace(
+        parsed['namespace'] === undefined || parsed['namespace'] === null
+          ? DEFAULT_APP_NAMESPACE
+          : String(parsed['namespace'])
+      );
+      if (namespace === LEDGER_NAMESPACE) {
+        throw new GraphError(
+          'RESERVED_NAMESPACE',
+          "The 'ledger' namespace is reserved for POST /api/graph/project and cannot be mutated directly."
+        );
+      }
+    } catch (error) {
+      sendGraphError(res, error, 'INVALID_GRAPH_UPSERT', 'Invalid graph upsert');
+      return true;
+    }
+
+    const nodes = parsed['nodes'] === undefined ? [] : parsed['nodes'];
+    const edges = parsed['edges'] === undefined ? [] : parsed['edges'];
+    if (!Array.isArray(nodes) || !Array.isArray(edges)) {
+      sendJson(res, 400, { error: 'INVALID_UPSERT_PAYLOAD', message: 'nodes and edges must be arrays' });
+      return true;
+    }
+
+    if (!graphClient) {
+      sendJson(res, 503, {
+        error: 'GRAPH_NOT_CONFIGURED: set OCTO_GRAPH_URL to upsert graph data',
+      });
+      return true;
     }
 
     try {
-      const result = await graphClient.roQuery(
-        workspaceId,
-        cypher,
-        Object.keys(safeParams).length ? safeParams : undefined
-      );
-      sendJson(res, 200, { query: cypher, rows: result.rows, metadata: result.metadata });
-    } catch {
-      sendJson(res, 502, { error: 'GRAPH_QUERY_FAILED: the graph engine rejected the query' });
+      const result = await graphClient.upsert(workspaceId, {
+        namespace,
+        nodes: nodes as GraphUpsertNode[],
+        edges: edges as GraphUpsertEdge[],
+      });
+      sendJson(res, 200, { workspaceId, ...result });
+    } catch (error) {
+      sendGraphError(res, error, 'GRAPH_UPSERT_FAILED', 'the graph engine rejected the upsert');
     }
+    return true;
+  }
+
+  // 6. GET /api/graph/schema -- introspect vertex types, edge types, properties, indexes, and counts.
+  if (pathname === '/api/graph/schema' && req.method === 'GET') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'read')) {
+      scopeDenied(res, 'read');
+      return true;
+    }
+
+    const workspaceId = url.searchParams.get('workspaceId') ?? '';
+    if (!workspaceId) {
+      sendJson(res, 400, { error: 'workspaceId is required' });
+      return true;
+    }
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Not a member of this workspace' });
+      return true;
+    }
+
+    const rawNamespace = url.searchParams.get('namespace');
+    let namespace: string;
+    try {
+      namespace = validateNamespace(rawNamespace ? rawNamespace : DEFAULT_APP_NAMESPACE);
+    } catch (error) {
+      sendGraphError(res, error, 'INVALID_NAMESPACE', 'Invalid graph namespace');
+      return true;
+    }
+
+    if (!graphClient) {
+      sendJson(res, 503, {
+        error: 'GRAPH_NOT_CONFIGURED: set OCTO_GRAPH_URL to inspect a workspace graph schema',
+      });
+      return true;
+    }
+
+    try {
+      const schema = await graphClient.getSchema(workspaceId, namespace);
+      sendJson(res, 200, { workspaceId, ...schema });
+    } catch (error) {
+      sendGraphError(res, error, 'GRAPH_SCHEMA_FAILED', 'the graph engine rejected the schema lookup');
+    }
+    return true;
+  }
+
+  // 7. GET /api/graph/namespaces -- list provisioned graph namespaces for the workspace.
+  if (pathname === '/api/graph/namespaces' && req.method === 'GET') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'read')) {
+      scopeDenied(res, 'read');
+      return true;
+    }
+
+    const workspaceId = url.searchParams.get('workspaceId') ?? '';
+    if (!workspaceId) {
+      sendJson(res, 400, { error: 'workspaceId is required' });
+      return true;
+    }
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Not a member of this workspace' });
+      return true;
+    }
+
+    const namespaces = await dbListGraphNamespaces(workspaceId);
+    sendJson(res, 200, {
+      workspaceId,
+      engine: 'arcadedb',
+      configured: Boolean(graphClient),
+      namespaces,
+    });
     return true;
   }
 

@@ -4,7 +4,7 @@
  * The graph engine inherits none of the octo.* RLS fence, so the only thing
  * preventing a cross-workspace graph read is this route. These tests pin the
  * properties that hold without a running engine -- the fence is checked before the
- * provider, so an unauthorized caller is refused whether or not FalkorDB is up.
+ * provider, so an unauthorized caller is refused whether or not ArcadeDB is up.
  * The configured path needs a live engine, so it is skipped where none is present
  * (CI), exactly as the archive eval skips without Drive.
  */
@@ -113,7 +113,7 @@ test.describe('Mediated workspace-graph read', () => {
     const unavailable = new Set(payload.unavailable.map((entry) => entry.action));
 
     const graphUnavailable = unavailable.has('graph.query');
-    test.skip(!graphUnavailable, 'A FalkorDB engine is configured in this test environment');
+    test.skip(!graphUnavailable, 'An ArcadeDB engine is configured in this test environment');
 
     // Unconfigured: the action is advertised as unavailable, not silently offered.
     expect(actions.has('graph.query')).toBe(false);
@@ -130,7 +130,7 @@ test.describe('Mediated workspace-graph read', () => {
     const probe = await graphQuery(request, key.rawSecret, owner.workspace.id, 'MATCH (n) RETURN n');
     test.skip(
       probe.status() === 503,
-      'A FalkorDB engine is required for the configured-path eval'
+      'An ArcadeDB engine is required for the configured-path eval'
     );
 
     // The workspace's graph has not been projected yet (that is slice E), so the

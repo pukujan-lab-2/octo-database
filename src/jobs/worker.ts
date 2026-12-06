@@ -17,7 +17,7 @@ import { ArchiveDeps, ArchiveFileRecord, archiveFile, restoreFile } from '../sto
 import { ClaimedJob, completeJob, failJob, recordActivity } from './job-service';
 import { AnalyticsJobDeps, runAnalyticsJob } from '../analytics/job';
 import { RagIngestDeps, runRagIngestJob } from '../rag/ingest';
-import type { GraphClient } from '../graph/falkordb-client';
+import type { GraphClient } from '../graph/arcadedb-client';
 import { GRAPH_SCHEMA_VERSION, ProjectionInput, projectWorkspaceGraph } from '../graph/projector';
 import type { GraphProjectionRecord } from '../types/graph';
 

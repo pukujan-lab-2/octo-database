@@ -289,13 +289,70 @@ export class OctoApi {
   graphQuery(input: {
     workspaceId: string;
     query: string;
-    params?: Record<string, string | number | boolean | null>;
+    namespace?: string;
+    language?: 'cypher' | 'sql' | 'gremlin';
+    params?: Record<string, unknown>;
+    timeoutMs?: number;
   }): Promise<unknown> {
     return this.request('POST', '/api/graph/query', {
       workspaceId: input.workspaceId,
       query: input.query,
+      ...(input.namespace === undefined ? {} : { namespace: input.namespace }),
+      ...(input.language === undefined ? {} : { language: input.language }),
       ...(input.params === undefined ? {} : { params: input.params }),
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     });
+  }
+
+  graphExecute(input: {
+    workspaceId: string;
+    command: string;
+    namespace?: string;
+    language?: 'cypher' | 'sql' | 'gremlin';
+    params?: Record<string, unknown>;
+    timeoutMs?: number;
+  }): Promise<unknown> {
+    return this.request('POST', '/api/graph/execute', {
+      workspaceId: input.workspaceId,
+      command: input.command,
+      ...(input.namespace === undefined ? {} : { namespace: input.namespace }),
+      ...(input.language === undefined ? {} : { language: input.language }),
+      ...(input.params === undefined ? {} : { params: input.params }),
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    });
+  }
+
+  graphUpsert(input: {
+    workspaceId: string;
+    namespace?: string;
+    nodes?: Array<{ type: string; key: string; properties?: Record<string, unknown> }>;
+    edges?: Array<{
+      type: string;
+      fromType: string;
+      fromKey: string;
+      toType: string;
+      toKey: string;
+      key?: string;
+      properties?: Record<string, unknown>;
+    }>;
+  }): Promise<unknown> {
+    return this.request('POST', '/api/graph/upsert', {
+      workspaceId: input.workspaceId,
+      ...(input.namespace === undefined ? {} : { namespace: input.namespace }),
+      ...(input.nodes === undefined ? {} : { nodes: input.nodes }),
+      ...(input.edges === undefined ? {} : { edges: input.edges }),
+    });
+  }
+
+  graphSchema(input: { workspaceId: string; namespace?: string }): Promise<unknown> {
+    const params = new URLSearchParams({ workspaceId: input.workspaceId });
+    if (input.namespace !== undefined) params.set('namespace', input.namespace);
+    return this.request('GET', `/api/graph/schema?${params.toString()}`);
+  }
+
+  graphNamespaces(input: { workspaceId: string }): Promise<unknown> {
+    const params = new URLSearchParams({ workspaceId: input.workspaceId });
+    return this.request('GET', `/api/graph/namespaces?${params.toString()}`);
   }
 
   graphProject(input: { workspaceId: string }): Promise<unknown> {

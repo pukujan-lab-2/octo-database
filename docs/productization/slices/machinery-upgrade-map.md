@@ -1,6 +1,6 @@
 # Octo DB Machinery Upgrade — Agile Vertical Slice Map
 
-**Status:** Draft for owner lock (agile sequence — execute one slice at a time; inspect real issues before locking/starting the next slice)  
+**Status:** Completed on `main` (`fdcb53f`, 2026-12-05) — M1, M2, M4, and Quint verification shipped & holdout-verified; M3 skipped by owner decision. See full before/after research & metrics in [2026-12-05-machinery-upgrade-decisions-and-metrics.md](../../research/2026-12-05-machinery-upgrade-decisions-and-metrics.md).  
 **Architectural Principle:** *"Octo is supposed to provide machinery, not limit other apps on how they should work."*  
 **Storage Topology (Locked by Owner, 2026-12-05):**
 - **PostgreSQL 16 (`octo-db`):** Upgraded to **ParadeDB (`pg_search` BM25) + VectorChord (`vchord` RaBitQ) + `pgvector` (`halfvec(1024)`)**. Owns control plane, per-workspace SQL databases (`octo_ws_*`), RAG v2 (hybrid BM25 + 1024d RaBitQ vectors), and composable bitemporal ledger primitives.
@@ -12,12 +12,13 @@
 
 ## Ordered Agile Slices (Execute Sequentially, Not Waterfall)
 
-| Order | Slice | Core User Job | Main Dependency | Target Robustness | Packet |
-| --- | --- | --- | --- | --- | --- |
-| **M1** | **ParadeDB + VectorChord PG16 & RAG v2 (`halfvec(1024)`)** | Ingest & query documents scoped by app-defined collections, structured metadata filters, similarity/score thresholds, batch ingest, and dual text/multimodal spaces on 1024d VectorChord RaBitQ + ParadeDB BM25. | Existing PG16 `octo-db` (`#36`, `#48`) | Level 2 | [M1 Packet](m1-rag-v2-paradedb-vectorchord.md) |
-| **M2** | **ArcadeDB Graph Machinery (Replaces FalkorDB)** | Provision isolated per-workspace/per-namespace ArcadeDB databases with `_ro`/`_rw` credentials, write & traverse app-owned schemas (direct typed entity-to-entity edges, 4+ hops, graph algos), and isolate `/api/graph/project` in `__ledger`. | Existing auth/key plane (`#19`, `#77`) | Level 2 | [M2 Packet](m2-arcadedb-graph-machinery.md) |
-| **M3** | **Composable, Schema-Extensible Bitemporal Ledger** | Record app-defined record kinds, multi-entity typed links, custom stances, JSONB attributes + optional JSON Schema validation, transactional supersession, and filtered `as-of` reads without breaking `/api/epistemic/*`. | Existing Slice 9 RLS & `octo.epistemic_*` (`#114`) | Level 2 | [M3 Packet](m3-composable-bitemporal-ledger.md) |
-| **M4** | **Multimodal Retrieval-to-Reasoning Loop & Live Cutover** | Index & retrieve visual/audio/video/PDF-page assets across `text` + `multimodal` spaces (`Qwen3-VL-Embedding-2B` + optional visual reranker), return signed media handles for agent reasoning, run live 1024d backfill, and verify production smoke on `octo-vps`. | M1 + M2 merged & deployed (`#41`) | Level 2 | [M4 Packet](m4-multimodal-reasoning-cutover.md) |
+| Order | Slice | Status | Core User Job | Main Dependency | Target Robustness | Packet |
+| --- | --- | --- | --- | --- | --- | --- |
+| **M1** | **ParadeDB + VectorChord PG16 & RAG v2 (`halfvec(1024)`)** | **Shipped** (`#118`, `#119`) | Ingest & query documents scoped by app-defined collections, structured metadata filters, similarity/score thresholds, batch ingest, and dual text/multimodal spaces on 1024d VectorChord RaBitQ + ParadeDB BM25. | Existing PG16 `octo-db` (`#36`, `#48`) | Level 2 (6/6 holdouts PASS) | [M1 Packet](m1-rag-v2-paradedb-vectorchord.md) |
+| **M2** | **ArcadeDB Graph Machinery (Replaces FalkorDB)** | **Shipped** (`#120`, `#121`, `#122`) | Provision isolated per-workspace/per-namespace ArcadeDB databases with `_ro`/`_rw` credentials, write & traverse app-owned schemas (direct typed entity-to-entity edges, 4+ hops, graph algos), and isolate `/api/graph/project` in `__ledger`. | Existing auth/key plane (`#19`, `#77`) | Level 2 (4/4 holdouts PASS) | [M2 Packet](m2-arcadedb-graph-machinery.md) |
+| **M3** | **Composable, Schema-Extensible Bitemporal Ledger** | **Skipped** *(owner decision)* | Deferred — adopter apps already own isolated Postgres 16 DBs + ArcadeDB namespaces and can model custom bitemporal tables directly without duplicating `/api/epistemic/*`. | Existing Slice 9 RLS & `octo.epistemic_*` (`#114`) | N/A | [M3 Packet](m3-composable-bitemporal-ledger.md) |
+| **M4** | **Multimodal Retrieval-to-Reasoning Loop & Live Cutover** | **Shipped** (`#123`, `#124`) | Index & retrieve visual/audio/video/PDF-page assets across `text` + `multimodal` spaces (`Qwen3-VL-Embedding-2B` + optional visual reranker), return `files`-scoped `keyId`-bound signed media handles for agent reasoning, run live 1024d backfill, and back up ArcadeDB online. | M1 + M2 merged (`#41`) | Level 2 (2/2 holdouts PASS) | [M4 Packet](m4-multimodal-reasoning-cutover.md) |
+| **M5** | **Quint Multi-Component Formal Verification** | **Shipped** (`#125`) | Verify cross-component invariants (ArcadeDB tenancy/projection, signed media API-key revocation & GPU failover, RAG dual-space rebuild & pre-limit filter recall) with safe + negative controls in CI `gates.yml`. | M1, M2, M4 merged | 18/18 checks PASS | [Quint README](../../../verification/quint/README.md) |
 
 ---
 

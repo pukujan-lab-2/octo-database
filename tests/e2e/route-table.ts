@@ -173,6 +173,10 @@ export const ROUTE_TABLE: RouteSpec[] = [
   { method: 'POST', path: '/api/graph/project', tenancy: 'workspace', scope: 'write', ws: 'body', source: 'src/routes/graph.ts' },
   { method: 'GET', path: '/api/graph/health', tenancy: 'workspace', scope: 'read', ws: 'query', source: 'src/routes/graph.ts' },
   { method: 'POST', path: '/api/graph/query', tenancy: 'workspace', scope: 'read', ws: 'body', body: { query: 'MATCH (n) RETURN count(n)' }, source: 'src/routes/graph.ts' },
+  { method: 'POST', path: '/api/graph/execute', tenancy: 'workspace', scope: 'write', ws: 'body', body: { namespace: 'default', command: 'RETURN 1' }, source: 'src/routes/graph.ts' },
+  { method: 'POST', path: '/api/graph/upsert', tenancy: 'workspace', scope: 'write', ws: 'body', body: { namespace: 'default', nodes: [], edges: [] }, source: 'src/routes/graph.ts' },
+  { method: 'GET', path: '/api/graph/schema', tenancy: 'workspace', scope: 'read', ws: 'query', query: { namespace: 'default' }, source: 'src/routes/graph.ts' },
+  { method: 'GET', path: '/api/graph/namespaces', tenancy: 'workspace', scope: 'read', ws: 'query', source: 'src/routes/graph.ts' },
 
   // Analytics
   { method: 'POST', path: '/api/workspaces/:ws/datasets', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/analytics.ts' },

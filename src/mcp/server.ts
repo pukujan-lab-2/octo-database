@@ -75,6 +75,10 @@ export const TOOL_ACTIONS: Record<string, string> = {
   list_document_links: 'rag.links',
   unlink_documents: 'rag.unlink',
   query_graph: 'graph.query',
+  execute_graph: 'graph.execute',
+  upsert_graph: 'graph.upsert',
+  graph_schema: 'graph.schema',
+  list_graph_namespaces: 'graph.namespaces',
   project_graph: 'graph.project',
   graph_health: 'graph.health',
   record_epistemic: 'epistemic.record',
@@ -614,18 +618,133 @@ export function createOctoMcpServer(api: OctoApi): McpServer {
 
   server.tool(
     'query_graph',
-    'Run a read-only Cypher query against a workspace\'s graph. The graph is a rebuildable projection of the workspace\'s canonical data, and the query reaches only this workspace\'s graph — the graph name is derived server-side, so no argument can name another. Read-only; requires the read scope.',
+    "Run a read-only OpenCypher, ArcadeDB SQL, or Gremlin query against one of a workspace's isolated ArcadeDB graph namespaces (defaults to `ledger` when omitted). Authenticates as the namespace's read-only `_ro` user; mutating statements are refused. Requires the read scope.",
     {
       workspaceId: z.string().describe('The workspace whose graph to query'),
-      query: z.string().describe('A read-only Cypher query'),
-      params: z
-        .record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))
+      query: z.string().describe('A read-only OpenCypher, ArcadeDB SQL, or Gremlin query'),
+      namespace: z
+        .string()
         .optional()
-        .describe('Scalar parameters bound into the query'),
+        .describe("Graph namespace slug (^[a-z][a-z0-9_]{0,31}$); defaults to 'ledger'"),
+      language: z
+        .enum(['cypher', 'sql', 'gremlin'])
+        .optional()
+        .describe("Query language: 'cypher' (default), 'sql', or 'gremlin'"),
+      params: z
+        .record(z.string(), z.unknown())
+        .optional()
+        .describe('Parameters bound into the query'),
+      timeoutMs: z.number().int().positive().optional().describe('Optional query timeout in milliseconds'),
     },
-    async ({ workspaceId, query, params }) => {
+    async ({ workspaceId, query, namespace, language, params, timeoutMs }) => {
       try {
-        return asText(await api.graphQuery({ workspaceId, query, params }));
+        return asText(await api.graphQuery({ workspaceId, query, namespace, language, params, timeoutMs }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  server.tool(
+    'execute_graph',
+    "Execute read-write OpenCypher, ArcadeDB SQL, Gremlin, or schema DDL against an app-owned graph namespace (defaults to `default`; refuses the reserved `ledger` namespace). Authenticates as the namespace's `_rw` user. Requires the write scope and an operator or higher role.",
+    {
+      workspaceId: z.string().describe('The workspace whose graph to mutate'),
+      command: z.string().describe('The OpenCypher, ArcadeDB SQL, Gremlin, or schema DDL command to run'),
+      namespace: z
+        .string()
+        .optional()
+        .describe("App-owned graph namespace slug (defaults to 'default'; cannot be 'ledger')"),
+      language: z
+        .enum(['cypher', 'sql', 'gremlin'])
+        .optional()
+        .describe("Command language: 'cypher' (default), 'sql', or 'gremlin'"),
+      params: z
+        .record(z.string(), z.unknown())
+        .optional()
+        .describe('Parameters bound into the command'),
+      timeoutMs: z.number().int().positive().optional().describe('Optional command timeout in milliseconds'),
+    },
+    async ({ workspaceId, command, namespace, language, params, timeoutMs }) => {
+      try {
+        return asText(await api.graphExecute({ workspaceId, command, namespace, language, params, timeoutMs }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  server.tool(
+    'upsert_graph',
+    "Idempotently batch-upsert vertices and direct typed edges into an app-owned graph namespace (defaults to `default`; refuses `ledger`), auto-creating vertex/edge types and unique `key` indexes as needed. Requires the write scope and an operator or higher role.",
+    {
+      workspaceId: z.string().describe('The workspace whose graph to upsert into'),
+      namespace: z
+        .string()
+        .optional()
+        .describe("App-owned graph namespace slug (defaults to 'default'; cannot be 'ledger')"),
+      nodes: z
+        .array(
+          z.object({
+            type: z.string().describe('Vertex type / label (^[A-Za-z][A-Za-z0-9_]{0,63}$)'),
+            key: z.string().describe('Stable unique string key for this vertex within its type'),
+            properties: z.record(z.string(), z.unknown()).optional().describe('Vertex properties'),
+          })
+        )
+        .optional()
+        .describe('Vertices to upsert'),
+      edges: z
+        .array(
+          z.object({
+            type: z.string().describe('Edge type (^[A-Za-z][A-Za-z0-9_]{0,63}$)'),
+            fromType: z.string().describe('Source vertex type'),
+            fromKey: z.string().describe('Source vertex key'),
+            toType: z.string().describe('Target vertex type'),
+            toKey: z.string().describe('Target vertex key'),
+            key: z.string().optional().describe('Optional disambiguating edge key'),
+            properties: z.record(z.string(), z.unknown()).optional().describe('Edge properties'),
+          })
+        )
+        .optional()
+        .describe('Direct typed edges to upsert'),
+    },
+    async ({ workspaceId, namespace, nodes, edges }) => {
+      try {
+        return asText(await api.graphUpsert({ workspaceId, namespace, nodes, edges }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  server.tool(
+    'graph_schema',
+    'Introspect vertex types, edge types, properties, record counts, and indexes for a workspace graph namespace. Read-only; requires the read scope.',
+    {
+      workspaceId: z.string().describe('The workspace whose graph schema to inspect'),
+      namespace: z
+        .string()
+        .optional()
+        .describe("Graph namespace slug (defaults to 'default')"),
+    },
+    async ({ workspaceId, namespace }) => {
+      try {
+        return asText(await api.graphSchema({ workspaceId, namespace }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  server.tool(
+    'list_graph_namespaces',
+    'List provisioned ArcadeDB graph namespaces for a workspace. Read-only; requires the read scope.',
+    {
+      workspaceId: z.string().describe('The workspace whose graph namespaces to list'),
+    },
+    async ({ workspaceId }) => {
+      try {
+        return asText(await api.graphNamespaces({ workspaceId }));
       } catch (error) {
         return asError(error);
       }
@@ -634,9 +753,9 @@ export function createOctoMcpServer(api: OctoApi): McpServer {
 
   server.tool(
     'project_graph',
-    'Rebuild a workspace\'s graph from its canonical epistemic ledger. Destroy-and-rebuild, so the result always converges to the same graph for the same data; safe to re-run. Requires the write scope and an operator or higher role.',
+    "Rebuild a workspace's reserved `ledger` graph namespace from its canonical epistemic ledger. Never touches app-owned namespaces. Requires the write scope and an operator or higher role.",
     {
-      workspaceId: z.string().describe('The workspace whose graph to rebuild'),
+      workspaceId: z.string().describe('The workspace whose ledger graph to rebuild'),
     },
     async ({ workspaceId }) => {
       try {
@@ -649,9 +768,9 @@ export function createOctoMcpServer(api: OctoApi): McpServer {
 
   server.tool(
     'graph_health',
-    'The workspace graph projection\'s watermark, counts, and last outcome, plus whether the graph is stale against the live canonical ledger. Requires the read scope.',
+    "The workspace graph projection's watermark, counts, and last outcome, plus staleness against the live canonical ledger, ArcadeDB engine status, and provisioned namespace count. Requires the read scope.",
     {
-      workspaceId: z.string().describe('The workspace whose projection health to read'),
+      workspaceId: z.string().describe('The workspace whose graph health to read'),
     },
     async ({ workspaceId }) => {
       try {

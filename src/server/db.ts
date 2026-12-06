@@ -8,8 +8,18 @@
 import pg from 'pg';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { GraphProjectionRow, GraphProjectionRecord } from '../types/graph';
-export type { GraphProjectionRow, GraphProjectionRecord } from '../types/graph';
+import type {
+  GraphNamespaceRecord,
+  GraphNamespaceSummary,
+  GraphProjectionRecord,
+  GraphProjectionRow,
+} from '../types/graph';
+export type {
+  GraphNamespaceRecord,
+  GraphNamespaceSummary,
+  GraphProjectionRecord,
+  GraphProjectionRow,
+} from '../types/graph';
 import type { RegisterVersionInput, RegisterVersionResult } from '../analytics/registration';
 import type {
   AnalyticsResultRecord,
@@ -2810,6 +2820,93 @@ export function dbUpsertGraphProjection(params: GraphProjectionRecord) {
 /** Trusted-pool projection write for the job worker, which runs with no caller identity. */
 export function dbUpsertGraphProjectionService(params: GraphProjectionRecord) {
   return upsertGraphProjection(queryService, params);
+}
+
+/**
+ * Lists provisioned ArcadeDB graph namespaces for one workspace on the RLS-fenced
+ * request path. Returns only public-safe metadata (no engine credentials or raw DB names).
+ */
+export async function dbListGraphNamespaces(workspaceId: string): Promise<GraphNamespaceSummary[]> {
+  return query<GraphNamespaceSummary>(
+    `SELECT namespace, created_at AS "createdAt"
+     FROM octo.workspace_graph_namespaces
+     WHERE workspace_id = $1
+     ORDER BY namespace ASC`,
+    [workspaceId]
+  );
+}
+
+/** Trusted-pool lookup of one namespace's encrypted ArcadeDB credentials. */
+export async function dbGetGraphNamespaceService(
+  workspaceId: string,
+  namespace: string
+): Promise<GraphNamespaceRecord | null> {
+  const rows = await queryService<GraphNamespaceRecord>(
+    `SELECT workspace_id AS "workspaceId", namespace, db_name AS "dbName",
+            ro_user AS "roUser", ro_password_enc AS "roPasswordEnc",
+            rw_user AS "rwUser", rw_password_enc AS "rwPasswordEnc",
+            created_at AS "createdAt"
+     FROM octo.workspace_graph_namespaces
+     WHERE workspace_id = $1 AND namespace = $2`,
+    [workspaceId, namespace]
+  );
+  return rows[0] ?? null;
+}
+
+/** Trusted-pool listing of all provisioned namespaces for one workspace (teardown). */
+export async function dbListGraphNamespacesService(workspaceId: string): Promise<GraphNamespaceRecord[]> {
+  return queryService<GraphNamespaceRecord>(
+    `SELECT workspace_id AS "workspaceId", namespace, db_name AS "dbName",
+            ro_user AS "roUser", ro_password_enc AS "roPasswordEnc",
+            rw_user AS "rwUser", rw_password_enc AS "rwPasswordEnc",
+            created_at AS "createdAt"
+     FROM octo.workspace_graph_namespaces
+     WHERE workspace_id = $1
+     ORDER BY namespace ASC`,
+    [workspaceId]
+  );
+}
+
+/** Trusted-pool upsert of one provisioned namespace's encrypted ArcadeDB credentials. */
+export async function dbUpsertGraphNamespaceService(
+  row: Omit<GraphNamespaceRecord, 'createdAt'>
+): Promise<GraphNamespaceRecord> {
+  const rows = await queryService<GraphNamespaceRecord>(
+    `INSERT INTO octo.workspace_graph_namespaces
+       (workspace_id, namespace, db_name, ro_user, ro_password_enc, rw_user, rw_password_enc)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     ON CONFLICT (workspace_id, namespace) DO UPDATE SET
+       db_name = EXCLUDED.db_name,
+       ro_user = EXCLUDED.ro_user,
+       ro_password_enc = EXCLUDED.ro_password_enc,
+       rw_user = EXCLUDED.rw_user,
+       rw_password_enc = EXCLUDED.rw_password_enc
+     RETURNING workspace_id AS "workspaceId", namespace, db_name AS "dbName",
+               ro_user AS "roUser", ro_password_enc AS "roPasswordEnc",
+               rw_user AS "rwUser", rw_password_enc AS "rwPasswordEnc",
+               created_at AS "createdAt"`,
+    [
+      row.workspaceId,
+      row.namespace,
+      row.dbName,
+      row.roUser,
+      row.roPasswordEnc,
+      row.rwUser,
+      row.rwPasswordEnc,
+    ]
+  );
+  return rows[0]!;
+}
+
+/** Trusted-pool deletion of one provisioned namespace row during teardown. */
+export async function dbDeleteGraphNamespaceService(
+  workspaceId: string,
+  namespace: string
+): Promise<void> {
+  await queryService(
+    `DELETE FROM octo.workspace_graph_namespaces WHERE workspace_id = $1 AND namespace = $2`,
+    [workspaceId, namespace]
+  );
 }
 
 // 6. Workspace data plane (Slice 13): atomic workspace create, delete, and the

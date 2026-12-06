@@ -47,6 +47,7 @@ describe('Octo MCP adapter', () => {
       'delete_file',
       'download_file',
       'enable_ux_analytics',
+      'execute_graph',
       'get_analytics_query_status',
       'get_analytics_result',
       'get_document',
@@ -54,6 +55,7 @@ describe('Octo MCP adapter', () => {
       'get_trace_link',
       'get_ux_analytics',
       'graph_health',
+      'graph_schema',
       'guide',
       'ingest_document',
       'link_documents',
@@ -62,6 +64,7 @@ describe('Octo MCP adapter', () => {
       'list_document_links',
       'list_documents',
       'list_files',
+      'list_graph_namespaces',
       'list_ops_events',
       'list_workspaces',
       'mint_key',
@@ -86,6 +89,7 @@ describe('Octo MCP adapter', () => {
       'set_room_brief',
       'unlink_documents',
       'upload_file',
+      'upsert_graph',
       'whoami',
     ]);
   });
@@ -362,12 +366,50 @@ describe('Octo MCP adapter', () => {
 
     const result = await client.callTool({
       name: 'query_graph',
-      arguments: { workspaceId: 'w1', query: 'MATCH (n) RETURN n' },
+      arguments: { workspaceId: 'w1', query: 'MATCH (n) RETURN n', namespace: 'editorial', language: 'cypher' },
     });
 
     expect(calls).toEqual(['http://octo.test/api/graph/query']);
     expect(result.isError).toBeFalsy();
     expect(textOf(result)).toContain('rows');
+  });
+
+  it('forwards execute_graph, upsert_graph, graph_schema, and list_graph_namespaces to the graph HTTP routes', async () => {
+    const calls: string[] = [];
+    const client = await connect(apiWith(200, '{"ok":true}', calls));
+
+    const execRes = await client.callTool({
+      name: 'execute_graph',
+      arguments: { workspaceId: 'w1', namespace: 'code', language: 'sql', command: 'CREATE VERTEX TYPE File IF NOT EXISTS' },
+    });
+    const upsertRes = await client.callTool({
+      name: 'upsert_graph',
+      arguments: {
+        workspaceId: 'w1',
+        namespace: 'editorial',
+        nodes: [{ type: 'Person', key: 'p1', properties: { name: 'Ada' } }],
+        edges: [],
+      },
+    });
+    const schemaRes = await client.callTool({
+      name: 'graph_schema',
+      arguments: { workspaceId: 'w1', namespace: 'editorial' },
+    });
+    const nsRes = await client.callTool({
+      name: 'list_graph_namespaces',
+      arguments: { workspaceId: 'w1' },
+    });
+
+    expect(execRes.isError).toBeFalsy();
+    expect(upsertRes.isError).toBeFalsy();
+    expect(schemaRes.isError).toBeFalsy();
+    expect(nsRes.isError).toBeFalsy();
+    expect(calls).toEqual([
+      'http://octo.test/api/graph/execute',
+      'http://octo.test/api/graph/upsert',
+      'http://octo.test/api/graph/schema?workspaceId=w1&namespace=editorial',
+      'http://octo.test/api/graph/namespaces?workspaceId=w1',
+    ]);
   });
 
   it('reports an unavailable graph engine as a tool error, not a success', async () => {

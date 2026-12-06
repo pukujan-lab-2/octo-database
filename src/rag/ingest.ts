@@ -9,9 +9,16 @@
  */
 
 import type { ObjectStore } from '../storage/object-store';
-import { embedTexts, type EmbeddingConfig } from './embeddings';
+import {
+  embedMultimodalInputs,
+  embedTexts,
+  type EmbeddingConfig,
+  type MultimodalEmbeddingConfig,
+  type MultimodalInput,
+} from './embeddings';
+import type { ChunkModality } from './filters';
 import { passages, unknownNumbers } from './passages';
-import { readPdf, type ReaderConfig } from './reader';
+import { readPdf, type PdfPage, type ReaderConfig } from './reader';
 import { chunkKey, chunkText, contentHash, estimateTokens, extractText, type Chunk, type ChunkConfig } from './pipeline';
 
 // The config identity every ingest path writes. Changing the chunker name is how a
@@ -19,9 +26,13 @@ import { chunkKey, chunkText, contentHash, estimateTokens, extractText, type Chu
 export const RAG_MODEL_VERSION = 'v1';
 export const RAG_CHUNKER = 'paragraph-aware-v2';
 export const RAG_PDF_CHUNKER = 'page-passages-v1';
+export const RAG_MULTIMODAL_CHUNKER = 'multimodal-asset-v1';
+export const RAG_PDF_MULTIMODAL_CHUNKER = 'pdf-page-multimodal-v1';
 export const RAG_CHUNK_SIZE = 800;
 export const RAG_CHUNK_OVERLAP = 100;
 const EMBED_BATCH = 32;
+const MULTIMODAL_EMBED_BATCH = 8;
+const INDEXABLE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 export function ragChunkConfig(embedding: EmbeddingConfig, chunker = RAG_CHUNKER): ChunkConfig {
   return {
@@ -34,7 +45,33 @@ export function ragChunkConfig(embedding: EmbeddingConfig, chunker = RAG_CHUNKER
   };
 }
 
+export function ragMultimodalChunkConfig(
+  multimodal: MultimodalEmbeddingConfig,
+  chunker = RAG_MULTIMODAL_CHUNKER
+): ChunkConfig {
+  return {
+    model: multimodal.model,
+    modelVersion: RAG_MODEL_VERSION,
+    dimensions: multimodal.dimensions,
+    chunker,
+    chunkSize: RAG_CHUNK_SIZE,
+    chunkOverlap: 0,
+  };
+}
+
 export type PagedChunk = Chunk & { page: number | null };
+
+export type IngestChunk = PagedChunk & {
+  modality?: ChunkModality;
+  mediaFileId?: string | null;
+  locator?: Record<string, unknown>;
+};
+
+export interface RenderedPdfPage {
+  page: number;
+  png: Buffer;
+  text: string;
+}
 
 export interface PreparedSource {
   /** The text the chunks index; chunk offsets point into it. */
@@ -43,13 +80,24 @@ export interface PreparedSource {
   config: ChunkConfig;
   /** Passages dropped by the number check. */
   flagged: number;
+  /** Rendered PDF page PNGs when available for multimodal page indexing. */
+  renderedPages?: RenderedPdfPage[];
+}
+
+export function normalizeMimeType(mimeType: string): string {
+  return mimeType.toLowerCase().split(';')[0]?.trim() ?? '';
 }
 
 export function isPdf(mimeType: string): boolean {
-  return mimeType.toLowerCase().split(';')[0]?.trim() === 'application/pdf';
+  return normalizeMimeType(mimeType) === 'application/pdf';
 }
 
-/** Whether a file of this type can be indexed for document search. */
+/** Whether a file of this type is an image supported for multimodal indexing. */
+export function isIndexableImage(mimeType: string): boolean {
+  return INDEXABLE_IMAGE_MIMES.has(normalizeMimeType(mimeType));
+}
+
+/** Whether a file of this type can be indexed for text document search. */
 export function isIndexable(mimeType: string): boolean {
   return isPdf(mimeType) || extractText(mimeType, Buffer.alloc(0)) !== null;
 }
@@ -59,7 +107,15 @@ export async function prepareSource(
   mimeType: string,
   bytes: Buffer,
   embedding: EmbeddingConfig,
-  reader: ReaderConfig | null
+  reader: ReaderConfig | null,
+  options?: {
+    renderPages?: boolean;
+    readPdfPages?: (
+      pdfBytes: Buffer,
+      readerConfig: ReaderConfig | null,
+      opts?: { renderPages?: boolean }
+    ) => Promise<PdfPage[]>;
+  }
 ): Promise<PreparedSource | null> {
   if (!isPdf(mimeType)) {
     const text = extractText(mimeType, bytes);
@@ -74,11 +130,20 @@ export async function prepareSource(
   }
 
   const config = ragChunkConfig(embedding, RAG_PDF_CHUNKER);
-  const pages = await readPdf(bytes, reader);
+  const readFn = options?.readPdfPages ?? readPdf;
+  const pages = await readFn(bytes, reader, { renderPages: options?.renderPages });
   const pieces: Array<{ page: number; text: string }> = [];
+  const renderedPages: RenderedPdfPage[] = [];
   let flagged = 0;
 
   for (const page of pages) {
+    if (page.png && page.png.byteLength > 0) {
+      renderedPages.push({
+        page: page.page,
+        png: page.png,
+        text: (page.markdown ?? page.textLayer).trim(),
+      });
+    }
     if (page.markdown === null) {
       for (const c of chunkText(page.textLayer, config)) pieces.push({ page: page.page, text: c.content.trim() });
       continue;
@@ -112,7 +177,13 @@ export async function prepareSource(
       page: piece.page,
     });
   }
-  return { extractedText, chunks, config, flagged };
+  return {
+    extractedText,
+    chunks,
+    config,
+    flagged,
+    ...(renderedPages.length > 0 ? { renderedPages } : {}),
+  };
 }
 
 /** Embeds texts in batches so a long document does not become one huge request. */
@@ -125,12 +196,41 @@ export async function embedInBatches(embedding: EmbeddingConfig, texts: string[]
   return vectors;
 }
 
+/** Embeds multimodal items in bounded batches so visual requests stay compact. */
+export async function embedMultimodalInBatches(
+  multimodal: MultimodalEmbeddingConfig,
+  items: MultimodalInput[]
+): Promise<number[][]> {
+  const vectors: number[][] = [];
+  for (let i = 0; i < items.length; i += MULTIMODAL_EMBED_BATCH) {
+    const { vectors: batch } = await embedMultimodalInputs(
+      multimodal,
+      items.slice(i, i + MULTIMODAL_EMBED_BATCH)
+    );
+    vectors.push(...batch);
+  }
+  return vectors;
+}
+
+export interface RagIngestOpsNote {
+  workspaceId: string;
+  eventType: string;
+  errorCode: string;
+  severity: 'warning' | 'error';
+  detail: Record<string, unknown>;
+}
+
 export interface RagIngestDeps {
   store: ObjectStore;
   embedding: EmbeddingConfig | null;
+  multimodalEmbedding?: MultimodalEmbeddingConfig | null;
   reader: ReaderConfig | null;
   loadFile: (workspaceId: string, fileId: string) => Promise<{ name: string; mimeType: string; storageKey: string } | null>;
-  ensureConfig: (workspaceId: string, config: ChunkConfig) => Promise<string>;
+  ensureConfig: (
+    workspaceId: string,
+    config: ChunkConfig,
+    embeddingSpace?: 'text' | 'multimodal'
+  ) => Promise<string>;
   upsertVersion: (input: {
     workspaceId: string;
     title: string;
@@ -139,13 +239,48 @@ export interface RagIngestDeps {
     byteSize: number;
     extractedText: string;
     fileId: string;
+    collection?: string;
+    metadata?: Record<string, unknown>;
+    externalId?: string | null;
   }) => Promise<{ versionId: string; documentId: string; created: boolean }>;
-  replaceChunks: (workspaceId: string, versionId: string, configId: string, chunks: PagedChunk[], vectors: number[][]) => Promise<number>;
+  replaceChunks: (
+    workspaceId: string,
+    versionId: string,
+    configId: string,
+    chunks: IngestChunk[],
+    vectors: number[][],
+    embeddingSpace?: 'text' | 'multimodal'
+  ) => Promise<number>;
+  recordOpsNote?: (note: RagIngestOpsNote) => Promise<void>;
+  /** Optional override for PDF page reading (defaults to `readPdf`). */
+  readPdfPages?: (
+    pdfBytes: Buffer,
+    readerConfig: ReaderConfig | null,
+    opts?: { renderPages?: boolean }
+  ) => Promise<PdfPage[]>;
 }
 
 type IngestResult =
   | { ok: true; detail: string }
   | { ok: false; code: string; summary: string; retryable?: boolean };
+
+function extractPayloadDocOptions(payload: Record<string, unknown>): {
+  collection?: string;
+  metadata?: Record<string, unknown>;
+  externalId?: string;
+} {
+  return {
+    ...(typeof payload['collection'] === 'string' && payload['collection']
+      ? { collection: payload['collection'] }
+      : {}),
+    ...(payload['metadata'] && typeof payload['metadata'] === 'object' && !Array.isArray(payload['metadata'])
+      ? { metadata: payload['metadata'] as Record<string, unknown> }
+      : {}),
+    ...(typeof payload['externalId'] === 'string' && payload['externalId']
+      ? { externalId: payload['externalId'] }
+      : {}),
+  };
+}
 
 /**
  * Indexes one uploaded file. The payload carries the file id only; the file record
@@ -160,9 +295,6 @@ export async function runRagIngestJob(
   if (typeof fileId !== 'string') {
     return { ok: false, code: 'INVALID_PAYLOAD', summary: 'Job payload is missing fileId', retryable: false };
   }
-  if (!deps.embedding) {
-    return { ok: false, code: 'EMBEDDING_PROVIDER_NOT_CONFIGURED', summary: 'embeddings are not configured', retryable: false };
-  }
 
   const file = await deps.loadFile(job.workspaceId, fileId);
   if (!file) return { ok: true, detail: `no-op: file ${fileId} no longer exists` };
@@ -170,28 +302,199 @@ export async function runRagIngestJob(
   const bytes = await deps.store.get(file.storageKey);
   if (!bytes) return { ok: false, code: 'OBJECT_MISSING', summary: `No stored bytes for file ${fileId}` };
 
-  const prepared = await prepareSource(file.mimeType, bytes, deps.embedding, deps.reader);
+  const title =
+    typeof job.payload['title'] === 'string' && job.payload['title'] ? job.payload['title'] : file.name;
+  const docOptions = extractPayloadDocOptions(job.payload);
+
+  // Image files (PNG, JPEG, WebP) index directly into the `multimodal` space with
+  // `modality = 'image'` and `media_file_id = fileId`. Unreachable or unset
+  // multimodal endpoints degrade gracefully with an ops note so uploads are never
+  // blocked or stranded in failure loops.
+  if (isIndexableImage(file.mimeType)) {
+    const multimodal = deps.multimodalEmbedding ?? null;
+    if (!multimodal) {
+      await deps.recordOpsNote?.({
+        workspaceId: job.workspaceId,
+        eventType: 'rag.multimodal_skipped',
+        errorCode: 'MULTIMODAL_EMBEDDING_NOT_CONFIGURED',
+        severity: 'warning',
+        detail: { fileId, fileName: file.name, mimeType: file.mimeType },
+      });
+      return {
+        ok: true,
+        detail: `skipped multimodal image indexing for ${file.name}: OCTO_MULTIMODAL_EMBEDDING_URL is not configured`,
+      };
+    }
+
+    const payloadCaption =
+      typeof job.payload['caption'] === 'string' && job.payload['caption'].trim()
+        ? job.payload['caption'].trim()
+        : null;
+    const caption = payloadCaption ?? title;
+    const locator =
+      job.payload['locator'] && typeof job.payload['locator'] === 'object' && !Array.isArray(job.payload['locator'])
+        ? (job.payload['locator'] as Record<string, unknown>)
+        : {};
+
+    let mmVectors: number[][];
+    try {
+      const result = await embedMultimodalInputs(multimodal, [
+        {
+          ...(payloadCaption ? { text: payloadCaption } : {}),
+          imageBase64: bytes.toString('base64'),
+          mimeType: normalizeMimeType(file.mimeType),
+        },
+      ]);
+      mmVectors = result.vectors;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await deps.recordOpsNote?.({
+        workspaceId: job.workspaceId,
+        eventType: 'rag.multimodal_degraded',
+        errorCode: 'MULTIMODAL_EMBEDDING_UNAVAILABLE',
+        severity: 'warning',
+        detail: { fileId, fileName: file.name, mimeType: file.mimeType, error: message },
+      });
+      return {
+        ok: true,
+        detail: `multimodal image indexing degraded for ${file.name}: ${message}`,
+      };
+    }
+
+    const mmConfig = ragMultimodalChunkConfig(multimodal, RAG_MULTIMODAL_CHUNKER);
+    const mmConfigId = await deps.ensureConfig(job.workspaceId, mmConfig, 'multimodal');
+    const version = await deps.upsertVersion({
+      workspaceId: job.workspaceId,
+      title,
+      contentHash: contentHash(bytes),
+      mimeType: file.mimeType,
+      byteSize: bytes.byteLength,
+      extractedText: caption,
+      fileId,
+      ...docOptions,
+    });
+
+    const imageChunk: IngestChunk = {
+      chunkIndex: 0,
+      chunkKey: chunkKey(version.versionId, mmConfigId, 0),
+      content: caption,
+      startOffset: 0,
+      endOffset: caption.length,
+      tokenEstimate: estimateTokens(caption),
+      page: null,
+      modality: 'image',
+      mediaFileId: fileId,
+      locator,
+    };
+    const written = await deps.replaceChunks(
+      job.workspaceId,
+      version.versionId,
+      mmConfigId,
+      [imageChunk],
+      mmVectors,
+      'multimodal'
+    );
+    return {
+      ok: true,
+      detail: `indexed image ${file.name}: ${written} multimodal chunk(s)`,
+    };
+  }
+
+  if (!deps.embedding) {
+    return { ok: false, code: 'EMBEDDING_PROVIDER_NOT_CONFIGURED', summary: 'embeddings are not configured', retryable: false };
+  }
+
+  const multimodal = deps.multimodalEmbedding ?? null;
+  const prepared = await prepareSource(file.mimeType, bytes, deps.embedding, deps.reader, {
+    renderPages: Boolean(multimodal),
+    readPdfPages: deps.readPdfPages,
+  });
   if (!prepared) {
     return { ok: false, code: 'EXTRACTION_UNSUPPORTED', summary: `cannot index ${file.mimeType}`, retryable: false };
   }
 
-  const configId = await deps.ensureConfig(job.workspaceId, prepared.config);
+  const configId = await deps.ensureConfig(job.workspaceId, prepared.config, 'text');
   const version = await deps.upsertVersion({
     workspaceId: job.workspaceId,
-    title: typeof job.payload['title'] === 'string' && job.payload['title'] ? job.payload['title'] : file.name,
+    title,
     contentHash: contentHash(bytes),
     mimeType: file.mimeType,
     byteSize: bytes.byteLength,
     extractedText: prepared.extractedText,
     fileId,
+    ...docOptions,
   });
 
-  const chunks = prepared.chunks.map((c) => ({ ...c, chunkKey: chunkKey(version.versionId, configId, c.chunkIndex) }));
+  const chunks: IngestChunk[] = prepared.chunks.map((c) => ({
+    ...c,
+    chunkKey: chunkKey(version.versionId, configId, c.chunkIndex),
+  }));
   const vectors = await embedInBatches(deps.embedding, chunks.map((c) => c.content));
-  const written = await deps.replaceChunks(job.workspaceId, version.versionId, configId, chunks, vectors);
+  const written = await deps.replaceChunks(job.workspaceId, version.versionId, configId, chunks, vectors, 'text');
+
+  // For PDFs with rendered page PNGs and a configured multimodal embedder, also
+  // embed each page image into `embedding_space = 'multimodal'` with
+  // `modality = 'pdf_page'`, `mediaFileId = fileId`, and `locator = { page }`.
+  // Multimodal failures degrade gracefully with an ops note so text-space
+  // indexing always completes cleanly.
+  let mmSummary = '';
+  if (isPdf(file.mimeType) && multimodal && prepared.renderedPages && prepared.renderedPages.length > 0) {
+    try {
+      const mmVectors = await embedMultimodalInBatches(
+        multimodal,
+        prepared.renderedPages.map((p) => ({
+          ...(p.text ? { text: p.text.slice(0, 1000) } : {}),
+          imageBase64: p.png.toString('base64'),
+          mimeType: 'image/png',
+        }))
+      );
+      const mmConfig = ragMultimodalChunkConfig(multimodal, RAG_PDF_MULTIMODAL_CHUNKER);
+      const mmConfigId = await deps.ensureConfig(job.workspaceId, mmConfig, 'multimodal');
+      const mmChunks: IngestChunk[] = prepared.renderedPages.map((p, idx) => {
+        const content = p.text || `${title} (page ${p.page})`;
+        return {
+          chunkIndex: idx,
+          chunkKey: chunkKey(version.versionId, mmConfigId, idx),
+          content,
+          startOffset: 0,
+          endOffset: content.length,
+          tokenEstimate: estimateTokens(content),
+          page: p.page,
+          modality: 'pdf_page',
+          mediaFileId: fileId,
+          locator: { page: p.page },
+        };
+      });
+      const mmWritten = await deps.replaceChunks(
+        job.workspaceId,
+        version.versionId,
+        mmConfigId,
+        mmChunks,
+        mmVectors,
+        'multimodal'
+      );
+      mmSummary = `, ${mmWritten} multimodal page chunks`;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await deps.recordOpsNote?.({
+        workspaceId: job.workspaceId,
+        eventType: 'rag.multimodal_degraded',
+        errorCode: 'MULTIMODAL_EMBEDDING_UNAVAILABLE',
+        severity: 'warning',
+        detail: {
+          fileId,
+          fileName: file.name,
+          mimeType: file.mimeType,
+          pages: prepared.renderedPages.length,
+          error: message,
+        },
+      });
+      mmSummary = ` (multimodal page indexing degraded: ${message})`;
+    }
+  }
 
   return {
     ok: true,
-    detail: `indexed ${file.name}: ${written} chunks${prepared.flagged ? `, ${prepared.flagged} passages dropped by the number check` : ''}`,
+    detail: `indexed ${file.name}: ${written} chunks${mmSummary}${prepared.flagged ? `, ${prepared.flagged} passages dropped by the number check` : ''}`,
   };
 }

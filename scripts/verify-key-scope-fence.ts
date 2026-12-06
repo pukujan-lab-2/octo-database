@@ -100,6 +100,7 @@ async function cleanup(): Promise<void> {
   await owner.query(`DELETE FROM octo.jobs WHERE workspace_id = ANY($1)`, [WORKSPACES]);
   await owner.query(`DELETE FROM octo.files WHERE id = ANY($1)`, [FILES]);
   await owner.query(`DELETE FROM octo.graph_projections WHERE workspace_id = ANY($1)`, [WORKSPACES]);
+  await owner.query(`DELETE FROM octo.workspace_graph_namespaces WHERE workspace_id = ANY($1)`, [WORKSPACES]);
   await owner.query(`DELETE FROM octo.phoenix_resources WHERE workspace_id = ANY($1)`, [WORKSPACES]);
   await owner.query(`DELETE FROM octo.chunks WHERE id = ANY($1)`, [CHUNKS]);
   await owner.query(`DELETE FROM octo.document_versions WHERE id = ANY($1)`, [VERSIONS]);
@@ -136,6 +137,12 @@ async function seed(): Promise<void> {
     await owner.query(
       `INSERT INTO octo.graph_projections (workspace_id, schema_version, source_watermark) VALUES ($1, 'v1', now())`,
       [ws]
+    );
+    await owner.query(
+      `INSERT INTO octo.workspace_graph_namespaces
+         (workspace_id, namespace, db_name, ro_user, ro_password_enc, rw_user, rw_password_enc)
+       VALUES ($1, 'default', $2, $3, 'enc-ro', $4, 'enc-rw')`,
+      [ws, `octo_ws_${ws.replace(/-/g, '')}__default`, `octo_ws_${ws.replace(/-/g, '')}__default_ro`, `octo_ws_${ws.replace(/-/g, '')}__default_rw`]
     );
     await owner.query(
       `INSERT INTO octo.phoenix_resources (kind, phoenix_id, workspace_id) VALUES ('dataset', $1, $2)`,
@@ -264,6 +271,8 @@ async function main(): Promise<void> {
       check(`scope W${i} sees its own file (positive control)`, own[0]?.n === '1');
       const ownProjection = await scoped<{ n: string }>(mine, `SELECT count(*)::text AS n FROM octo.graph_projections WHERE workspace_id = $1`, [mine]);
       check(`scope W${i} sees its own graph projection (positive control)`, ownProjection[0]?.n === '1');
+      const ownGraphNs = await scoped<{ n: string }>(mine, `SELECT count(*)::text AS n FROM octo.workspace_graph_namespaces WHERE workspace_id = $1`, [mine]);
+      check(`scope W${i} sees its own graph namespace (positive control)`, ownGraphNs[0]?.n === '1');
       const ownPhoenix = await scoped<{ n: string }>(mine, `SELECT count(*)::text AS n FROM octo.phoenix_resources WHERE workspace_id = $1`, [mine]);
       check(`scope W${i} sees its own Phoenix ownership row (positive control)`, ownPhoenix[0]?.n === '1');
       for (let j = 0; j < WORKSPACES.length; j++) {
@@ -273,11 +282,13 @@ async function main(): Promise<void> {
         const docs = await scoped<{ n: string }>(mine, `SELECT count(*)::text AS n FROM octo.documents WHERE workspace_id = $1`, [other]);
         const chunks = await scoped<{ n: string }>(mine, `SELECT count(*)::text AS n FROM octo.chunks WHERE workspace_id = $1`, [other]);
         const projections = await scoped<{ n: string }>(mine, `SELECT count(*)::text AS n FROM octo.graph_projections WHERE workspace_id = $1`, [other]);
+        const graphNamespaces = await scoped<{ n: string }>(mine, `SELECT count(*)::text AS n FROM octo.workspace_graph_namespaces WHERE workspace_id = $1`, [other]);
         const phoenix = await scoped<{ n: string }>(mine, `SELECT count(*)::text AS n FROM octo.phoenix_resources WHERE workspace_id = $1`, [other]);
         check(`scope W${i} cannot read W${j} files`, files[0]?.n === '0');
         check(`scope W${i} cannot read W${j} documents (RAG path)`, docs[0]?.n === '0');
         check(`scope W${i} cannot read W${j} chunks (RAG path)`, chunks[0]?.n === '0');
         check(`scope W${i} cannot read W${j} graph projection`, projections[0]?.n === '0');
+        check(`scope W${i} cannot read W${j} graph namespaces`, graphNamespaces[0]?.n === '0');
         check(`scope W${i} cannot read W${j} Phoenix ownership rows`, phoenix[0]?.n === '0');
       }
     }

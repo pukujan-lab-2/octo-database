@@ -9,7 +9,7 @@ import { signMediaUrl } from '../media/media-token';
 import { authenticateRequest, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
 import { dbGetWorkspaceMembership, dbListWorkspaceFiles } from '../server/db';
 import { requireUuid, sendJson } from '../server/http';
-import { r2Provider } from '../server/runtime';
+import { r2Provider, UUID_PATTERN } from '../server/runtime';
 import { IncomingMessage, ServerResponse } from 'http';
 
 export async function handleGalleryRoutes(
@@ -53,6 +53,9 @@ export async function handleGalleryRoutes(
       (f) => f.mimeType.startsWith('image/') || f.mimeType.startsWith('video/')
     );
 
+    const signingKeyId =
+      auth.apiKey?.keyId && UUID_PATTERN.test(auth.apiKey.keyId) ? auth.apiKey.keyId : undefined;
+
     const items = [];
     for (const f of mediaFiles) {
       const claims = {
@@ -60,6 +63,7 @@ export async function handleGalleryRoutes(
         fileId: f.id,
         workspaceId,
         principalId: auth.principal.id,
+        ...(signingKeyId ? { keyId: signingKeyId } : {}),
       };
 
       // The full view uses the original (presigned R2 URL when available, else the

@@ -275,7 +275,7 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     path: '/api/graph/project',
     requiredScope: 'write',
     description:
-      'Rebuild an authorized workspace\'s graph from the canonical epistemic ledger. Destroy-and-rebuild: the graph is a read model, so a rebuild always converges to the same graph for the same rows. Requires operator role or higher.',
+      "Rebuild an authorized workspace's reserved `ledger` graph namespace from the canonical epistemic ledger. Destroy-and-rebuild of `ledger` only — app-owned namespaces (`default`, `code`, `editorial`, etc.) are never touched. Requires operator role or higher.",
   },
   {
     action: 'graph.health',
@@ -283,7 +283,7 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     path: '/api/graph/health?workspaceId=<id>',
     requiredScope: 'read',
     description:
-      'The workspace graph projection\'s watermark, counts, and last outcome, plus whether the graph is stale against the live canonical ledger.',
+      "The workspace graph projection's watermark, counts, and last outcome, plus staleness against the live canonical ledger, ArcadeDB engine status, and provisioned namespace count.",
   },
   {
     action: 'graph.query',
@@ -291,7 +291,39 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     path: '/api/graph/query',
     requiredScope: 'read',
     description:
-      'Run a read-only Cypher query against an authorized workspace\'s graph. The graph name is derived from the workspace, never passed by the caller, so a query can never name another workspace\'s graph.',
+      "Run a read-only OpenCypher, ArcadeDB SQL, or Gremlin query against one of an authorized workspace's isolated ArcadeDB namespaces (defaults to `ledger` when omitted). Authenticates as the namespace's read-only `_ro` user against ArcadeDB's read-only query endpoint.",
+  },
+  {
+    action: 'graph.execute',
+    method: 'POST',
+    path: '/api/graph/execute',
+    requiredScope: 'write',
+    description:
+      "Execute read-write OpenCypher, ArcadeDB SQL, Gremlin, or schema DDL (`CREATE VERTEX TYPE`, `CREATE EDGE TYPE`, `CREATE INDEX`) against an app-owned graph namespace (defaults to `default`; refuses reserved `ledger`). Authenticates as the namespace's `_rw` user. Requires operator role or higher.",
+  },
+  {
+    action: 'graph.upsert',
+    method: 'POST',
+    path: '/api/graph/upsert',
+    requiredScope: 'write',
+    description:
+      "Idempotently batch-upsert vertices (`nodes: [{ type, key, properties }]`) and direct typed edges (`edges: [{ type, fromType, fromKey, toType, toKey, properties }]`) into an app-owned graph namespace (refuses reserved `ledger`), auto-creating vertex/edge types and unique `key` indexes as needed. Requires operator role or higher.",
+  },
+  {
+    action: 'graph.schema',
+    method: 'GET',
+    path: '/api/graph/schema?workspaceId=<id>&namespace=<ns>',
+    requiredScope: 'read',
+    description:
+      'Introspect vertex types, edge types, properties, record counts, and indexes for a workspace graph namespace.',
+  },
+  {
+    action: 'graph.namespaces',
+    method: 'GET',
+    path: '/api/graph/namespaces?workspaceId=<id>',
+    requiredScope: 'read',
+    description:
+      'List provisioned ArcadeDB graph namespaces for an authorized workspace.',
   },
   {
     action: 'rag.ingest',
@@ -491,7 +523,7 @@ export function capabilitiesForScopes(scopes: string[]): CapabilityDescriptor[] 
 export function minimumRoleForCapability(action: string): 'member' | 'operator' | 'admin' {
   if (['files.delete', 'rag.delete', 'ux_analytics.enable', 'workspaces.set_brief'].includes(action)) return 'admin';
   if (
-    ['files.upload', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'jobs.enqueue', 'jobs.run', 'epistemic.record', 'graph.project', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
+    ['files.upload', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'jobs.enqueue', 'jobs.run', 'epistemic.record', 'graph.project', 'graph.execute', 'graph.upsert', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
       action
     )
   ) {

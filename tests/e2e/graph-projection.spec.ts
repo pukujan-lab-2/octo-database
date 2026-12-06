@@ -3,7 +3,7 @@
  *
  * PostgreSQL stays canonical; the graph is a read model. The properties that matter:
  *   - the fence is checked before the provider, so an unauthorized caller is refused
- *     whether or not FalkorDB is up (these run everywhere);
+ *     whether or not ArcadeDB is up (these run everywhere);
  *   - a rebuild from the same canonical rows yields the same graph, and a rebuild
  *     after new rows reflects them (needs a live engine, so it is skipped where none
  *     is present, exactly as graph-read.spec.ts skips).
@@ -131,8 +131,12 @@ test.describe('Rebuildable workspace-graph projection', () => {
     );
     expect(readActions.has('graph.health')).toBe(true);
     expect(readActions.has('graph.query')).toBe(true);
-    // The read-only key lacks the write scope, so the project action is absent.
+    expect(readActions.has('graph.schema')).toBe(true);
+    expect(readActions.has('graph.namespaces')).toBe(true);
+    // The read-only key lacks the write scope, so write graph actions are absent.
     expect(readActions.has('graph.project')).toBe(false);
+    expect(readActions.has('graph.execute')).toBe(false);
+    expect(readActions.has('graph.upsert')).toBe(false);
 
     const writeKey = await mintKey(request, owner.sessionToken, ws, ['read', 'write']);
     const writeDiscovery = await request.get(`/api/capabilities?workspaceId=${ws}`, {
@@ -144,6 +148,8 @@ test.describe('Rebuildable workspace-graph projection', () => {
       )
     );
     expect(writeActions.has('graph.project')).toBe(true);
+    expect(writeActions.has('graph.execute')).toBe(true);
+    expect(writeActions.has('graph.upsert')).toBe(true);
   });
 
   test('a rebuild reflects canonical rows and converges: delete-and-rebuild is equivalent', async ({
@@ -156,7 +162,7 @@ test.describe('Rebuildable workspace-graph projection', () => {
 
     // Without an engine the projection fails closed; skip the configured-path eval.
     const probe = await project(request, token, ws);
-    test.skip(probe.status() === 503, 'A FalkorDB engine is required for the projection eval');
+    test.skip(probe.status() === 503, 'An ArcadeDB engine is required for the projection eval');
     expect(probe.status()).toBe(200);
 
     // --- canonical ledger ------------------------------------------------------
@@ -257,9 +263,11 @@ test.describe('Rebuildable workspace-graph projection', () => {
     const fresh = await health(request, token, ws);
     expect(fresh.status()).toBe(200);
     const freshBody = (await fresh.json()) as any;
+    expect(freshBody.engine).toBe('arcadedb');
     expect(freshBody.configured).toBe(true);
     expect(freshBody.stale).toBe(false);
     expect(freshBody.projection.claimCount).toBe(2);
+    expect(freshBody.namespaceCount).toBeGreaterThanOrEqual(1);
 
     // Recording a new claim moves the canonical ledger past the watermark. Its
     // recorded instant defaults to now(), so the watermark advances beyond the
@@ -282,7 +290,7 @@ test.describe('Rebuildable workspace-graph projection', () => {
     const ws = owner.workspace.id;
 
     const probe = await project(request, token, ws);
-    test.skip(probe.status() === 503, 'A FalkorDB engine is required for the projection eval');
+    test.skip(probe.status() === 503, 'An ArcadeDB engine is required for the projection eval');
 
     const entity = await record(request, token, {
       workspaceId: ws,

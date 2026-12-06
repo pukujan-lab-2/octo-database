@@ -142,27 +142,41 @@ export interface ProvisionedDatabase {
 const MAX_NAME_ATTEMPTS = 5;
 
 /**
- * Enables pgvector in a freshly created database, as the privileged connection.
+ * Enables platform search/vector extensions in a freshly created workspace database,
+ * as the privileged connection.
  *
- * `vector` is not a *trusted* extension, so a `NOSUPERUSER` role cannot enable it
- * itself ("permission denied to create extension"). The platform image ships it
- * (`pgvector/pgvector:pg16`), and vector search is Octo's own first retrieval
- * capability, so a provisioned database is made vector-ready here rather than
- * leaving the workspace unable to use it.
+ * Extensions such as `vector`, `vchord`, and `pg_search` are not *trusted* extensions,
+ * so a `NOSUPERUSER` workspace role cannot create them itself ("permission denied to
+ * create extension"). Enabling them here makes every workspace database ready for
+ * vectors, disk-backed quantized vector search (VectorChord), and BM25 (ParadeDB).
  *
- * Best effort: a cluster without the extension still provisions a plain database,
- * so provisioning does not depend on an optional extension being installed.
+ * Best effort per extension: a cluster without an optional extension (e.g., stock
+ * pgvector in CI) still provisions cleanly without failing.
  */
-async function enablePgvector(dbName: string): Promise<void> {
+async function enableWorkspaceExtensions(dbName: string): Promise<void> {
   const url = new URL(adminUrl);
   url.pathname = `/${dbName}`;
   const client = new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 5000 });
+  const extensions = [
+    { name: 'vector', sql: 'CREATE EXTENSION IF NOT EXISTS vector' },
+    { name: 'vchord', sql: 'CREATE EXTENSION IF NOT EXISTS vchord CASCADE' },
+    { name: 'pg_search', sql: 'CREATE EXTENSION IF NOT EXISTS pg_search' },
+  ];
   try {
     await client.connect();
-    await client.query('CREATE EXTENSION IF NOT EXISTS vector');
+    for (const ext of extensions) {
+      try {
+        await client.query(ext.sql);
+      } catch (err) {
+        console.warn(
+          `[provisioning] ${ext.name} not enabled in ${dbName}:`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
   } catch (err) {
     console.warn(
-      `[provisioning] pgvector not enabled in ${dbName}:`,
+      `[provisioning] extensions check skipped in ${dbName}:`,
       err instanceof Error ? err.message : String(err)
     );
   } finally {
@@ -206,7 +220,7 @@ export async function provisionDatabase(slug: string): Promise<ProvisionedDataba
       await client.query(`CREATE DATABASE ${quoteIdent(dbName)} OWNER ${quoteIdent(roleName)}`);
       await client.query(`REVOKE CONNECT ON DATABASE ${quoteIdent(dbName)} FROM PUBLIC`);
       await client.query(`GRANT CONNECT ON DATABASE ${quoteIdent(dbName)} TO ${quoteIdent(roleName)}`);
-      await enablePgvector(dbName);
+      await enableWorkspaceExtensions(dbName);
 
       return { dbName, roleName, password, connectionString: buildConnectionString(roleName, password, dbName) };
     }

@@ -1,38 +1,46 @@
 /**
- * Unit tests for the graph projector (issue #12).
+ * Unit tests for the ArcadeDB ledger graph projector (issue #12 / Slice M2).
  *
- * The projector's contract is that a rebuild from the same canonical rows yields the
- * same graph. Its Cypher is exercised end-to-end against a live FalkorDB elsewhere;
- * what is worth pinning here are the two properties that make a write succeed at all --
- * the graph is deleted and its indexes created on the fresh graph before any node is
- * merged, and every property value is flattened to a primitive, since the engine
- * rejects nested maps and `pg` hands back timestamps as `Date` objects.
+ * The projector targets ONLY the reserved `ledger` namespace so app-owned
+ * namespaces are never touched. It drops the `ledger` database first, creates
+ * vertex/edge types and unique `id` indexes on the fresh database before any
+ * node is merged, and flattens timestamps/nested objects to primitives.
  */
 
 import { describe, expect, it } from 'vitest';
+import { LEDGER_NAMESPACE, type GraphClient } from '../../src/graph/arcadedb-client';
 import { GRAPH_SCHEMA_VERSION, ProjectionInput, projectWorkspaceGraph } from '../../src/graph/projector';
-import type { GraphClient } from '../../src/graph/falkordb-client';
 
 const WORKSPACE = '11111111-1111-1111-1111-111111111111';
 
 interface Call {
-  cypher: string;
+  command: string;
   params?: Record<string, unknown>;
+  language?: string;
 }
 
-/** Records the Cypher and params the projector issues, in order. */
-function recordingClient(): { client: GraphClient; calls: Call[]; deletes: () => number } {
+/** Records the commands, params, and deleted namespaces in order. */
+function recordingClient(): {
+  client: GraphClient;
+  calls: Call[];
+  deletedNamespaces: string[];
+} {
   const calls: Call[] = [];
-  let deletes = 0;
+  const deletedNamespaces: string[] = [];
   const client = {
-    deleteGraph: async () => {
-      deletes += 1;
+    deleteGraph: async (_workspaceId: string, namespace = LEDGER_NAMESPACE) => {
+      deletedNamespaces.push(namespace);
     },
-    rwQuery: async (_workspaceId: string, cypher: string, params?: Record<string, unknown>) => {
-      calls.push({ cypher, params });
+    rwQuery: async (
+      _workspaceId: string,
+      command: string,
+      params?: Record<string, unknown>,
+      options?: { language?: string }
+    ) => {
+      calls.push({ command, params, language: options?.language ?? 'cypher' });
     },
   } as unknown as GraphClient;
-  return { client, calls, deletes: () => deletes };
+  return { client, calls, deletedNamespaces };
 }
 
 const LEDGER: ProjectionInput = {
@@ -77,36 +85,60 @@ const LEDGER: ProjectionInput = {
   claimEvidence: [{ id: 'ce-1', claimId: 'c-1', evidenceId: 'v-1', stance: 'supports' }],
 };
 
-describe('Graph projector', () => {
-  it('deletes the graph, then indexes the merge keys before writing nodes', async () => {
-    const { client, calls, deletes } = recordingClient();
+describe('Graph projector (ArcadeDB ledger namespace)', () => {
+  it('deletes ONLY the ledger namespace, then creates vertex/edge types and unique id indexes before merging nodes', async () => {
+    const { client, calls, deletedNamespaces } = recordingClient();
 
     await projectWorkspaceGraph(client, WORKSPACE, LEDGER);
 
-    expect(deletes()).toBe(1);
-    const indexCalls = calls.filter((c) => c.cypher.startsWith('CREATE INDEX'));
-    expect(indexCalls.map((c) => c.cypher)).toEqual([
-      'CREATE INDEX FOR (n:Entity) ON (n.id)',
-      'CREATE INDEX FOR (n:Claim) ON (n.id)',
-      'CREATE INDEX FOR (n:Evidence) ON (n.id)',
-      'CREATE INDEX FOR (n:Perspective) ON (n.id)',
-      'CREATE INDEX FOR (n:Belief) ON (n.id)',
+    expect(deletedNamespaces).toEqual(['ledger']);
+
+    const indexCalls = calls.filter((c) => c.command.startsWith('CREATE INDEX'));
+    expect(indexCalls.map((c) => c.command)).toEqual([
+      'CREATE INDEX IF NOT EXISTS ON Entity (id) UNIQUE',
+      'CREATE INDEX IF NOT EXISTS ON Claim (id) UNIQUE',
+      'CREATE INDEX IF NOT EXISTS ON Evidence (id) UNIQUE',
+      'CREATE INDEX IF NOT EXISTS ON Perspective (id) UNIQUE',
+      'CREATE INDEX IF NOT EXISTS ON Belief (id) UNIQUE',
     ]);
-    // Every index is created before the first node MERGE.
-    const firstMerge = calls.findIndex((c) => c.cypher.includes('MERGE'));
-    expect(firstMerge).toBeGreaterThanOrEqual(indexCalls.length);
+    expect(indexCalls.every((c) => c.language === 'sql')).toBe(true);
+
+    const edgeTypeCalls = calls.filter((c) => c.command.startsWith('CREATE EDGE TYPE'));
+    expect(edgeTypeCalls.map((c) => c.command)).toEqual([
+      'CREATE EDGE TYPE SUBJECT IF NOT EXISTS',
+      'CREATE EDGE TYPE ABOUT IF NOT EXISTS',
+      'CREATE EDGE TYPE HELD_BY IF NOT EXISTS',
+      'CREATE EDGE TYPE CITES IF NOT EXISTS',
+      'CREATE EDGE TYPE RELATES IF NOT EXISTS',
+    ]);
+
+    // All schema DDL runs before the first OpenCypher MERGE.
+    const firstMerge = calls.findIndex((c) => c.command.includes('MERGE'));
+    const lastDdl = calls.reduce(
+      (idx, call, i) => (call.language === 'sql' ? i : idx),
+      -1
+    );
+    expect(firstMerge).toBeGreaterThan(lastDdl);
   });
 
-  it('flattens timestamps and provenance to primitives the engine accepts', async () => {
+  it('flattens Date timestamps and provenance objects to primitives', async () => {
     const { client, calls } = recordingClient();
 
-    await projectWorkspaceGraph(client, WORKSPACE, LEDGER);
+    const withDate = {
+      ...LEDGER,
+      claims: [
+        {
+          ...LEDGER.claims[0]!,
+          recordedAt: new Date('2026-01-01T00:00:00.000Z') as unknown as string,
+        },
+      ],
+    };
 
-    const claimWrite = calls.find((c) => c.cypher.includes('MERGE (c:Claim'));
+    await projectWorkspaceGraph(client, WORKSPACE, withDate);
+
+    const claimWrite = calls.find((c) => c.command.includes('MERGE (c:Claim'));
     const rows = claimWrite?.params?.['rows'] as Array<Record<string, unknown>>;
     expect(rows).toHaveLength(1);
-    // The ledger hands `recordedAt` as a Date (pg's timestamptz) and provenance as an
-    // object; both are rejected as graph properties, so they must arrive flattened.
     expect(rows[0]!['recordedAt']).toBe('2026-01-01T00:00:00.000Z');
     expect(rows[0]!['provenance']).toBe(JSON.stringify({ run: 'r-1' }));
   });

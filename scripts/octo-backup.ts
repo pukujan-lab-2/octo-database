@@ -21,21 +21,27 @@
  *   OCTO_BACKUP_TOKEN=octo_live_ws_... OCTO_BACKUP_WORKSPACE=<uuid> \
  *     npm run backup -- --dry-run
  *   OCTO_BACKUP_TOKEN=... OCTO_BACKUP_WORKSPACE=<uuid> npm run backup -- --commit
+ *   OCTO_GRAPH_URL=http://root:<password>@octo-graph:2480 npm run backup -- --arcadedb [--dry-run]
  *
  * Env:
+ *   OCTO_BACKUP_TOKEN      API key for managed folder backup
+ *   OCTO_BACKUP_WORKSPACE  target workspace UUID for managed folder backup
  *   OCTO_BACKUP_BASE_URL   default http://localhost:3001
  *   OCTO_BACKUP_SOURCES    default "Desktop=$HOME/Desktop,Downloads=$HOME/Downloads"
  *   OCTO_BACKUP_IGNORE     comma-separated bare file names to skip
  *   OCTO_BACKUP_MANIFEST   default $HOME/.octo/backup-manifest.json
  *   OCTO_BACKUP_MAX_MB     skip files larger than this (default 100)
+ *   OCTO_GRAPH_URL         ArcadeDB admin URL for `--arcadedb` online `BACKUP DATABASE`
  */
 
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { backupArcadeDbDatabases } from '../src/backup/arcadedb';
 import { classifyLocalFile, classifySize, remotePathFor, isUnchanged, partitionSources, sameStat, supersededFileIds, type Manifest } from '../src/backup/planner';
 import { walkFiles } from '../src/backup/walk';
+import { loadGraphConfigFromEnv } from '../src/graph/arcadedb-client';
 
 const BASE_URL = process.env['OCTO_BACKUP_BASE_URL'] ?? 'http://localhost:3001';
 const TOKEN = process.env['OCTO_BACKUP_TOKEN'];
@@ -50,6 +56,7 @@ const IGNORE = (process.env['OCTO_BACKUP_IGNORE'] ?? '.DS_Store,Thumbs.db,deskto
 
 const DRY_RUN = process.argv.includes('--dry-run');
 const COMMIT = process.argv.includes('--commit');
+const ARCADEDB = process.argv.includes('--arcadedb');
 
 interface Source {
   name: string;
@@ -117,7 +124,35 @@ async function deleteFile(id: string): Promise<boolean> {
   return true;
 }
 
+async function runArcadeDbBackup(): Promise<void> {
+  const graphConfig = loadGraphConfigFromEnv();
+  if (!graphConfig) {
+    console.log(
+      JSON.stringify(
+        {
+          mode: 'arcadedb',
+          skipped: true,
+          reason: 'OCTO_GRAPH_URL is not configured',
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  const summary = await backupArcadeDbDatabases(graphConfig, { dryRun: DRY_RUN });
+  console.log(JSON.stringify({ mode: 'arcadedb', ...summary }, null, 2));
+  if (summary.failed > 0) {
+    process.exitCode = 1;
+  }
+}
+
 async function main(): Promise<void> {
+  if (ARCADEDB) {
+    await runArcadeDbBackup();
+    return;
+  }
   const sources = parseSources();
   const manifest = loadManifest();
   const uploads: PlannedUpload[] = [];

@@ -30,6 +30,7 @@ R2_TARGET="${OCTO_BACKUP_R2:-r2:octo-backups}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 FILE="$BACKUP_DIR/octo-$STAMP.dump"
 FILES_FILE="$BACKUP_DIR/octo-files-$STAMP.tar.gz"
+GRAPH_FILE="$BACKUP_DIR/octo-graph-$STAMP.tar.gz"
 
 mkdir -p "$BACKUP_DIR"
 
@@ -58,20 +59,40 @@ if docker volume inspect octo-file-data >/dev/null 2>&1; then
   fi
 fi
 
-# Prune local dumps beyond KEEP, newest first. The file archive for a pruned
-# dump is removed alongside it; it is named octo-files-<stamp>.tar.gz.
+# ArcadeDB online backup (Slice M4, issue #15): triggers `BACKUP DATABASE` on
+# every provisioned graph database via octo-api's configured OCTO_GRAPH_URL,
+# then archives ArcadeDB's consistent point-in-time ZIPs alongside the Postgres dump.
+if docker compose -f "$COMPOSE_FILE" ps --status running --services 2>/dev/null | grep -qx 'octo-graph'; then
+  if docker compose -f "$COMPOSE_FILE" exec -T octo-api \
+       npx tsx scripts/octo-backup.ts --arcadedb >/dev/null && \
+     docker compose -f "$COMPOSE_FILE" exec -T octo-graph \
+       sh -c '[ -d /home/arcadedb/backups ] && tar -czf - -C /home/arcadedb/backups .' > "$GRAPH_FILE" 2>/dev/null && \
+     [ -s "$GRAPH_FILE" ]; then
+    echo "graph:  $GRAPH_FILE ($(du -h "$GRAPH_FILE" | cut -f1))"
+  else
+    echo "WARN: could not capture ArcadeDB online backup; Postgres dump is unaffected" >&2
+    rm -f "$GRAPH_FILE"
+  fi
+else
+  echo "graph:  skipped (octo-graph not running)"
+fi
+
+# Prune local dumps beyond KEEP, newest first. The file and graph archives for
+# a pruned dump are removed alongside it.
 ls -1t "$BACKUP_DIR"/octo-*.dump 2>/dev/null | tail -n +"$((KEEP + 1))" | while read -r old; do
   stamp="$(basename "$old")"
   stamp="${stamp#octo-}"
   stamp="${stamp%.dump}"
-  rm -f "$old" "$BACKUP_DIR/octo-files-$stamp.tar.gz"
+  rm -f "$old" "$BACKUP_DIR/octo-files-$stamp.tar.gz" "$BACKUP_DIR/octo-graph-$stamp.tar.gz"
   echo "pruned: $old"
 done
 
 # Offsite copy, only if rclone and the remote exist. A failure here is reported
 # but does not delete the local dump.
 if command -v rclone >/dev/null 2>&1 && rclone listremotes 2>/dev/null | grep -q '^r2:'; then
-  if rclone copy "$FILE" "$R2_TARGET/" && { [ ! -f "$FILES_FILE" ] || rclone copy "$FILES_FILE" "$R2_TARGET/"; }; then
+  if rclone copy "$FILE" "$R2_TARGET/" && \
+     { [ ! -f "$FILES_FILE" ] || rclone copy "$FILES_FILE" "$R2_TARGET/"; } && \
+     { [ ! -f "$GRAPH_FILE" ] || rclone copy "$GRAPH_FILE" "$R2_TARGET/"; }; then
     echo "offsite: copied to $R2_TARGET/"
   else
     echo "WARN: offsite copy to $R2_TARGET failed; local dump kept" >&2

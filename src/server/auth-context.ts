@@ -12,6 +12,7 @@ import { verifyMediaToken } from '../media/media-token';
 import { Principal, ROLE_HIERARCHY, WorkspaceRole } from '../types/auth';
 import {
   bindRequestIdentity,
+  dbCheckActiveMediaApiKey,
   dbFindDeadApiKey,
   dbGetWorkspaceMembership,
   dbRecordKeyUse,
@@ -278,6 +279,8 @@ export interface MediaAuthorization {
   principalId: string;
   workspaceId: string;
   fileId: string;
+  /** DB-backed API key UUID when authorized by (or signed for) an API key. */
+  keyId?: string;
   /**
    * Set when a share token authorized the request. A fallback redirect must then
    * stay share-scoped: widening a share authorization into a principal-scoped
@@ -289,7 +292,8 @@ export interface MediaAuthorization {
 /**
  * Authorizes a media request either by bearer credential or by a signed media URL
  * token (image/video tags cannot send Authorization headers). The signature is
- * scoped to one file + workspace + principal, so it cannot be replayed elsewhere.
+ * scoped to one file + workspace + principal (+ optional API key id), so it
+ * cannot be replayed elsewhere or outlive API key revocation / scope removal.
  */
 export async function authorizeMediaRequest(
   req: IncomingMessage,
@@ -306,16 +310,41 @@ export async function authorizeMediaRequest(
     if (!requireScope(bearer, 'files') || !keyWorkspaceMatches(bearer, workspaceId)) return false;
     const mem = await dbGetWorkspaceMembership(workspaceId, bearer.principal.id);
     if (!mem || !roleAllows(bearer, mem.role, 'member')) return false;
-    return { principalId: bearer.principal.id, workspaceId, fileId };
+    const bearerKeyId =
+      bearer.apiKey?.keyId && UUID_PATTERN.test(bearer.apiKey.keyId) ? bearer.apiKey.keyId : undefined;
+    return {
+      principalId: bearer.principal.id,
+      workspaceId,
+      fileId,
+      ...(bearerKeyId ? { keyId: bearerKeyId } : {}),
+    };
   }
 
   const claims = verifyMediaToken(url.searchParams);
   if (!claims) return null;
 
   if (claims.kind === 'principal') {
-    // Membership is still re-checked, so revoking access invalidates live tokens.
+    if (
+      !UUID_PATTERN.test(claims.workspaceId) ||
+      !UUID_PATTERN.test(claims.fileId) ||
+      !UUID_PATTERN.test(claims.principalId)
+    ) {
+      return null;
+    }
+    // Membership is still re-checked, so revoking access invalidates live tokens immediately with 403.
     const mem = await dbGetWorkspaceMembership(claims.workspaceId, claims.principalId);
-    if (!mem) return null;
+    if (!mem) return false;
+    // When minted for a DB-backed API key, re-verify the key is still active,
+    // unexpired, scoped to this workspace (or account-wide), and retains `files`.
+    if (claims.keyId !== undefined) {
+      if (!UUID_PATTERN.test(claims.keyId)) return false;
+      const keyActive = await dbCheckActiveMediaApiKey(
+        claims.keyId,
+        claims.principalId,
+        claims.workspaceId
+      );
+      if (!keyActive) return false;
+    }
     // The signature already names the principal and workspace, so bind them before the
     // fenced file read that follows (image/video tags carry no Authorization header).
     bindRequestIdentity(claims.principalId, claims.workspaceId);
@@ -323,6 +352,7 @@ export async function authorizeMediaRequest(
       principalId: claims.principalId,
       workspaceId: claims.workspaceId,
       fileId: claims.fileId,
+      ...(claims.keyId ? { keyId: claims.keyId } : {}),
     };
   }
 

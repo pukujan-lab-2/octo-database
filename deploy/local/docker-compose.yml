@@ -55,15 +55,25 @@ services:
     networks:
       - octo-local-net
 
-  # Local mirror of the gravebuster graph engine (issue #12): same pinned tag, same
-  # no-published-port confinement, so a local run exercises the same mediation path.
+  # Local mirror of the gravebuster graph engine (Slice M2 — ArcadeDB): same pinned
+  # tag, same no-published-port confinement, so a local run exercises the same path.
   octo-graph:
-    image: falkordb/falkordb-server:6.0.1
+    image: arcadedata/arcadedb:26.11.1
     container_name: octo-local-graph
     restart: unless-stopped
     environment:
-      REDIS_ARGS: "--requirepass ${OCTO_GRAPH_PASSWORD:-graphpassword} --maxmemory ${OCTO_GRAPH_MAXMEMORY:-768mb}"
+      ARCADEDB_SETTINGS: "-Darcadedb.server.rootPassword=${OCTO_GRAPH_PASSWORD:-graphpassword}"
+      JAVA_OPTS: "-Xms256m -Xmx${OCTO_GRAPH_HEAP_MAX:-768m}"
     mem_limit: ${OCTO_GRAPH_MEMORY_LIMIT:-1g}
+    volumes:
+      - octo-local-graph-data:/home/arcadedb/databases
+      - octo-local-graph-config:/home/arcadedb/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:2480/api/v1/ready || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
     networks:
       - octo-local-net
 
@@ -74,3 +84,5 @@ networks:
 volumes:
   octo-local-db-data:
   octo-local-file-data:
+  octo-local-graph-data:
+  octo-local-graph-config:

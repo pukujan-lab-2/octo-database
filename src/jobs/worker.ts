@@ -17,7 +17,7 @@ import { ArchiveDeps, ArchiveFileRecord, archiveFile, restoreFile } from '../sto
 import { ClaimedJob, completeJob, failJob, recordActivity } from './job-service';
 import { AnalyticsJobDeps, runAnalyticsJob } from '../analytics/job';
 import { RagIngestDeps, runRagIngestJob } from '../rag/ingest';
-import type { GraphClient } from '../graph/falkordb-client';
+import type { GraphClient } from '../graph/arcadedb-client';
 import { GRAPH_SCHEMA_VERSION, ProjectionInput, projectWorkspaceGraph } from '../graph/projector';
 import type { GraphProjectionRecord } from '../types/graph';
 
@@ -287,7 +287,24 @@ export async function processJob(job: ClaimedJob, deps: WorkerDeps): Promise<Job
       outcome = await handleAnalyticsQueryJob(job, deps);
     } else if (job.jobType === 'rag_ingest_file') {
       outcome = deps.ragIngest
-        ? await runRagIngestJob(job, { store: deps.store, ...deps.ragIngest })
+        ? await runRagIngestJob(job, {
+            store: deps.store,
+            recordOpsNote: deps.recordOpsEvent
+              ? async (note) => {
+                  await deps.recordOpsEvent!({
+                    workspaceId: note.workspaceId,
+                    source: 'worker',
+                    eventType: note.eventType,
+                    errorCode: note.errorCode,
+                    severity: note.severity,
+                    detail: note.detail,
+                    jobId: job.jobId,
+                    jobType: job.jobType,
+                  });
+                }
+              : undefined,
+            ...deps.ragIngest,
+          })
         : { ok: false, code: 'RAG_NOT_CONFIGURED', summary: 'document indexing is not configured on this worker', retryable: false };
     } else {
       outcome = { ok: false, code: 'UNKNOWN_JOB_TYPE', summary: `No handler for job type ${job.jobType}`, retryable: false };

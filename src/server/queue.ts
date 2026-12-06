@@ -7,7 +7,7 @@
 import { JobOutcome, processJob } from '../jobs/worker';
 import { dbClaimJob, dbEnsureEmbeddingConfig, dbReplaceChunksAndEmbeddings, dbUpsertDocumentVersion, queryService, dbCompleteJob, dbEnqueueFileTransition, dbEnqueueJob, dbEpistemicWatermarkService, dbFailJob, dbGetArchiveRecord, dbGetDatasetVersion, dbGetLatestDatasetVersion, dbGetWorkspaceSpec, dbListDueAnalyticsSchedules, dbMarkAnalyticsScheduleRan, dbHasOpenFileJob, dbListAgedActiveFiles, dbListRetentionWorkspaces, dbPruneGuests, dbPruneKeyUses, dbReadEpistemicGraphService, dbRecordActivity, dbRecordOpsEvent, dbRegisterAnalyticsResult, dbUpsertGraphProjectionService } from './db';
 import { writeAnalyticsSink } from './analytics-sink';
-import { loadEmbeddingConfigFromEnv } from '../rag/embeddings';
+import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from '../rag/embeddings';
 import { loadReaderConfigFromEnv } from '../rag/reader';
 import { loadArchiveRecord } from './present';
 import { archiveDeps, graphClient, objectStore } from './runtime';
@@ -72,17 +72,47 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
       // workspace pinning as the jobs above.
       ragIngest: {
         embedding: loadEmbeddingConfigFromEnv(),
+        multimodalEmbedding: loadMultimodalEmbeddingConfigFromEnv(),
         reader: loadReaderConfigFromEnv(),
         loadFile: async (workspaceId, fileId) => {
           const file = await dbGetArchiveRecord(workspaceId, fileId);
           return file ? { name: file.name, mimeType: file.mimeType, storageKey: file.storageKey } : null;
         },
-        ensureConfig: (workspaceId, c) =>
-          dbEnsureEmbeddingConfig(workspaceId, c.model, c.modelVersion, c.dimensions, c.chunker, c.chunkSize, c.chunkOverlap, queryService),
+        ensureConfig: (workspaceId, c, embeddingSpace) =>
+          dbEnsureEmbeddingConfig(
+            workspaceId,
+            c.model,
+            c.modelVersion,
+            c.dimensions,
+            c.chunker,
+            c.chunkSize,
+            c.chunkOverlap,
+            queryService,
+            embeddingSpace ?? 'text'
+          ),
         upsertVersion: (v) =>
-          dbUpsertDocumentVersion(v.workspaceId, v.title, v.contentHash, v.mimeType, v.byteSize, v.extractedText, null, v.fileId, queryService),
-        replaceChunks: (workspaceId, versionId, configId, chunks, vectors) =>
-          dbReplaceChunksAndEmbeddings(workspaceId, versionId, configId, chunks, vectors, queryService),
+          dbUpsertDocumentVersion(
+            v.workspaceId,
+            v.title,
+            v.contentHash,
+            v.mimeType,
+            v.byteSize,
+            v.extractedText,
+            null,
+            v.fileId,
+            queryService,
+            { collection: v.collection, metadata: v.metadata, externalId: v.externalId }
+          ),
+        replaceChunks: (workspaceId, versionId, configId, chunks, vectors, embeddingSpace) =>
+          dbReplaceChunksAndEmbeddings(
+            workspaceId,
+            versionId,
+            configId,
+            chunks,
+            vectors,
+            queryService,
+            embeddingSpace ?? 'text'
+          ),
       },
       // Resolve the thumbnail target through the trusted service pool: the app
       // pool is RLS-fenced and the scheduler drain runs with no caller identity.

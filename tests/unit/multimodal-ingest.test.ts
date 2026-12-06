@@ -22,7 +22,7 @@ import { IncomingMessage, ServerResponse } from 'node:http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hasScope } from '../../src/api/capabilities';
 import { backupArcadeDbDatabases } from '../../src/backup/arcadedb';
-import { verifyMediaToken } from '../../src/media/media-token';
+import { signMediaUrl, verifyMediaToken } from '../../src/media/media-token';
 import {
   embedMultimodalInputs,
   loadMultimodalEmbeddingConfigFromEnv,
@@ -617,8 +617,22 @@ describe('POST /api/rag/query M4 invariants: scope boundary, multi-space degrada
     expect(readOnlyOk.status).toBe(200);
     expect(readOnlyOk.body.matches[0].mediaUrl).toBeUndefined();
 
-    // With ['read', 'files'], includeMediaUrls=true succeeds and returns a valid signed URL.
+    // With ['read', 'files'], includeMediaUrls=true succeeds and returns a valid signed URL
+    // bound to the issuing DB-backed API key UUID.
+    const KEY_UUID = '44444444-4444-4444-8444-444444444444';
     activeScopes = ['read', 'files'];
+    authMock.authenticateRequest.mockResolvedValueOnce({
+      principal: { id: PRINCIPAL_ID },
+      apiKey: {
+        keyId: KEY_UUID,
+        prefix: 'octo_live_ws',
+        name: 'test',
+        workspaceId: WS_ID,
+        role: 'owner',
+        scopes: activeScopes,
+        isAccountWide: false,
+      },
+    });
     const withFilesOk = await dispatchRag('POST', '/api/rag/query', {
       workspaceId: WS_ID,
       query: 'architecture diagram',
@@ -628,11 +642,13 @@ describe('POST /api/rag/query M4 invariants: scope boundary, multi-space degrada
     expect(withFilesOk.status).toBe(200);
     const signed = withFilesOk.body.matches[0].mediaUrl as string;
     expect(signed).toContain('/api/files/content?');
+    expect(signed).toContain(`keyId=${KEY_UUID}`);
     expect(verifyMediaToken(new URL(signed, 'http://octo.test').searchParams)).toEqual({
       kind: 'principal',
       fileId: FILE_ID,
       workspaceId: WS_ID,
       principalId: PRINCIPAL_ID,
+      keyId: KEY_UUID,
     });
   });
 
@@ -828,5 +844,61 @@ describe('ArcadeDB online BACKUP DATABASE hook', () => {
     });
     expect(run.databases[1]!.ok).toBe(false);
     expect(run.databases[2]!.ok).toBe(true);
+  });
+});
+
+describe('Signed media URL keyId HMAC binding', () => {
+  const KEY_A = '55555555-5555-4555-8555-555555555555';
+  const KEY_B = '66666666-6666-4666-8666-666666666666';
+
+  it('binds keyId into the HMAC so stripping or tampering with keyId invalidates the token', () => {
+    const signed = signMediaUrl('/api/files/content', {
+      kind: 'principal',
+      fileId: FILE_ID,
+      workspaceId: WS_ID,
+      principalId: PRINCIPAL_ID,
+      keyId: KEY_A,
+    });
+    const params = new URL(signed, 'http://octo.test').searchParams;
+    expect(params.get('keyId')).toBe(KEY_A);
+    expect(verifyMediaToken(params)).toEqual({
+      kind: 'principal',
+      fileId: FILE_ID,
+      workspaceId: WS_ID,
+      principalId: PRINCIPAL_ID,
+      keyId: KEY_A,
+    });
+
+    // Stripping keyId breaks HMAC verification.
+    const stripped = new URLSearchParams(params);
+    stripped.delete('keyId');
+    expect(verifyMediaToken(stripped)).toBeNull();
+
+    // Swapping keyId to another key breaks HMAC verification.
+    const tampered = new URLSearchParams(params);
+    tampered.set('keyId', KEY_B);
+    expect(verifyMediaToken(tampered)).toBeNull();
+  });
+
+  it('keeps tokens without keyId valid for session callers and rejects injected keyId', () => {
+    const signed = signMediaUrl('/api/files/content', {
+      kind: 'principal',
+      fileId: FILE_ID,
+      workspaceId: WS_ID,
+      principalId: PRINCIPAL_ID,
+    });
+    const params = new URL(signed, 'http://octo.test').searchParams;
+    expect(params.get('keyId')).toBeNull();
+    expect(verifyMediaToken(params)).toEqual({
+      kind: 'principal',
+      fileId: FILE_ID,
+      workspaceId: WS_ID,
+      principalId: PRINCIPAL_ID,
+    });
+
+    // Injecting a keyId onto a session-signed URL breaks HMAC verification.
+    const injected = new URLSearchParams(params);
+    injected.set('keyId', KEY_A);
+    expect(verifyMediaToken(injected)).toBeNull();
   });
 });

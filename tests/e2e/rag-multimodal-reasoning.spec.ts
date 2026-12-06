@@ -106,12 +106,12 @@ async function createGuest(baseUrl: string, label: string): Promise<GuestSession
   return session;
 }
 
-async function mintKey(
+async function mintKeyWithId(
   baseUrl: string,
   sessionToken: string,
   workspaceId: string,
   scopes: string[]
-): Promise<string> {
+): Promise<{ keyId: string; rawSecret: string }> {
   const res = await apiJson(baseUrl, 'POST', '/api/keys', sessionToken, {
     name: `m4-${randomUUID()}`,
     workspaceId,
@@ -119,7 +119,16 @@ async function mintKey(
     confirmSecret: CONFIRM_SECRET,
   });
   expect(res.status).toBe(201);
-  return res.body.rawSecret as string;
+  return { keyId: res.body.apiKey.id as string, rawSecret: res.body.rawSecret as string };
+}
+
+async function mintKey(
+  baseUrl: string,
+  sessionToken: string,
+  workspaceId: string,
+  scopes: string[]
+): Promise<string> {
+  return (await mintKeyWithId(baseUrl, sessionToken, workspaceId, scopes)).rawSecret;
 }
 
 test.describe('Slice M4: Multimodal retrieval-to-reasoning loop', () => {
@@ -369,7 +378,8 @@ test.describe('Slice M4: Multimodal retrieval-to-reasoning loop', () => {
       expect(m.mediaUrl).toBeUndefined();
     }
 
-    // 4. Revocation boundary: member's signed mediaUrl works before revocation, returns 403 immediately after!
+    // 4. Revocation boundary:
+    // 4a. Member's signed mediaUrl works before revocation, returns 403 immediately after membership removal.
     const memberQuery = await apiJson(apiBaseUrl, 'POST', '/api/rag/query', memberReadFilesKey, {
       workspaceId,
       query: 'architecture diagram',
@@ -386,6 +396,57 @@ test.describe('Slice M4: Multimodal retrieval-to-reasoning loop', () => {
     );
     const afterRevoke = await fetch(`${apiBaseUrl}${memberMediaUrl}`);
     expect(afterRevoke.status).toBe(403);
+
+    // 4b. Revoking the issuing API key immediately invalidates its previously minted mediaUrl (403)
+    //     even while the owning principal remains an active workspace owner.
+    const revocableKey = await mintKeyWithId(apiBaseUrl, owner.sessionToken, workspaceId, ['read', 'files']);
+    const revocableQuery = await apiJson(apiBaseUrl, 'POST', '/api/rag/query', revocableKey.rawSecret, {
+      workspaceId,
+      query: 'architecture diagram',
+      space: 'multimodal',
+      includeMediaUrls: true,
+    });
+    expect(revocableQuery.status).toBe(200);
+    const revocableMediaUrl = revocableQuery.body.matches[0].mediaUrl as string;
+    expect(revocableMediaUrl).toContain(`keyId=${revocableKey.keyId}`);
+    expect((await fetch(`${apiBaseUrl}${revocableMediaUrl}`)).status).toBe(200);
+
+    const revokeKeyRes = await apiJson(
+      apiBaseUrl,
+      'DELETE',
+      `/api/keys/${revocableKey.keyId}`,
+      owner.sessionToken
+    );
+    expect(revokeKeyRes.status).toBe(200);
+    expect((await fetch(`${apiBaseUrl}${revocableMediaUrl}`)).status).toBe(403);
+
+    // Attempting to strip keyId from the signed URL fails HMAC verification (401).
+    const strippedUrl = new URL(revocableMediaUrl, apiBaseUrl);
+    strippedUrl.searchParams.delete('keyId');
+    expect((await fetch(strippedUrl.toString())).status).toBe(401);
+
+    // 4c. Stripping 'files' scope from the issuing API key immediately invalidates its previously
+    //     minted mediaUrl (403) even while the key itself remains active with 'read'.
+    const narrowableKey = await mintKeyWithId(apiBaseUrl, owner.sessionToken, workspaceId, ['read', 'files']);
+    const narrowableQuery = await apiJson(apiBaseUrl, 'POST', '/api/rag/query', narrowableKey.rawSecret, {
+      workspaceId,
+      query: 'architecture diagram',
+      space: 'multimodal',
+      includeMediaUrls: true,
+    });
+    expect(narrowableQuery.status).toBe(200);
+    const narrowableMediaUrl = narrowableQuery.body.matches[0].mediaUrl as string;
+    expect((await fetch(`${apiBaseUrl}${narrowableMediaUrl}`)).status).toBe(200);
+
+    const stripScopeRes = await apiJson(
+      apiBaseUrl,
+      'PATCH',
+      `/api/keys/${narrowableKey.keyId}`,
+      owner.sessionToken,
+      { scopes: ['read'], confirmSecret: CONFIRM_SECRET }
+    );
+    expect(stripScopeRes.status).toBe(200);
+    expect((await fetch(`${apiBaseUrl}${narrowableMediaUrl}`)).status).toBe(403);
 
     // 5. M4-MR-3 (Graceful Multi-Space Degradation): take multimodal endpoint offline (503).
     mmOnline = false;

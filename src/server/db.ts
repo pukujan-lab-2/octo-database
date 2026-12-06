@@ -943,6 +943,31 @@ export async function dbVerifyApiKey(keyHash: string): Promise<{
   return rows[0] ?? null;
 }
 
+/**
+ * Re-checks that the DB-backed API key which minted a signed media URL is still
+ * active (not revoked), unexpired, permitted for the target workspace, and still
+ * holds the `files` scope. Runs through `queryService` because signed-media
+ * fetches carry no bound RLS identity before verification completes.
+ */
+export async function dbCheckActiveMediaApiKey(
+  keyId: string,
+  principalId: string,
+  workspaceId: string
+): Promise<boolean> {
+  const rows = await queryService<{ ok: number }>(
+    `SELECT 1 AS ok
+       FROM octo.api_keys
+      WHERE id = $1
+        AND principal_id = $2
+        AND (workspace_id IS NULL OR workspace_id = $3)
+        AND (expires_at IS NULL OR expires_at > now())
+        AND 'files' = ANY(scopes)
+      LIMIT 1`,
+    [keyId, principalId, workspaceId]
+  );
+  return rows.length > 0;
+}
+
 /** Appends one key-use row; returns true when an established key shows up from an IP it has never used (#362). */
 export async function dbRecordKeyUse(
   keyId: string,

@@ -212,15 +212,59 @@ function toArcadeLanguage(language: GraphLanguage): string {
   return language;
 }
 
-/** Strips quoted string literals and comments so keyword checks never match string content. */
+/**
+ * Strips quoted string literals and comments so keyword checks never match string content.
+ *
+ * Single left-to-right pass: a quote character always opens a literal, so comment
+ * markers inside strings (`'http://x'`, `'--'`, `'/*'`) can never swallow a trailing
+ * mutating keyword the way order-sensitive regexes did. An unterminated literal keeps
+ * its raw tail visible so hidden keywords still trip the guard.
+ */
 function stripLiteralsAndComments(statement: string): string {
-  return statement
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/\/\/[^\n]*/g, ' ')
-    .replace(/--[^\n]*/g, ' ')
-    .replace(/'(?:\\.|[^'\\])*'/g, "''")
-    .replace(/"(?:\\.|[^"\\])*"/g, '""')
-    .replace(/`(?:\\.|[^`\\])*`/g, '``');
+  const n = statement.length;
+  let out = '';
+  let i = 0;
+  while (i < n) {
+    const ch = statement[i] as string;
+    if (ch === "'" || ch === '"' || ch === '`') {
+      let j = i + 1;
+      let closed = false;
+      while (j < n) {
+        if (statement[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (statement[j] === ch) {
+          closed = true;
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (!closed) {
+        out += statement.slice(i);
+        return out;
+      }
+      out += ch + ch;
+      i = j;
+      continue;
+    }
+    if (ch === '/' && statement[i + 1] === '*') {
+      const end = statement.indexOf('*/', i + 2);
+      i = end === -1 ? n : end + 2;
+      out += ' ';
+      continue;
+    }
+    if ((ch === '/' && statement[i + 1] === '/') || (ch === '-' && statement[i + 1] === '-')) {
+      const end = statement.indexOf('\n', i);
+      i = end === -1 ? n : end;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
 }
 
 /**

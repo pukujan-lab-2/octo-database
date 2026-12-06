@@ -284,7 +284,7 @@ describe('RAG v2 HTTP route invariants', () => {
     expect((await dispatch('DELETE', `/api/rag/documents?workspaceId=${WS_A}`)).status).toBe(403);
   });
 
-  it('returns 503 MULTIMODAL_EMBEDDING_NOT_CONFIGURED when space is multimodal or both without env config', async () => {
+  it('fails closed (503) on space=multimodal and degrades cleanly (200 + multimodalDegraded) on space=both without env config', async () => {
     const mmRes = await dispatch('POST', '/api/rag/query', {
       workspaceId: WS_A,
       query: 'whiteboard',
@@ -293,13 +293,19 @@ describe('RAG v2 HTTP route invariants', () => {
     expect(mmRes.status).toBe(503);
     expect(mmRes.body.error).toContain('MULTIMODAL_EMBEDDING_NOT_CONFIGURED');
 
+    const vec = Array(1024).fill(0);
+    vec[0] = 1;
+    embMock.embedTexts.mockResolvedValue({ vectors: [vec], model: 'qwen3-embedding:0.6b', dimensions: 1024 });
+    dbMock.dbMatchChunksHybrid.mockResolvedValue([]);
+
     const bothRes = await dispatch('POST', '/api/rag/query', {
       workspaceId: WS_A,
       query: 'whiteboard',
       space: 'both',
     });
-    expect(bothRes.status).toBe(503);
-    expect(bothRes.body.error).toContain('MULTIMODAL_EMBEDDING_NOT_CONFIGURED');
+    expect(bothRes.status).toBe(200);
+    expect(bothRes.body.multimodalDegraded).toBe(true);
+    expect(bothRes.body.space).toBe('both');
   });
 
   it('attaches verified signed mediaUrls only when includeMediaUrls is true and mediaFileId is present', async () => {

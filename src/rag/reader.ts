@@ -66,6 +66,8 @@ export interface PdfPage {
   textLayer: string;
   /** Reader Markdown, or null when no reader is configured. */
   markdown: string | null;
+  /** Rendered page PNG when rendered for the reader or multimodal page indexing. */
+  png?: Buffer | null;
 }
 
 /** Sends one page image to the reader and returns its Markdown. */
@@ -96,10 +98,16 @@ export async function readPageImage(config: ReaderConfig, baseUrl: string, png: 
 }
 
 /**
- * Reads every page of a PDF: its text layer always, and reader Markdown when a
- * reader is configured. Pages are numbered from 1, as in the PDF.
+ * Reads every page of a PDF: its text layer always, reader Markdown when a
+ * reader is configured, and rendered page PNGs when `reader` is set or
+ * `options.renderPages` is true (used by multimodal PDF page indexing).
+ * Pages are numbered from 1, as in the PDF.
  */
-export async function readPdf(bytes: Buffer, reader: ReaderConfig | null): Promise<PdfPage[]> {
+export async function readPdf(
+  bytes: Buffer,
+  reader: ReaderConfig | null,
+  options?: { renderPages?: boolean }
+): Promise<PdfPage[]> {
   const dir = await mkdtemp(join(tmpdir(), 'octo-pdf-'));
   try {
     const pdf = join(dir, 'in.pdf');
@@ -113,21 +121,34 @@ export async function readPdf(bytes: Buffer, reader: ReaderConfig | null): Promi
     if (layers.length > 1 && layers[layers.length - 1]!.trim() === '') layers.pop();
 
     const pages: PdfPage[] = layers.map((textLayer, i) => ({ page: i + 1, textLayer, markdown: null }));
-    if (!reader) return pages;
+    if (!reader && !options?.renderPages) return pages;
 
-    await run('pdftoppm', ['-r', '150', '-png', pdf, join(dir, 'p')], { maxBuffer: 16 * 1024 * 1024 });
+    try {
+      await run('pdftoppm', ['-r', '150', '-png', pdf, join(dir, 'p')], { maxBuffer: 16 * 1024 * 1024 });
+    } catch (err) {
+      // Rendering is mandatory when the OCR reader is active, but best-effort
+      // when only requested for optional multimodal page embeddings.
+      if (reader) throw err;
+      return pages;
+    }
+
     // pdftoppm names pages p-1.png or p-01.png depending on the page count.
     const images = (await readdir(dir))
       .map((name) => ({ name, page: Number(/^p-(\d+)\.png$/.exec(name)?.[1]) }))
       .filter((f) => Number.isInteger(f.page) && f.page > 0)
       .sort((a, b) => a.page - b.page);
 
-    const baseUrl = await pickReaderUrl(reader.baseUrls);
+    const baseUrl = reader ? await pickReaderUrl(reader.baseUrls) : null;
     for (const image of images) {
-      const markdown = await readPageImage(reader, baseUrl, await readFile(join(dir, image.name)));
+      const png = await readFile(join(dir, image.name));
+      const markdown = reader && baseUrl ? await readPageImage(reader, baseUrl, png) : null;
       const existing = pages[image.page - 1];
-      if (existing) existing.markdown = markdown;
-      else pages[image.page - 1] = { page: image.page, textLayer: '', markdown };
+      if (existing) {
+        if (markdown !== null) existing.markdown = markdown;
+        existing.png = png;
+      } else {
+        pages[image.page - 1] = { page: image.page, textLayer: '', markdown, png };
+      }
     }
     return pages.filter(Boolean);
   } finally {

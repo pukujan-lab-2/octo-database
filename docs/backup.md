@@ -80,3 +80,30 @@ Arguments: -NoProfile -Command "cd C:\path\to\octo-db; $env:OCTO_BACKUP_TOKEN='.
 # every day at 09:00
 0 9 * * * cd /path/to/octo-db && OCTO_BACKUP_TOKEN=... OCTO_BACKUP_WORKSPACE=... npm run backup -- --commit >> ~/.octo/backup.log 2>&1
 ```
+
+---
+
+## Server & Database Backups (PostgreSQL + ArcadeDB)
+
+For a self-hosted Octo instance (`octo-vps` or `gravebuster`), `deploy/mac/backup.sh` captures the full server state without taking the stack offline:
+
+1. **PostgreSQL (`octo-db`):** `pg_dump -U postgres -d postgres -Fc` into `octo-<timestamp>.dump`.
+2. **Local file volume (when `OCTO_STORAGE_BACKEND=local`):** archives `octo-file-data` into `octo-files-<timestamp>.tar.gz`.
+3. **ArcadeDB (`octo-graph`, Slice M4):** when `octo-graph` is running, invokes `npx tsx scripts/octo-backup.ts --arcadedb` inside `octo-api`, which calls `GET /api/v1/databases` and executes ArcadeDB's native online `BACKUP DATABASE` SQL command against every provisioned workspace/namespace database, then archives `/home/arcadedb/backups` into `octo-graph-<timestamp>.tar.gz`.
+4. **Retention & offsite copy:** prunes local `.dump`, `octo-files-*.tar.gz`, and `octo-graph-*.tar.gz` archives beyond `OCTO_BACKUP_KEEP` (default `1`), and copies all artifacts offsite via `rclone` to `OCTO_BACKUP_R2` (default `r2:octo-backups`) when configured.
+
+### Running the server backup
+
+```bash
+# Full Postgres + files + ArcadeDB backup (and offsite rclone copy if configured)
+./deploy/mac/backup.sh
+
+# Trigger ArcadeDB online BACKUP DATABASE directly (or preview databases with --dry-run)
+OCTO_GRAPH_URL=http://root:<password>@localhost:2480 npm run backup -- --arcadedb --dry-run
+OCTO_GRAPH_URL=http://root:<password>@localhost:2480 npm run backup -- --arcadedb
+```
+
+### Restoring from backup
+
+- **PostgreSQL:** restore `octo-<timestamp>.dump` into a PG16 cluster with ParadeDB + VectorChord (`deploy/gravebuster/Dockerfile.db`) using `pg_restore -U postgres -d postgres --clean --if-exists octo-<timestamp>.dump`.
+- **ArcadeDB:** extract `octo-graph-<timestamp>.tar.gz` into `/home/arcadedb/backups` and restore a database with ArcadeDB's console (`RESTORE DATABASE file://...`), or rebuild the reserved `ledger` namespace directly from PostgreSQL via `POST /api/graph/project`.

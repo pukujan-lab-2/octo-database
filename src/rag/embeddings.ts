@@ -122,17 +122,21 @@ export function truncateEmbedding(vector: number[], dimensions: number): number[
   return norm > 0 ? head.map((x) => x / norm) : head;
 }
 
+export const DEFAULT_MULTIMODAL_TIMEOUT_MS = 30_000;
+
 export interface MultimodalEmbeddingConfig {
   apiKey: string;
   baseUrls: string[];
   model: string;
   dimensions: number;
+  timeoutMs?: number;
 }
 
 export interface MultimodalInput {
   text?: string;
   imageUrl?: string;
   imageBase64?: string;
+  mimeType?: string;
 }
 
 /**
@@ -148,6 +152,11 @@ export function loadMultimodalEmbeddingConfigFromEnv(): MultimodalEmbeddingConfi
     .filter(Boolean);
   if (baseUrls.length === 0) return null;
 
+  const rawTimeout = process.env['OCTO_MULTIMODAL_EMBEDDING_TIMEOUT_MS'];
+  const parsedTimeout = rawTimeout !== undefined ? Number(rawTimeout) : Number.NaN;
+  const timeoutMs =
+    Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : undefined;
+
   return {
     apiKey: process.env['OCTO_MULTIMODAL_EMBEDDING_API_KEY'] ?? '',
     baseUrls,
@@ -155,6 +164,7 @@ export function loadMultimodalEmbeddingConfigFromEnv(): MultimodalEmbeddingConfi
     dimensions: Number(
       process.env['OCTO_MULTIMODAL_EMBEDDING_DIMENSIONS'] ?? DEFAULT_EMBEDDING_DIMENSIONS
     ),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   };
 }
 
@@ -164,9 +174,10 @@ function serializeMultimodalItem(item: MultimodalInput): unknown {
     if (item.text) parts.push({ type: 'text', text: item.text });
     if (item.imageUrl) parts.push({ type: 'image_url', image_url: { url: item.imageUrl } });
     if (item.imageBase64) {
+      const mime = item.mimeType || 'image/png';
       const url = item.imageBase64.startsWith('data:')
         ? item.imageBase64
-        : `data:image/png;base64,${item.imageBase64}`;
+        : `data:${mime};base64,${item.imageBase64}`;
       parts.push({ type: 'image_url', image_url: { url } });
     }
     return parts;
@@ -176,7 +187,8 @@ function serializeMultimodalItem(item: MultimodalInput): unknown {
 
 /**
  * Embeds text and/or visual inputs into the workspace's multimodal vector space,
- * trying configured endpoints in order so an asleep GPU host falls back cleanly.
+ * trying configured endpoints in order with bounded timeouts so an asleep GPU
+ * host falls back cleanly.
  */
 export async function embedMultimodalInputs(
   config: MultimodalEmbeddingConfig,
@@ -188,6 +200,7 @@ export async function embedMultimodalInputs(
 
   let lastError: Error | null = null;
   const input = items.map(serializeMultimodalItem);
+  const timeoutMs = config.timeoutMs ?? DEFAULT_MULTIMODAL_TIMEOUT_MS;
 
   for (const baseUrl of config.baseUrls) {
     try {
@@ -198,6 +211,7 @@ export async function embedMultimodalInputs(
           ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
         },
         body: JSON.stringify({ model: config.model, input }),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!response.ok) {
         const detail = await response.text();

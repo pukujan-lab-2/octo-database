@@ -313,9 +313,16 @@ export async function authorizeMediaRequest(
   if (!claims) return null;
 
   if (claims.kind === 'principal') {
-    // Membership is still re-checked, so revoking access invalidates live tokens.
+    if (
+      !UUID_PATTERN.test(claims.workspaceId) ||
+      !UUID_PATTERN.test(claims.fileId) ||
+      !UUID_PATTERN.test(claims.principalId)
+    ) {
+      return null;
+    }
+    // Membership is still re-checked, so revoking access invalidates live tokens immediately with 403.
     const mem = await dbGetWorkspaceMembership(claims.workspaceId, claims.principalId);
-    if (!mem) return null;
+    if (!mem) return false;
     // The signature already names the principal and workspace, so bind them before the
     // fenced file read that follows (image/video tags carry no Authorization header).
     bindRequestIdentity(claims.principalId, claims.workspaceId);

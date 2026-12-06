@@ -455,30 +455,42 @@ export class ArcadeDbClient {
     const created = await this.httpRequest('POST', '/api/v1/server/users', this.rootAuth(), payload);
     if (created.ok) return;
 
-    const createMsg = extractArcadeErrorMessage(created.status, created.rawBody);
-    // If the user already exists (e.g. re-provisioning after DB drop), update or recreate it cleanly.
-    if (created.status === 409 || /already exists|duplicate/i.test(createMsg)) {
-      const updated = await this.httpRequest(
-        'PUT',
-        `/api/v1/server/users/${encodeURIComponent(username)}`,
-        this.rootAuth(),
-        payload
-      );
-      if (updated.ok) return;
-      await this.deleteEngineUser(username);
-      const recreated = await this.httpRequest('POST', '/api/v1/server/users', this.rootAuth(), payload);
-      if (recreated.ok) return;
-      throw new GraphError(
-        'ENGINE_ERROR',
-        `Failed to recreate graph user ${username}: ${extractArcadeErrorMessage(recreated.status, recreated.rawBody)}`,
-        recreated.status
-      );
-    }
+    // ArcadeDB may return 409, 403, 400, or 500 when the user already exists
+    // (for example, when re-creating the `ledger` database during a rebuild).
+    // Try PUT update first, then delete+recreate, and finally verify whether
+    // the existing user already authenticates against this database.
+    const updated = await this.httpRequest(
+      'PUT',
+      `/api/v1/server/users/${encodeURIComponent(username)}`,
+      this.rootAuth(),
+      payload
+    );
+    if (updated.ok) return;
 
-    throw new GraphError('ENGINE_ERROR', `Failed to provision graph user ${username}: ${createMsg}`, created.status);
+    await this.deleteEngineUser(username);
+    const recreated = await this.httpRequest('POST', '/api/v1/server/users', this.rootAuth(), payload);
+    if (recreated.ok) return;
+
+    // If the user still exists with identical credentials and DB grant, verify
+    // it can authenticate directly against the target database before failing.
+    const probe = await this.httpRequest(
+      'POST',
+      `/api/v1/query/${encodeURIComponent(dbName)}`,
+      { user: username, password },
+      { language: 'sql', command: 'SELECT 1 AS ok' }
+    );
+    if (probe.ok) return;
+
+    const createMsg = extractArcadeErrorMessage(created.status, created.rawBody);
+    const recreateMsg = extractArcadeErrorMessage(recreated.status, recreated.rawBody);
+    throw new GraphError(
+      'ENGINE_ERROR',
+      `Failed to provision graph user ${username} (create: ${createMsg}; recreate: ${recreateMsg})`,
+      recreated.status
+    );
   }
 
-  /** Best-effort deletion of a scoped ArcadeDB user during workspace teardown. */
+  /** Best-effort deletion of a scoped ArcadeDB user during teardown or re-provisioning. */
   private async deleteEngineUser(username: string): Promise<void> {
     const res = await this.httpRequest(
       'DELETE',
@@ -486,8 +498,9 @@ export class ArcadeDbClient {
       this.rootAuth()
     );
     if (res.ok || res.status === 404) return;
-    const msg = extractArcadeErrorMessage(res.status, res.rawBody);
-    if (/not found|does not exist/i.test(msg)) return;
+    await this.httpRequest('POST', '/api/v1/server', this.rootAuth(), {
+      command: `drop user ${username}`,
+    });
   }
 
   /**

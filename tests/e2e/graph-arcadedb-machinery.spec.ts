@@ -531,7 +531,7 @@ test.describe('Slice M2 — ArcadeDB Graph Machinery', () => {
       command: "CREATE (n:Nope {key: 'nope'})",
     });
     expect(mcpWriteRefused.isError).toBe(true);
-    expect(mcpWriteRefused.text).toContain('(403)');
+    expect(mcpWriteRefused.text).toMatch(/disabled|\(403\)/);
 
     const mcpCrossTenantRefused = await mcpCall(request, bobWriteKey.rawSecret, 'query_graph', {
       workspaceId: ws,

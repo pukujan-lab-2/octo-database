@@ -383,6 +383,61 @@ describe('tenant routing, provisioning, and _ro/_rw credential separation', () =
     expect(res.rows).toEqual([{ ok: 1 }]);
   });
 
+  it('re-provisions cleanly after deleteGraph even when ArcadeDB rejects duplicate POST /api/v1/server/users', async () => {
+    const store = makeMemoryStore();
+    const existingDbs = new Set<string>();
+    const users = new Set<string>();
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+      const pathname = new URL(url).pathname;
+
+      if (method === 'GET' && pathname.startsWith('/api/v1/exists/')) {
+        const db = decodeURIComponent(pathname.slice('/api/v1/exists/'.length));
+        return new Response(JSON.stringify({ result: existingDbs.has(db) }), { status: 200 });
+      }
+      if (method === 'POST' && pathname === '/api/v1/server') {
+        const cmd = String(body?.['command'] ?? '');
+        const c = cmd.match(/^create database (\S+)$/i);
+        if (c) {
+          existingDbs.add(c[1]!);
+          return new Response(JSON.stringify({ result: 'ok' }), { status: 200 });
+        }
+        const d = cmd.match(/^drop database (\S+)$/i);
+        if (d) {
+          existingDbs.delete(d[1]!);
+          return new Response(JSON.stringify({ result: 'ok' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ result: 'ok' }), { status: 200 });
+      }
+      if (method === 'POST' && pathname === '/api/v1/server/users') {
+        const name = String(body?.['name'] ?? '');
+        if (users.has(name)) {
+          return new Response(JSON.stringify({ error: 'Security error: user exists' }), { status: 403 });
+        }
+        users.add(name);
+        return new Response(JSON.stringify({ result: 'ok' }), { status: 200 });
+      }
+      if (method === 'DELETE' && pathname.startsWith('/api/v1/server/users/')) {
+        users.delete(decodeURIComponent(pathname.slice('/api/v1/server/users/'.length)));
+        return new Response(JSON.stringify({ result: 'ok' }), { status: 200 });
+      }
+      if (method === 'POST' && pathname.startsWith('/api/v1/command/')) {
+        return new Response(JSON.stringify({ version: '26.11.1', result: [{ ok: 1 }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: 'not found' }), { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const client = new ArcadeDbClient(TEST_CONFIG, { store, fetchImpl });
+    await client.rwQuery(WORKSPACE_ID, 'CREATE VERTEX TYPE Entity IF NOT EXISTS', undefined, { language: 'sql' });
+    await client.deleteGraph(WORKSPACE_ID, LEDGER_NAMESPACE);
+    // Second rebuild after drop must succeed cleanly even though POST /api/v1/server/users returns 403.
+    await expect(
+      client.rwQuery(WORKSPACE_ID, 'CREATE VERTEX TYPE Entity IF NOT EXISTS', undefined, { language: 'sql' })
+    ).resolves.toBeUndefined();
+  });
+
   it('batch-upserts deduplicated nodes and typed edges with auto-created vertex/edge types and unique key indexes', async () => {
     const store = makeMemoryStore();
     const executedCommands: Array<{ language: string; command: string; params?: unknown }> = [];

@@ -165,6 +165,7 @@ export async function handleGraphRoutes(
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      console.error(`[graph/project] workspace=${workspaceId} failed:`, message);
       await dbUpsertGraphProjection({
         workspaceId,
         schemaVersion: GRAPH_SCHEMA_VERSION,

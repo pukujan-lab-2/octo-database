@@ -36,7 +36,7 @@ fi
 export IMAGE_TAG
 
 echo "1. Building container images..."
-docker compose "${COMPOSE_FILES[@]}" build octo-api octo-web
+docker compose "${COMPOSE_FILES[@]}" build octo-db octo-api octo-web
 
 echo "2. Starting database..."
 docker compose "${COMPOSE_FILES[@]}" up -d octo-db

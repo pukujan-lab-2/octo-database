@@ -11,7 +11,7 @@ RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
     apt-get update; \
     apt-get install -y --no-install-recommends curl ca-certificates; \
-    curl -fsSL "https://github.com/tensorchord/VectorChord/releases/download/v${VCHORD_VERSION}/postgresql-16-vchord_${VCHORD_VERSION}-1_${arch}.deb" \
+    curl -fsSL "https://github.com/tensorchord/VectorChord/releases/download/${VCHORD_VERSION}/postgresql-16-vchord_${VCHORD_VERSION}-1_${arch}.deb" \
       -o /tmp/vchord.deb; \
     apt-get install -y --no-install-recommends /tmp/vchord.deb; \
     rm -f /tmp/vchord.deb; \

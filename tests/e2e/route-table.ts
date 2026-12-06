@@ -157,6 +157,7 @@ export const ROUTE_TABLE: RouteSpec[] = [
   // Document search
   { method: 'POST', path: '/api/rag/documents', tenancy: 'workspace', scope: 'write', ws: 'body', body: { title: 'probe', text: 'probe' }, source: 'src/routes/rag.ts' },
   { method: 'GET', path: '/api/rag/documents', tenancy: 'workspace', scope: 'read', ws: 'query', source: 'src/routes/rag.ts' },
+  { method: 'DELETE', path: '/api/rag/documents', tenancy: 'workspace', scope: 'delete', ws: 'query', query: { collection: 'probe' }, source: 'src/routes/rag.ts' },
   { method: 'POST', path: '/api/rag/query', tenancy: 'workspace', scope: 'read', ws: 'body', body: { query: 'probe' }, source: 'src/routes/rag.ts' },
   { method: 'GET', path: '/api/rag/documents/:id', tenancy: 'workspace', scope: 'read', ws: 'query', source: 'src/routes/rag.ts' },
   { method: 'POST', path: '/api/rag/documents/:id/rename', tenancy: 'workspace', scope: 'write', ws: 'body', body: { title: 'probe' }, source: 'src/routes/rag.ts' },

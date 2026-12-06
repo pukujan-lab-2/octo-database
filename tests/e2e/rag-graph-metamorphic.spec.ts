@@ -37,9 +37,9 @@ test.afterAll(async () => {
   await queryService(`DELETE FROM octo.principals WHERE id = ANY($1)`, [seeded.map((s) => s.principalId)]);
 });
 
-/** A 512-dimension one-hot vector. */
+/** A 1024-dimension one-hot vector. */
 function oneHot(axis: number): string {
-  return `[${Array.from({ length: 512 }, (_, i) => (i + 1 === axis ? '1' : '0')).join(',')}]`;
+  return `[${Array.from({ length: 1024 }, (_, i) => (i + 1 === axis ? '1' : '0')).join(',')}]`;
 }
 
 interface Workspace {
@@ -63,7 +63,7 @@ async function seedWorkspace(): Promise<Workspace> {
   const config = await queryService<{ id: string }>(
     `INSERT INTO octo.embedding_configs
        (workspace_id, model, model_version, dimensions, chunker, chunk_size, chunk_overlap)
-     VALUES ($1, 'metamorphic-e2e', 'v1', 512, 'paragraph-aware', 800, 100) RETURNING id`,
+     VALUES ($1, 'metamorphic-e2e', 'v1', 1024, 'paragraph-aware', 800, 100) RETURNING id`,
     [workspaceId]
   );
   seeded.push({ workspaceId, principalId });

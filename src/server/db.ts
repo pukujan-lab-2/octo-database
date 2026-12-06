@@ -1713,7 +1713,7 @@ export async function dbGetOpsSummary(workspaceId: string): Promise<OpsSummary> 
   return { failureCounts, failuresByJobTypeDay, unhealthyJobs };
 }
 
-// 6. Retrieval Operations (Slice 8)
+// 6. Retrieval Operations (Slice 8 + RAG v2)
 export async function dbEnsureEmbeddingConfig(
   workspaceId: string,
   model: string,
@@ -1722,28 +1722,35 @@ export async function dbEnsureEmbeddingConfig(
   chunker: string,
   chunkSize: number,
   chunkOverlap: number,
-  run: typeof query = query
+  run: typeof query = query,
+  embeddingSpace: 'text' | 'multimodal' = 'text'
 ): Promise<string> {
   const sql = `
     INSERT INTO octo.embedding_configs
-      (workspace_id, model, model_version, dimensions, chunker, chunk_size, chunk_overlap)
-    VALUES ($1, $2, $3, $4, $5, $6, $7)
-    ON CONFLICT (workspace_id, model, model_version, chunker, chunk_size, chunk_overlap)
+      (workspace_id, embedding_space, model, model_version, dimensions, chunker, chunk_size, chunk_overlap)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    ON CONFLICT (workspace_id, embedding_space, model, model_version, chunker, chunk_size, chunk_overlap)
     DO NOTHING
     RETURNING id;
   `;
   const inserted = await run<{ id: string }>(sql, [
-    workspaceId, model, modelVersion, dimensions, chunker, chunkSize, chunkOverlap,
+    workspaceId, embeddingSpace, model, modelVersion, dimensions, chunker, chunkSize, chunkOverlap,
   ]);
   if (inserted[0]) return inserted[0].id;
 
   const existing = await run<{ id: string }>(
     `SELECT id FROM octo.embedding_configs
-     WHERE workspace_id = $1 AND model = $2 AND model_version = $3
-       AND chunker = $4 AND chunk_size = $5 AND chunk_overlap = $6`,
-    [workspaceId, model, modelVersion, chunker, chunkSize, chunkOverlap]
+     WHERE workspace_id = $1 AND embedding_space = $2 AND model = $3 AND model_version = $4
+       AND chunker = $5 AND chunk_size = $6 AND chunk_overlap = $7`,
+    [workspaceId, embeddingSpace, model, modelVersion, chunker, chunkSize, chunkOverlap]
   );
   return existing[0]!.id;
+}
+
+export interface UpsertDocumentOptions {
+  collection?: string;
+  metadata?: Record<string, unknown>;
+  externalId?: string | null;
 }
 
 /**
@@ -1762,21 +1769,50 @@ export async function dbUpsertDocumentVersion(
   extractedText: string,
   createdBy: string | null,
   fileId: string | null = null,
-  run: typeof query = query
-): Promise<{ versionId: string; documentId: string; created: boolean }> {
-  const docSql = `
-    INSERT INTO octo.documents (workspace_id, title, created_by)
-    VALUES ($1, $2, $3)
-    ON CONFLICT (workspace_id, title) DO NOTHING
-    RETURNING id;
-  `;
-  const docInserted = await run<{ id: string }>(docSql, [workspaceId, title, createdBy]);
-  let documentId = docInserted[0]?.id;
+  run: typeof query = query,
+  options: UpsertDocumentOptions = {}
+): Promise<{ versionId: string; documentId: string; collection: string; created: boolean }> {
+  const collection = options.collection ?? 'default';
+  const metadataJson = JSON.stringify(options.metadata ?? {});
+  const externalId = options.externalId ?? null;
+  let documentId: string | undefined;
+
+  if (externalId) {
+    const existingByExt = await run<{ id: string }>(
+      `UPDATE octo.documents
+       SET title = $4,
+           metadata = CASE WHEN $5::jsonb <> '{}'::jsonb THEN $5::jsonb ELSE metadata END
+       WHERE workspace_id = $1 AND collection = $2 AND external_id = $3
+       RETURNING id`,
+      [workspaceId, collection, externalId, title, metadataJson]
+    );
+    documentId = existingByExt[0]?.id;
+  }
+
+  if (!documentId) {
+    const docSql = `
+      INSERT INTO octo.documents (workspace_id, collection, title, metadata, external_id, created_by)
+      VALUES ($1, $2, $3, $4::jsonb, $5, $6)
+      ON CONFLICT (workspace_id, collection, title) DO UPDATE
+        SET metadata = CASE WHEN EXCLUDED.metadata <> '{}'::jsonb THEN EXCLUDED.metadata ELSE octo.documents.metadata END,
+            external_id = COALESCE(EXCLUDED.external_id, octo.documents.external_id)
+      RETURNING id;
+    `;
+    const docInserted = await run<{ id: string }>(docSql, [
+      workspaceId,
+      collection,
+      title,
+      metadataJson,
+      externalId,
+      createdBy,
+    ]);
+    documentId = docInserted[0]?.id;
+  }
 
   if (!documentId) {
     const found = await run<{ id: string }>(
-      'SELECT id FROM octo.documents WHERE workspace_id = $1 AND title = $2',
-      [workspaceId, title]
+      'SELECT id FROM octo.documents WHERE workspace_id = $1 AND collection = $2 AND title = $3',
+      [workspaceId, collection, title]
     );
     documentId = found[0]!.id;
   }
@@ -1798,14 +1834,14 @@ export async function dbUpsertDocumentVersion(
   ]);
 
   if (versionInserted[0]) {
-    return { versionId: versionInserted[0].id, documentId, created: true };
+    return { versionId: versionInserted[0].id, documentId, collection, created: true };
   }
 
   const existing = await run<{ id: string }>(
     'SELECT id FROM octo.document_versions WHERE document_id = $1 AND content_hash = $2',
     [documentId, contentHash]
   );
-  return { versionId: existing[0]!.id, documentId, created: false };
+  return { versionId: existing[0]!.id, documentId, collection, created: false };
 }
 
 /** Writes chunks and embeddings for a version, replacing any prior derived rows. */
@@ -1813,56 +1849,112 @@ export async function dbReplaceChunksAndEmbeddings(
   workspaceId: string,
   versionId: string,
   configId: string,
-  chunks: Array<{ chunkIndex: number; chunkKey: string; content: string; startOffset: number; endOffset: number; tokenEstimate: number; page?: number | null }>,
+  chunks: Array<{
+    chunkIndex: number;
+    chunkKey: string;
+    content: string;
+    startOffset: number;
+    endOffset: number;
+    tokenEstimate: number;
+    page?: number | null;
+    modality?: string;
+    mediaFileId?: string | null;
+    locator?: Record<string, unknown>;
+  }>,
   vectors: number[][],
-  run: typeof query = query
+  run: typeof query = query,
+  embeddingSpace: 'text' | 'multimodal' = 'text'
 ): Promise<number> {
   // Derived artifacts are rebuilt as a unit so a partial run cannot leave a
   // half-indexed version.
-  await run('DELETE FROM octo.embeddings WHERE workspace_id = $1 AND chunk_id IN (SELECT id FROM octo.chunks WHERE document_version_id = $2)', [workspaceId, versionId]);
-  await run('DELETE FROM octo.chunks WHERE document_version_id = $1', [versionId]);
+  await run(
+    'DELETE FROM octo.embeddings WHERE workspace_id = $1 AND embedding_space = $2 AND chunk_id IN (SELECT id FROM octo.chunks WHERE document_version_id = $3)',
+    [workspaceId, embeddingSpace, versionId]
+  );
+  if (embeddingSpace === 'text') {
+    await run('DELETE FROM octo.chunks WHERE document_version_id = $1', [versionId]);
+  }
 
   for (let i = 0; i < chunks.length; i += 1) {
     const chunk = chunks[i]!;
     const inserted = await run<{ id: string }>(
       `INSERT INTO octo.chunks
          (workspace_id, document_version_id, config_id, chunk_index, chunk_key, content,
-          start_offset, end_offset, token_estimate, page)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          start_offset, end_offset, token_estimate, page, modality, media_file_id, locator)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)
+       ON CONFLICT (document_version_id, config_id, chunk_key) DO UPDATE
+         SET content = EXCLUDED.content,
+             modality = EXCLUDED.modality,
+             media_file_id = EXCLUDED.media_file_id,
+             locator = EXCLUDED.locator
        RETURNING id`,
-      [workspaceId, versionId, configId, chunk.chunkIndex, chunk.chunkKey, chunk.content,
-       chunk.startOffset, chunk.endOffset, chunk.tokenEstimate, chunk.page ?? null]
+      [
+        workspaceId,
+        versionId,
+        configId,
+        chunk.chunkIndex,
+        chunk.chunkKey,
+        chunk.content,
+        chunk.startOffset,
+        chunk.endOffset,
+        chunk.tokenEstimate,
+        chunk.page ?? null,
+        chunk.modality ?? 'text',
+        chunk.mediaFileId ?? null,
+        JSON.stringify(chunk.locator ?? {}),
+      ]
     );
     const chunkId = inserted[0]!.id;
     const vectorLiteral = `[${(vectors[i] ?? []).join(',')}]`;
     await run(
-      `INSERT INTO octo.embeddings (workspace_id, chunk_id, config_id, embedding)
-       VALUES ($1, $2, $3, $4::halfvec)`,
-      [workspaceId, chunkId, configId, vectorLiteral]
+      `INSERT INTO octo.embeddings (workspace_id, chunk_id, config_id, embedding_space, embedding)
+       VALUES ($1, $2, $3, $4, $5::halfvec)
+       ON CONFLICT (chunk_id, config_id) DO UPDATE
+         SET embedding = EXCLUDED.embedding, embedding_space = EXCLUDED.embedding_space`,
+      [workspaceId, chunkId, configId, embeddingSpace, vectorLiteral]
     );
   }
 
   return chunks.length;
 }
 
+export interface RagDbFilter {
+  documentIds?: string[];
+  titlePrefix?: string;
+  latestVersionOnly?: boolean;
+  collection?: string;
+  collections?: string[];
+  metadata?: Record<string, unknown>;
+  modality?: string;
+  minSimilarity?: number;
+  minScore?: number;
+  embeddingSpace?: 'text' | 'multimodal';
+}
+
 /**
- * Workspace-scoped hybrid retrieval: lexical and vector arms fused with RRF. The
- * optional filter is applied inside both arms, before their limits (issue #364).
+ * Workspace-scoped hybrid retrieval: lexical (ParadeDB BM25 or FTS) and vector arms
+ * fused with RRF. Optional collection, structured metadata, modality, and score
+ * thresholds apply inside the search before truncation.
  */
 export async function dbMatchChunksHybrid(
   workspaceId: string,
   queryText: string,
   queryVector: number[],
   matchCount = 10,
-  filter: { documentIds?: string[]; titlePrefix?: string; latestVersionOnly?: boolean } = {}
+  filter: RagDbFilter = {}
 ): Promise<
   Array<{
     chunkId: string;
     documentVersionId: string;
     documentId: string;
     title: string;
+    collection: string;
+    metadata: Record<string, unknown>;
     versionNumber: number;
     page: number | null;
+    modality: string;
+    mediaFileId: string | null;
+    locator: Record<string, unknown>;
     content: string;
     chunkIndex: number;
     similarity: number | null;
@@ -1876,10 +1968,15 @@ export async function dbMatchChunksHybrid(
   const literal = `[${queryVector.join(',')}]`;
   return query(
     `SELECT chunk_id AS "chunkId", document_version_id AS "documentVersionId",
-            document_id AS "documentId", title, version_number AS "versionNumber", page,
+            document_id AS "documentId", title, collection, metadata,
+            version_number AS "versionNumber", page, modality,
+            media_file_id AS "mediaFileId", locator,
             content, chunk_index AS "chunkIndex", similarity, lexical_score AS "lexicalScore",
             score, model, model_version AS "modelVersion", chunker
-     FROM octo.match_chunks_hybrid($1, $2::halfvec, $3, $4, $5::uuid[], $6, $7)`,
+     FROM octo.match_chunks_hybrid(
+       $1, $2::halfvec, $3, $4, $5::uuid[], $6, $7,
+       $8, $9::text[], $10::jsonb, $11, $12, $13, $14
+     )`,
     [
       workspaceId,
       literal,
@@ -1888,6 +1985,13 @@ export async function dbMatchChunksHybrid(
       filter.documentIds && filter.documentIds.length > 0 ? filter.documentIds : null,
       filter.titlePrefix ? filter.titlePrefix : null,
       filter.latestVersionOnly === true,
+      filter.collection ?? null,
+      filter.collections && filter.collections.length > 0 ? filter.collections : null,
+      filter.metadata && Object.keys(filter.metadata).length > 0 ? JSON.stringify(filter.metadata) : null,
+      filter.modality ?? null,
+      filter.minSimilarity ?? null,
+      filter.minScore ?? null,
+      filter.embeddingSpace ?? 'text',
     ]
   );
 }
@@ -1905,7 +2009,7 @@ export async function dbMatchLinkedChunks(
     relations?: string[];
     hops?: number;
     matchCount?: number;
-    filter?: { documentIds?: string[]; titlePrefix?: string; latestVersionOnly?: boolean };
+    filter?: RagDbFilter;
   } = {}
 ): Promise<
   Array<{
@@ -1913,8 +2017,13 @@ export async function dbMatchLinkedChunks(
     documentVersionId: string;
     documentId: string;
     title: string;
+    collection: string;
+    metadata: Record<string, unknown>;
     versionNumber: number;
     page: number | null;
+    modality: string;
+    mediaFileId: string | null;
+    locator: Record<string, unknown>;
     content: string;
     chunkIndex: number;
     similarity: number | null;
@@ -1929,10 +2038,15 @@ export async function dbMatchLinkedChunks(
   const filter = options.filter ?? {};
   return query(
     `SELECT chunk_id AS "chunkId", document_version_id AS "documentVersionId",
-            document_id AS "documentId", title, version_number AS "versionNumber", page,
+            document_id AS "documentId", title, collection, metadata,
+            version_number AS "versionNumber", page, modality,
+            media_file_id AS "mediaFileId", locator,
             content, chunk_index AS "chunkIndex", similarity, links, linked_from AS "linkedFrom",
             model, model_version AS "modelVersion", chunker
-     FROM octo.match_linked_chunks($1, $2::halfvec, $3::uuid[], $4::text[], $5, $6, $7::uuid[], $8, $9)`,
+     FROM octo.match_linked_chunks(
+       $1, $2::halfvec, $3::uuid[], $4::text[], $5, $6, $7::uuid[], $8, $9,
+       $10, $11::text[], $12::jsonb, $13, $14, $15
+     )`,
     [
       workspaceId,
       `[${queryVector.join(',')}]`,
@@ -1943,6 +2057,12 @@ export async function dbMatchLinkedChunks(
       filter.documentIds && filter.documentIds.length > 0 ? filter.documentIds : null,
       filter.titlePrefix ? filter.titlePrefix : null,
       filter.latestVersionOnly === true,
+      filter.collection ?? null,
+      filter.collections && filter.collections.length > 0 ? filter.collections : null,
+      filter.metadata && Object.keys(filter.metadata).length > 0 ? JSON.stringify(filter.metadata) : null,
+      filter.modality ?? null,
+      filter.minSimilarity ?? null,
+      filter.embeddingSpace ?? 'text',
     ]
   );
 }
@@ -2013,21 +2133,34 @@ export async function dbRemoveDocumentLink(workspaceId: string, link: DocumentLi
 
 /** The workspace's document catalog, newest first, with version and chunk counts. */
 export async function dbListDocuments(
-  workspaceId: string
+  workspaceId: string,
+  filter: { collection?: string; titlePrefix?: string } = {}
 ): Promise<
-  Array<{ documentId: string; title: string; createdAt: string; versionCount: number; chunkCount: number }>
+  Array<{
+    documentId: string;
+    title: string;
+    collection: string;
+    metadata: Record<string, unknown>;
+    externalId: string | null;
+    createdAt: string;
+    versionCount: number;
+    chunkCount: number;
+  }>
 > {
   return query(
-    `SELECT d.id AS "documentId", d.title, d.created_at AS "createdAt",
+    `SELECT d.id AS "documentId", d.title, d.collection, d.metadata,
+            d.external_id AS "externalId", d.created_at AS "createdAt",
             COUNT(DISTINCT v.id)::int AS "versionCount",
             COUNT(c.id)::int AS "chunkCount"
      FROM octo.documents d
      LEFT JOIN octo.document_versions v ON v.document_id = d.id
      LEFT JOIN octo.chunks c ON c.document_version_id = v.id
      WHERE d.workspace_id = $1
-     GROUP BY d.id, d.title, d.created_at
+       AND ($2::text IS NULL OR d.collection = $2)
+       AND ($3::text IS NULL OR left(d.title, length($3)) = $3)
+     GROUP BY d.id, d.title, d.collection, d.metadata, d.external_id, d.created_at
      ORDER BY d.created_at DESC, d.title`,
-    [workspaceId]
+    [workspaceId, filter.collection ?? null, filter.titlePrefix ?? null]
   );
 }
 
@@ -2038,6 +2171,9 @@ export async function dbGetDocument(
 ): Promise<{
   documentId: string;
   title: string;
+  collection: string;
+  metadata: Record<string, unknown>;
+  externalId: string | null;
   createdAt: string;
   versions: Array<{
     versionId: string;
@@ -2050,8 +2186,16 @@ export async function dbGetDocument(
     chunkCount: number;
   }>;
 } | null> {
-  const doc = await query<{ documentId: string; title: string; createdAt: string }>(
-    `SELECT id AS "documentId", title, created_at AS "createdAt"
+  const doc = await query<{
+    documentId: string;
+    title: string;
+    collection: string;
+    metadata: Record<string, unknown>;
+    externalId: string | null;
+    createdAt: string;
+  }>(
+    `SELECT id AS "documentId", title, collection, metadata,
+            external_id AS "externalId", created_at AS "createdAt"
      FROM octo.documents WHERE workspace_id = $1 AND id = $2`,
     [workspaceId, documentId]
   );
@@ -2106,6 +2250,22 @@ export async function dbDeleteDocument(
     [workspaceId, documentId]
   );
   return rows[0] ?? null;
+}
+
+/** Bulk-deletes documents matching a collection and/or titlePrefix inside one workspace. */
+export async function dbDeleteDocumentsFiltered(
+  workspaceId: string,
+  filter: { collection?: string; titlePrefix?: string }
+): Promise<{ deletedCount: number; documentIds: string[] }> {
+  const rows = await query<{ id: string }>(
+    `DELETE FROM octo.documents
+     WHERE workspace_id = $1
+       AND ($2::text IS NULL OR collection = $2)
+       AND ($3::text IS NULL OR left(title, length($3)) = $3)
+     RETURNING id`,
+    [workspaceId, filter.collection ?? null, filter.titlePrefix ?? null]
+  );
+  return { deletedCount: rows.length, documentIds: rows.map((r) => r.id) };
 }
 
 // 7. Epistemic ledger (Slice 9): append-only bitemporal claims, beliefs, evidence.

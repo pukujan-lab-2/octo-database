@@ -1,23 +1,121 @@
 /**
- * Retrieval: document ingestion and query.
+ * Retrieval: document ingestion and query (Slice 8 + RAG v2 machinery).
+ *
+ * Supports app-defined collections/namespaces, structured metadata + pre-limit
+ * filters, similarity/score thresholds, batch ingest, dual text/multimodal
+ * embedding spaces, and signed media handles for multimodal reasoning.
  *
  * One route family, dispatched by src/server/index.ts. Returns true when this
  * family handled the request.
  */
 
-import { embedTexts, loadEmbeddingConfigFromEnv } from '../rag/embeddings';
+import { signMediaUrl } from '../media/media-token';
+import {
+  embedMultimodalInputs,
+  embedTexts,
+  loadEmbeddingConfigFromEnv,
+  loadMultimodalEmbeddingConfigFromEnv,
+} from '../rag/embeddings';
+import {
+  applyScoreThresholds,
+  COLLECTION_RE,
+  DEFAULT_COLLECTION,
+  fuseSpaceMatches,
+  validateCollection,
+  validateExternalId,
+  validateMetadataFilter,
+  validateMetadataObject,
+  validateModality,
+  validateQuerySpace,
+  validateThresholds,
+  type ChunkModality,
+} from '../rag/filters';
+import { fuseGraphMatches, GraphHit, parseGraphOption, RELATION_RE, seedDocuments } from '../rag/graph';
 import { RAG_CHUNKER, RAG_CHUNK_OVERLAP, RAG_CHUNK_SIZE, RAG_MODEL_VERSION, embedInBatches, ragChunkConfig } from '../rag/ingest';
 import { chunkKey, chunkText, contentHash, extractText } from '../rag/pipeline';
-import { fuseGraphMatches, GraphHit, parseGraphOption, RELATION_RE, seedDocuments } from '../rag/graph';
 import { applyRerankScores, loadRerankConfigFromEnv, rerankCandidateCount, rerankScores } from '../rag/rerank';
 import { authenticateRequest, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
-import { dbDeleteDocument, dbEnqueueJob, dbEnsureEmbeddingConfig, dbGetArchiveRecord, dbGetDocument, dbAddDocumentLinks, dbGetWorkspaceMembership, dbListDocumentLinks, dbListDocuments, dbMatchChunksHybrid, dbMatchLinkedChunks, dbRemoveDocumentLink, DocumentLink, dbRenameDocument, dbReplaceChunksAndEmbeddings, dbUpsertDocumentVersion, query } from '../server/db';
+import {
+  dbAddDocumentLinks,
+  dbDeleteDocument,
+  dbDeleteDocumentsFiltered,
+  dbEnqueueJob,
+  dbEnsureEmbeddingConfig,
+  dbGetArchiveRecord,
+  dbGetDocument,
+  dbGetWorkspaceMembership,
+  dbListDocumentLinks,
+  dbListDocuments,
+  dbMatchChunksHybrid,
+  dbMatchLinkedChunks,
+  dbRemoveDocumentLink,
+  dbRenameDocument,
+  dbReplaceChunksAndEmbeddings,
+  dbUpsertDocumentVersion,
+  DocumentLink,
+  type RagDbFilter,
+} from '../server/db';
 import { readJsonObject, requireUuid, sendJson } from '../server/http';
 import { attributeAgentAction } from '../server/ops';
-import { IncomingMessage, ServerResponse } from 'http';
 import { randomUUID } from 'crypto';
+import { IncomingMessage, ServerResponse } from 'http';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_BATCH_DOCUMENTS = 100;
+
+interface NormalizedIngestDoc {
+  title: string;
+  text: string;
+  mimeType: string;
+  collection: string;
+  metadata: Record<string, unknown>;
+  externalId: string | null;
+  modality: ChunkModality;
+  mediaFileId: string | null;
+  locator: Record<string, unknown>;
+}
+
+function normalizeIngestItem(
+  raw: Record<string, unknown>,
+  defaultCollection: string
+): { ok: true; doc: NormalizedIngestDoc } | { ok: false; error: string } {
+  const { title, text, mimeType } = raw;
+  if (typeof title !== 'string' || !title.trim() || typeof text !== 'string') {
+    return { ok: false, error: 'each document requires non-empty title and string text' };
+  }
+  const col = validateCollection(raw['collection'] ?? defaultCollection);
+  if (!col.ok) return col;
+  const meta = validateMetadataObject(raw['metadata'], 'metadata');
+  if (!meta.ok) return meta;
+  const ext = validateExternalId(raw['externalId']);
+  if (!ext.ok) return ext;
+  const mod = validateModality(raw['modality']);
+  if (!mod.ok) return mod;
+  const loc = validateMetadataObject(raw['locator'], 'locator');
+  if (!loc.ok) return loc;
+
+  const mediaFileId = raw['mediaFileId'];
+  if (mediaFileId !== undefined && mediaFileId !== null && mediaFileId !== '') {
+    if (typeof mediaFileId !== 'string' || !UUID_RE.test(mediaFileId)) {
+      return { ok: false, error: 'mediaFileId must be a valid UUID' };
+    }
+  }
+
+  return {
+    ok: true,
+    doc: {
+      title,
+      text,
+      mimeType: typeof mimeType === 'string' && mimeType ? mimeType : 'text/plain',
+      collection: col.value,
+      metadata: meta.value,
+      externalId: ext.value,
+      modality: mod.value,
+      mediaFileId: typeof mediaFileId === 'string' && mediaFileId ? mediaFileId : null,
+      locator: loc.value,
+    },
+  };
+}
 
 export async function handleRagRoutes(
   req: IncomingMessage,
@@ -26,8 +124,8 @@ export async function handleRagRoutes(
 ): Promise<boolean> {
   const pathname = url.pathname;
 
-  // 11. Retrieval: ingest and query (Slice 8)
-  // Ingest: POST /api/rag/documents
+  // 11. Retrieval: ingest and query (Slice 8 + RAG v2)
+  // Ingest (single or batch): POST /api/rag/documents
   if (pathname === '/api/rag/documents' && req.method === 'POST') {
     const auth = await authenticateRequest(req);
     if (!auth) {
@@ -39,17 +137,58 @@ export async function handleRagRoutes(
       return true;
     }
 
-    // Authorize before probing provider configuration: an unauthorized caller
-    // must not learn whether embeddings are configured.
     const parsed = (await readJsonObject(req)) as Record<string, any>;
-    const { workspaceId, title, text, mimeType, fileId } = parsed;
+    const { workspaceId, title, text, mimeType, fileId, documents } = parsed;
 
-    if (!workspaceId || (!fileId && (!title || typeof text !== 'string'))) {
-      sendJson(res, 400, { error: 'workspaceId and either fileId, or title and text, are required' });
+    const isBatch = Array.isArray(documents);
+    if (!workspaceId || (!isBatch && !fileId && (!title || typeof text !== 'string'))) {
+      sendJson(res, 400, {
+        error: 'workspaceId and either documents[], fileId, or title and text, are required',
+      });
       return true;
     }
     if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
     if (fileId && !requireUuid(res, fileId, 'fileId')) return true;
+
+    const defaultCol = validateCollection(parsed['collection']);
+    if (!defaultCol.ok) {
+      sendJson(res, 400, { error: defaultCol.error });
+      return true;
+    }
+
+    let normalizedBatch: NormalizedIngestDoc[] = [];
+    if (isBatch) {
+      if (documents.length === 0 || documents.length > MAX_BATCH_DOCUMENTS) {
+        sendJson(res, 400, { error: `documents must contain between 1 and ${MAX_BATCH_DOCUMENTS} items` });
+        return true;
+      }
+      for (let i = 0; i < documents.length; i += 1) {
+        const item = documents[i];
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          sendJson(res, 400, { error: `documents[${i}] must be an object` });
+          return true;
+        }
+        const norm = normalizeIngestItem(item as Record<string, unknown>, defaultCol.value);
+        if (!norm.ok) {
+          sendJson(res, 400, { error: `documents[${i}]: ${norm.error}` });
+          return true;
+        }
+        normalizedBatch.push(norm.doc);
+      }
+    } else if (!fileId) {
+      const norm = normalizeIngestItem(parsed, defaultCol.value);
+      if (!norm.ok) {
+        sendJson(res, 400, { error: norm.error });
+        return true;
+      }
+      normalizedBatch = [norm.doc];
+    } else {
+      const metaCheck = validateMetadataObject(parsed['metadata'], 'metadata');
+      if (!metaCheck.ok) {
+        sendJson(res, 400, { error: metaCheck.error });
+        return true;
+      }
+    }
 
     if (!keyWorkspaceMatches(auth, workspaceId)) {
       sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
@@ -62,6 +201,8 @@ export async function handleRagRoutes(
       return true;
     }
 
+    // Authorize before probing provider configuration: an unauthorized caller
+    // must not learn whether embeddings are configured.
     const embeddingConfig = loadEmbeddingConfigFromEnv();
     if (!embeddingConfig) {
       sendJson(res, 503, {
@@ -70,9 +211,8 @@ export async function handleRagRoutes(
       return true;
     }
 
-    // An uploaded file (PDF, text) is indexed by the queue worker: reading a PDF
-    // page by page can take minutes, so the caller gets the job to poll.
-    if (fileId) {
+    // An uploaded file (PDF, text) is indexed by the queue worker.
+    if (fileId && !isBatch) {
       const file = await dbGetArchiveRecord(workspaceId, fileId);
       if (!file) {
         sendJson(res, 404, { error: 'NOT_FOUND: file not found in this workspace' });
@@ -83,24 +223,18 @@ export async function handleRagRoutes(
         workspaceId,
         'rag_ingest_file',
         `rag:${fileId}:${randomUUID()}`,
-        { fileId, ...(typeof title === 'string' && title ? { title } : {}) },
+        {
+          fileId,
+          ...(typeof title === 'string' && title ? { title } : {}),
+          collection: defaultCol.value,
+          ...(parsed['metadata'] ? { metadata: parsed['metadata'] } : {}),
+        },
         auth.principal.id
       );
-      sendJson(res, 202, { jobId: job.id, state: job.state, fileId });
+      sendJson(res, 202, { jobId: job.id, state: job.state, fileId, collection: defaultCol.value });
       return true;
     }
 
-    const bytes = Buffer.from(text, 'utf-8');
-    const resolvedMime = mimeType ?? 'text/plain';
-    const extracted = extractText(resolvedMime, bytes);
-    if (extracted === null) {
-      sendJson(res, 415, {
-        error: `EXTRACTION_UNSUPPORTED: cannot faithfully extract text from ${resolvedMime}`,
-      });
-      return true;
-    }
-
-    const hash = contentHash(bytes);
     const configId = await dbEnsureEmbeddingConfig(
       workspaceId,
       embeddingConfig.model,
@@ -108,51 +242,170 @@ export async function handleRagRoutes(
       embeddingConfig.dimensions,
       RAG_CHUNKER,
       RAG_CHUNK_SIZE,
-      RAG_CHUNK_OVERLAP
+      RAG_CHUNK_OVERLAP,
+      undefined,
+      'text'
     );
 
-    const version = await dbUpsertDocumentVersion(
-      workspaceId,
-      title,
-      hash,
-      resolvedMime,
-      bytes.byteLength,
-      extracted,
-      auth.principal.id
-    );
+    if (!isBatch) {
+      const doc = normalizedBatch[0]!;
+      const bytes = Buffer.from(doc.text, 'utf-8');
+      const extracted = extractText(doc.mimeType, bytes);
+      if (extracted === null) {
+        sendJson(res, 415, {
+          error: `EXTRACTION_UNSUPPORTED: cannot faithfully extract text from ${doc.mimeType}`,
+        });
+        return true;
+      }
 
-    // Re-ingesting identical bytes is a no-op beyond the version lookup.
-    if (!version.created) {
-      sendJson(res, 200, {
+      const hash = contentHash(bytes);
+      const version = await dbUpsertDocumentVersion(
+        workspaceId,
+        doc.title,
+        hash,
+        doc.mimeType,
+        bytes.byteLength,
+        extracted,
+        auth.principal.id,
+        null,
+        undefined,
+        { collection: doc.collection, metadata: doc.metadata, externalId: doc.externalId }
+      );
+
+      if (!version.created) {
+        sendJson(res, 200, {
+          documentId: version.documentId,
+          versionId: version.versionId,
+          collection: version.collection,
+          created: false,
+          message: 'Identical content already ingested; no new version created.',
+        });
+        return true;
+      }
+
+      const chunks = chunkText(extracted, ragChunkConfig(embeddingConfig)).map((c) => ({
+        ...c,
+        chunkKey: chunkKey(version.versionId, configId, c.chunkIndex),
+        modality: doc.modality,
+        mediaFileId: doc.mediaFileId,
+        locator: doc.locator,
+      }));
+
+      const vectors = await embedInBatches(embeddingConfig, chunks.map((c) => c.content));
+      const written = await dbReplaceChunksAndEmbeddings(
+        workspaceId,
+        version.versionId,
+        configId,
+        chunks,
+        vectors,
+        undefined,
+        'text'
+      );
+
+      sendJson(res, 201, {
         documentId: version.documentId,
         versionId: version.versionId,
-        created: false,
-        message: 'Identical content already ingested; no new version created.',
+        collection: version.collection,
+        metadata: doc.metadata,
+        contentHash: hash,
+        chunks: written,
+        embedding: { model: embeddingConfig.model, dimensions: embeddingConfig.dimensions },
+        created: true,
       });
       return true;
     }
 
-    const chunks = chunkText(extracted, ragChunkConfig(embeddingConfig)).map((c) => ({
-      ...c,
-      chunkKey: chunkKey(version.versionId, configId, c.chunkIndex),
-    }));
+    // Batch ingest: extract & upsert versions, embed all new chunks in batched calls.
+    const preparedDocs: Array<{
+      doc: NormalizedIngestDoc;
+      hash: string;
+      version: { versionId: string; documentId: string; collection: string; created: boolean };
+      chunks: Array<
+        ReturnType<typeof chunkText>[number] & {
+          modality: ChunkModality;
+          mediaFileId: string | null;
+          locator: Record<string, unknown>;
+        }
+      >;
+    }> = [];
 
-    const vectors = await embedInBatches(embeddingConfig, chunks.map((c) => c.content));
-    const written = await dbReplaceChunksAndEmbeddings(
-      workspaceId,
-      version.versionId,
-      configId,
-      chunks,
-      vectors
-    );
+    for (const doc of normalizedBatch) {
+      const bytes = Buffer.from(doc.text, 'utf-8');
+      const extracted = extractText(doc.mimeType, bytes);
+      if (extracted === null) {
+        sendJson(res, 415, {
+          error: `EXTRACTION_UNSUPPORTED: cannot faithfully extract text from ${doc.mimeType} (title: ${doc.title})`,
+        });
+        return true;
+      }
+      const hash = contentHash(bytes);
+      const version = await dbUpsertDocumentVersion(
+        workspaceId,
+        doc.title,
+        hash,
+        doc.mimeType,
+        bytes.byteLength,
+        extracted,
+        auth.principal.id,
+        null,
+        undefined,
+        { collection: doc.collection, metadata: doc.metadata, externalId: doc.externalId }
+      );
+      const chunks = version.created
+        ? chunkText(extracted, ragChunkConfig(embeddingConfig)).map((c) => ({
+            ...c,
+            chunkKey: chunkKey(version.versionId, configId, c.chunkIndex),
+            modality: doc.modality,
+            mediaFileId: doc.mediaFileId,
+            locator: doc.locator,
+          }))
+        : [];
+      preparedDocs.push({ doc, hash, version, chunks });
+    }
+
+    const allTexts = preparedDocs.flatMap((p) => p.chunks.map((c) => c.content));
+    const allVectors = allTexts.length > 0 ? await embedInBatches(embeddingConfig, allTexts) : [];
+    let cursor = 0;
+    const results: Array<{
+      documentId: string;
+      versionId: string;
+      title: string;
+      collection: string;
+      chunks: number;
+      created: boolean;
+    }> = [];
+
+    for (const entry of preparedDocs) {
+      let written = 0;
+      if (entry.version.created && entry.chunks.length > 0) {
+        const slice = allVectors.slice(cursor, cursor + entry.chunks.length);
+        cursor += entry.chunks.length;
+        written = await dbReplaceChunksAndEmbeddings(
+          workspaceId,
+          entry.version.versionId,
+          configId,
+          entry.chunks,
+          slice,
+          undefined,
+          'text'
+        );
+      }
+      results.push({
+        documentId: entry.version.documentId,
+        versionId: entry.version.versionId,
+        title: entry.doc.title,
+        collection: entry.version.collection,
+        chunks: written,
+        created: entry.version.created,
+      });
+    }
 
     sendJson(res, 201, {
-      documentId: version.documentId,
-      versionId: version.versionId,
-      contentHash: hash,
-      chunks: written,
+      ingested: results.filter((r) => r.created).length,
+      unchanged: results.filter((r) => !r.created).length,
+      totalChunks: results.reduce((sum, r) => sum + r.chunks, 0),
       embedding: { model: embeddingConfig.model, dimensions: embeddingConfig.dimensions },
-      created: true,
+      documents: results,
     });
     return true;
   }
@@ -170,10 +423,19 @@ export async function handleRagRoutes(
     }
 
     const parsed = (await readJsonObject(req)) as Record<string, any>;
-    const { workspaceId, query, limit, filter, rerank } = parsed;
-    const graph = parseGraphOption(parsed.graph);
+    const { workspaceId, query: queryText, limit, filter, rerank, imageUrl, imageBase64, includeMediaUrls } = parsed;
+    const graph = parseGraphOption(parsed['graph']);
+    const spaceCheck = validateQuerySpace(parsed['space']);
+    if (!spaceCheck.ok) {
+      sendJson(res, 400, { error: spaceCheck.error });
+      return true;
+    }
+    const querySpace = spaceCheck.value;
 
-    if (!workspaceId || !query) {
+    const hasImageQuery =
+      (typeof imageUrl === 'string' && imageUrl.trim().length > 0) ||
+      (typeof imageBase64 === 'string' && imageBase64.trim().length > 0);
+    if (!workspaceId || (!queryText && !(querySpace === 'multimodal' && hasImageQuery))) {
       sendJson(res, 400, { error: 'workspaceId and query are required' });
       return true;
     }
@@ -182,26 +444,68 @@ export async function handleRagRoutes(
       sendJson(res, 400, { error: 'rerank must be a boolean' });
       return true;
     }
+    if (includeMediaUrls !== undefined && typeof includeMediaUrls !== 'boolean') {
+      sendJson(res, 400, { error: 'includeMediaUrls must be a boolean' });
+      return true;
+    }
     if (typeof graph === 'string') {
       sendJson(res, 400, { error: graph });
       return true;
     }
 
-    // Optional filter (issue #364), applied inside the search before its limit.
+    const thresholdCheck = validateThresholds({
+      minSimilarity: parsed['minSimilarity'],
+      minScore: parsed['minScore'],
+      minRerankScore: parsed['minRerankScore'],
+    });
+    if (!thresholdCheck.ok) {
+      sendJson(res, 400, { error: thresholdCheck.error });
+      return true;
+    }
+    const thresholds = thresholdCheck.value;
+
+    // Validate optional filter object (documentIds, titlePrefix, latestVersionOnly,
+    // collection, collections, metadata, modality).
     const documentIds = filter?.documentIds;
     const titlePrefix = filter?.titlePrefix;
     const latestVersionOnly = filter?.latestVersionOnly;
+    const filterCollection = filter?.collection;
+    const filterCollections = filter?.collections;
+    const filterModality = filter?.modality;
+
     if (
       (filter !== undefined && (typeof filter !== 'object' || filter === null || Array.isArray(filter))) ||
       (documentIds !== undefined &&
         (!Array.isArray(documentIds) || !documentIds.every((id: unknown) => typeof id === 'string' && UUID_RE.test(id)))) ||
       (titlePrefix !== undefined && typeof titlePrefix !== 'string') ||
-      (latestVersionOnly !== undefined && typeof latestVersionOnly !== 'boolean')
+      (latestVersionOnly !== undefined && typeof latestVersionOnly !== 'boolean') ||
+      (filterCollection !== undefined && (typeof filterCollection !== 'string' || !COLLECTION_RE.test(filterCollection))) ||
+      (filterCollections !== undefined &&
+        (!Array.isArray(filterCollections) ||
+          filterCollections.length === 0 ||
+          !filterCollections.every((c: unknown) => typeof c === 'string' && COLLECTION_RE.test(c))))
     ) {
       sendJson(res, 400, {
-        error: 'filter must be { documentIds?: uuid[], titlePrefix?: string, latestVersionOnly?: boolean }',
+        error:
+          'filter must be { documentIds?: uuid[], titlePrefix?: string, latestVersionOnly?: boolean, collection?: string, collections?: string[], metadata?: object, modality?: string }',
       });
       return true;
+    }
+
+    const metaFilterCheck = validateMetadataFilter(filter?.metadata);
+    if (!metaFilterCheck.ok) {
+      sendJson(res, 400, { error: metaFilterCheck.error });
+      return true;
+    }
+
+    let resolvedModality: ChunkModality | undefined;
+    if (filterModality !== undefined) {
+      const modCheck = validateModality(filterModality);
+      if (!modCheck.ok) {
+        sendJson(res, 400, { error: modCheck.error });
+        return true;
+      }
+      resolvedModality = modCheck.value;
     }
 
     if (!keyWorkspaceMatches(auth, workspaceId)) {
@@ -215,18 +519,26 @@ export async function handleRagRoutes(
       return true;
     }
 
-    // Authorize before probing provider configuration: an unauthorized caller
-    // must not learn whether embeddings are configured.
-    const embeddingConfig = loadEmbeddingConfigFromEnv();
-    if (!embeddingConfig) {
+    // Authorize before probing provider configuration.
+    const needsText = querySpace === 'text' || querySpace === 'both';
+    const needsMultimodal = querySpace === 'multimodal' || querySpace === 'both';
+
+    const embeddingConfig = needsText ? loadEmbeddingConfigFromEnv() : null;
+    if (needsText && !embeddingConfig) {
       sendJson(res, 503, {
         error: 'EMBEDDING_PROVIDER_NOT_CONFIGURED: set OCTO_EMBEDDING_BASE_URL and OCTO_EMBEDDING_MODEL to query documents',
       });
       return true;
     }
 
-    // Rerank is on by default wherever a reranker is configured; `rerank: false`
-    // skips it, and an explicit `rerank: true` without one is an error.
+    const multimodalConfig = needsMultimodal ? loadMultimodalEmbeddingConfigFromEnv() : null;
+    if (needsMultimodal && !multimodalConfig) {
+      sendJson(res, 503, {
+        error: 'MULTIMODAL_EMBEDDING_NOT_CONFIGURED: set OCTO_MULTIMODAL_EMBEDDING_URL to query the multimodal space',
+      });
+      return true;
+    }
+
     const rerankConfig = rerank === false ? null : loadRerankConfigFromEnv();
     if (rerank === true && !rerankConfig) {
       sendJson(res, 503, { error: 'RERANK_NOT_CONFIGURED: set OCTO_RERANK_URL to rerank results' });
@@ -234,57 +546,114 @@ export async function handleRagRoutes(
     }
 
     const matchLimit = limit ?? 10;
-    const { vectors } = await embedTexts(embeddingConfig, [query]);
     const candidateCount = rerankConfig ? rerankCandidateCount(matchLimit) : matchLimit;
-    let results: Array<Awaited<ReturnType<typeof dbMatchChunksHybrid>>[number] & { graph?: GraphHit; rerankScore?: number }> = await dbMatchChunksHybrid(workspaceId, query, vectors[0]!, candidateCount, {
+    const baseFilter: RagDbFilter = {
       documentIds,
       titlePrefix,
       latestVersionOnly,
-    });
+      collection: filterCollection,
+      collections: filterCollections,
+      metadata: metaFilterCheck.value,
+      modality: resolvedModality,
+      minSimilarity: thresholds.minSimilarity,
+      minScore: thresholds.minScore,
+    };
 
-    // Graph step (issue #42): follow the links of the documents behind the best
-    // hybrid matches and merge their linked documents' best passages by RRF.
-    if (graph) {
-      const linked = await dbMatchLinkedChunks(workspaceId, vectors[0]!, seedDocuments(results, graph.seeds), {
+    type QueryMatch = Awaited<ReturnType<typeof dbMatchChunksHybrid>>[number] & {
+      graph?: GraphHit;
+      rerankScore?: number;
+      mediaUrl?: string;
+    };
+
+    let results: QueryMatch[] = [];
+    let primaryVector: number[] = [];
+
+    if (querySpace === 'text') {
+      const { vectors } = await embedTexts(embeddingConfig!, [queryText]);
+      primaryVector = vectors[0]!;
+      results = await dbMatchChunksHybrid(workspaceId, queryText, primaryVector, candidateCount, {
+        ...baseFilter,
+        embeddingSpace: 'text',
+      });
+    } else if (querySpace === 'multimodal') {
+      const { vectors } = await embedMultimodalInputs(multimodalConfig!, [
+        { text: queryText ?? undefined, imageUrl, imageBase64 },
+      ]);
+      primaryVector = vectors[0]!;
+      results = await dbMatchChunksHybrid(workspaceId, queryText ?? '', primaryVector, candidateCount, {
+        ...baseFilter,
+        embeddingSpace: 'multimodal',
+      });
+    } else {
+      const [textEmb, mmEmb] = await Promise.all([
+        embedTexts(embeddingConfig!, [queryText]),
+        embedMultimodalInputs(multimodalConfig!, [{ text: queryText, imageUrl, imageBase64 }]),
+      ]);
+      primaryVector = textEmb.vectors[0]!;
+      const [textHits, mmHits] = await Promise.all([
+        dbMatchChunksHybrid(workspaceId, queryText, primaryVector, candidateCount, {
+          ...baseFilter,
+          embeddingSpace: 'text',
+        }),
+        dbMatchChunksHybrid(workspaceId, queryText, mmEmb.vectors[0]!, candidateCount, {
+          ...baseFilter,
+          embeddingSpace: 'multimodal',
+        }),
+      ]);
+      results = fuseSpaceMatches(textHits, mmHits).slice(0, candidateCount);
+    }
+
+    if (graph && primaryVector.length > 0) {
+      const linked = await dbMatchLinkedChunks(workspaceId, primaryVector, seedDocuments(results, graph.seeds), {
         relations: graph.relations,
         hops: graph.hops,
         matchCount: candidateCount,
-        filter: { documentIds, titlePrefix, latestVersionOnly },
+        filter: {
+          ...baseFilter,
+          embeddingSpace: querySpace === 'multimodal' ? 'multimodal' : 'text',
+        },
       });
       results = fuseGraphMatches(results, linked).slice(0, candidateCount);
     }
 
-    // Rerank (issue #365): re-score the wider candidate set, then cut to
-    // the limit. When no reranker answers, the hybrid order is kept.
     let reranked = false;
-    if (rerankConfig) {
-      const scores = await rerankScores(rerankConfig, query, results.map((r) => r.content));
+    if (rerankConfig && queryText) {
+      const scores = await rerankScores(rerankConfig, queryText, results.map((r) => r.content));
       if (scores) {
         results = applyRerankScores(results, scores);
         reranked = true;
       }
     }
-    results = results.slice(0, matchLimit);
+
+    results = applyScoreThresholds(results, thresholds).slice(0, matchLimit);
+
+    if (includeMediaUrls) {
+      results = results.map((match) =>
+        match.mediaFileId
+          ? {
+              ...match,
+              mediaUrl: signMediaUrl('/api/files/content', {
+                kind: 'principal',
+                fileId: match.mediaFileId,
+                workspaceId,
+                principalId: auth.principal.id,
+              }),
+            }
+          : match
+      );
+    }
 
     sendJson(res, 200, {
-      query,
-      // Hybrid: a lexical (full-text) arm and a vector arm, fused with RRF. Each
-      // match reports which arms found it -- `similarity` is null for a chunk only
-      // the lexical arm returned, `lexicalScore` null for a vector-only match.
-      // The graph step adds passages from linked documents; those carry `graph`.
+      query: queryText ?? null,
+      space: querySpace,
       mode: graph ? 'hybrid+graph' : 'hybrid',
       ...(rerankConfig ? { reranked } : {}),
       matches: results,
-      // Provenance: each match carries its document, title, version, page (PDFs),
-      // and the exact embedding/chunker configuration that produced it.
     });
     return true;
   }
 
-  // Document links (issue #42): what the graph step of a query follows.
-  // Add: POST /api/rag/links  body {workspaceId, links: [{fromDocumentId, toDocumentId, relation}]}
-  // List: GET /api/rag/links?workspaceId=<id>[&documentId=<id>]
-  // Remove: DELETE /api/rag/links?workspaceId=<id>&fromDocumentId=<id>&toDocumentId=<id>&relation=<r>
+  // Document links (issue #42)
   if (pathname === '/api/rag/links') {
     const method = req.method;
     if (method !== 'POST' && method !== 'GET' && method !== 'DELETE') return false;
@@ -386,11 +755,7 @@ export async function handleRagRoutes(
     return true;
   }
 
-  // Document lifecycle: list, get, rename, delete. Edit is rename only -- a
-  // document's versions are immutable and content-hashed, so changing the text is
-  // a re-ingest (a new version), never an in-place rewrite.
-
-  // List: GET /api/rag/documents?workspaceId=<id>
+  // List: GET /api/rag/documents?workspaceId=<id>[&collection=<name>][&titlePrefix=<prefix>]
   if (pathname === '/api/rag/documents' && req.method === 'GET') {
     const auth = await authenticateRequest(req);
     if (!auth) {
@@ -408,6 +773,14 @@ export async function handleRagRoutes(
       return true;
     }
     if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    const collectionParam = url.searchParams.get('collection');
+    if (collectionParam !== null && !COLLECTION_RE.test(collectionParam)) {
+      sendJson(res, 400, { error: 'collection must match ^[a-z0-9][a-z0-9._-]{0,63}$' });
+      return true;
+    }
+    const titlePrefixParam = url.searchParams.get('titlePrefix');
+
     if (!keyWorkspaceMatches(auth, workspaceId)) {
       sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
       return true;
@@ -419,7 +792,74 @@ export async function handleRagRoutes(
       return true;
     }
 
-    sendJson(res, 200, await dbListDocuments(workspaceId));
+    sendJson(
+      res,
+      200,
+      await dbListDocuments(workspaceId, {
+        ...(collectionParam ? { collection: collectionParam } : {}),
+        ...(titlePrefixParam ? { titlePrefix: titlePrefixParam } : {}),
+      })
+    );
+    return true;
+  }
+
+  // Bulk delete by collection and/or titlePrefix:
+  // DELETE /api/rag/documents?workspaceId=<id>&collection=<name>[&titlePrefix=<prefix>]
+  if (pathname === '/api/rag/documents' && req.method === 'DELETE') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'delete')) {
+      scopeDenied(res, 'delete');
+      return true;
+    }
+
+    const workspaceId = url.searchParams.get('workspaceId');
+    if (!workspaceId) {
+      sendJson(res, 400, { error: 'workspaceId is required' });
+      return true;
+    }
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    const collectionParam = url.searchParams.get('collection');
+    const titlePrefixParam = url.searchParams.get('titlePrefix');
+    if (!collectionParam && !titlePrefixParam) {
+      sendJson(res, 400, { error: 'at least one of collection or titlePrefix is required for bulk delete' });
+      return true;
+    }
+    if (collectionParam && !COLLECTION_RE.test(collectionParam)) {
+      sendJson(res, 400, { error: 'collection must match ^[a-z0-9][a-z0-9._-]{0,63}$' });
+      return true;
+    }
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem || !roleAllows(auth, mem.role, 'admin')) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Owner or admin role required to delete documents' });
+      return true;
+    }
+
+    const outcome = await dbDeleteDocumentsFiltered(workspaceId, {
+      ...(collectionParam ? { collection: collectionParam } : {}),
+      ...(titlePrefixParam ? { titlePrefix: titlePrefixParam } : {}),
+    });
+    await attributeAgentAction(
+      auth,
+      workspaceId,
+      'document.deleted',
+      `Bulk-deleted ${outcome.deletedCount} documents (collection=${collectionParam ?? '*'}, titlePrefix=${titlePrefixParam ?? '*'})`
+    );
+    sendJson(res, 200, {
+      deletedCount: outcome.deletedCount,
+      documentIds: outcome.documentIds,
+      collection: collectionParam ?? DEFAULT_COLLECTION,
+    });
     return true;
   }
 

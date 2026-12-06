@@ -81,9 +81,13 @@ services:
       - octo-internal
 
   octo-db:
-    image: pgvector/pgvector:pg16
+    build:
+      context: ../..
+      dockerfile: deploy/gravebuster/Dockerfile.db
+    image: octo-db:${IMAGE_TAG:-latest}
     container_name: octo-db
     restart: unless-stopped
+    command: ["postgres", "-c", "shared_preload_libraries=pg_search,vchord"]
     # A workspace's provisioned database is meant to be connected to by an ordinary
     # Postgres client, but publishing this port would expose the whole cluster --
     # the control plane included -- to every interface, because Docker's port rules

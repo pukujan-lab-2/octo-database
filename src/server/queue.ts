@@ -80,7 +80,18 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
         ensureConfig: (workspaceId, c) =>
           dbEnsureEmbeddingConfig(workspaceId, c.model, c.modelVersion, c.dimensions, c.chunker, c.chunkSize, c.chunkOverlap, queryService),
         upsertVersion: (v) =>
-          dbUpsertDocumentVersion(v.workspaceId, v.title, v.contentHash, v.mimeType, v.byteSize, v.extractedText, null, v.fileId, queryService),
+          dbUpsertDocumentVersion(
+            v.workspaceId,
+            v.title,
+            v.contentHash,
+            v.mimeType,
+            v.byteSize,
+            v.extractedText,
+            null,
+            v.fileId,
+            queryService,
+            { collection: v.collection, metadata: v.metadata }
+          ),
         replaceChunks: (workspaceId, versionId, configId, chunks, vectors) =>
           dbReplaceChunksAndEmbeddings(workspaceId, versionId, configId, chunks, vectors, queryService),
       },

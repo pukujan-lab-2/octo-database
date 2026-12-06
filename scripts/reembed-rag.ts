@@ -1,113 +1,205 @@
 /**
- * One-off rebuild of the RAG index after the vector width changed.
+ * Direct RAG embedding backfill / rebuild (Slice 8 + RAG v2).
  *
- * db/migrations/20261016120000_rag_local_embeddings_1024.sql discards every chunk,
- * embedding, and embedding_config row and narrows octo.embeddings.embedding to
- * vector(1024). This rebuilds that derived index from
- * octo.document_versions.extracted_text, which the migration leaves alone, so no
- * source file has to be re-uploaded.
+ * Default mode re-embeds every existing chunk directly from `octo.chunks.content`
+ * in batches without dropping chunks or re-running PDF OCR, preserving PDF
+ * per-page passages, `modality`, `media_file_id`, and `locator`.
  *
- * Runs on the SERVICE pool (BYPASSRLS). A backfill has no caller principal, and the
- * app pool is fenced by request identity, which a standalone script does not have.
+ * Pass `--rechunk` to rebuild chunks from `octo.document_versions.extracted_text`
+ * for non-PDF text documents (the legacy chunker-migration path).
  *
- * Env:
- *   OCTO_SERVICE_URL (or DATABASE_URL)   service connection
- *   OCTO_EMBEDDING_BASE_URL / _MODEL / _DIMENSIONS
+ * Options:
+ *   --workspace <uuid>          Limit backfill to one workspace
+ *   --space text|multimodal     Target embedding space (default: text)
+ *   --batch <n>                 Batch size per embedding request (default: 32)
+ *   --rechunk                   Re-chunk text versions from extracted_text
  *
- * Also the re-index after a chunker change (issue #357 renamed the chunker to
- * paragraph-aware-v2): every text version is re-chunked under the current config.
- *
- * Exit 0 = rebuilt, 2 = misconfigured. Idempotent: each version's derived rows are
- * deleted and rewritten inside one transaction, so a crash cannot leave a
- * half-indexed version and a re-run is safe.
+ * Runs on the SERVICE pool (BYPASSRLS). Idempotent and safe to re-run.
  */
 
-import { embedTexts, loadEmbeddingConfigFromEnv } from '../src/rag/embeddings';
+import {
+  embedMultimodalInputs,
+  embedTexts,
+  loadEmbeddingConfigFromEnv,
+  loadMultimodalEmbeddingConfigFromEnv,
+} from '../src/rag/embeddings';
 import { RAG_CHUNKER, RAG_CHUNK_OVERLAP, RAG_CHUNK_SIZE, RAG_MODEL_VERSION } from '../src/rag/ingest';
 import { chunkKey, chunkText, type ChunkConfig } from '../src/rag/pipeline';
 import { queryService, servicePool, withTransaction } from '../src/server/db';
 
-// The config identity is the one every ingest path writes (src/rag/ingest.ts), or a
-// later ingest would write a second embedding_configs row for the same model.
 const MODEL_VERSION = RAG_MODEL_VERSION;
 const CHUNKER = RAG_CHUNKER;
 const CHUNK_SIZE = RAG_CHUNK_SIZE;
 const CHUNK_OVERLAP = RAG_CHUNK_OVERLAP;
-const EMBED_BATCH = 32;
 
-interface VersionRow {
-  id: string;
-  workspace_id: string;
-  extracted_text: string;
+interface CliArgs {
+  workspaceId: string | null;
+  space: 'text' | 'multimodal';
+  batchSize: number;
+  rechunk: boolean;
+}
+
+function parseArgs(argv: string[]): CliArgs {
+  let workspaceId: string | null = null;
+  let space: 'text' | 'multimodal' = 'text';
+  let batchSize = 32;
+  let rechunk = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--workspace' && argv[i + 1]) {
+      workspaceId = argv[++i]!;
+    } else if (arg === '--space' && argv[i + 1]) {
+      const val = argv[++i]!;
+      if (val !== 'text' && val !== 'multimodal') {
+        throw new Error(`Invalid --space "${val}" (expected text or multimodal)`);
+      }
+      space = val;
+    } else if (arg === '--batch' && argv[i + 1]) {
+      const n = Number(argv[++i]);
+      if (Number.isInteger(n) && n > 0 && n <= 256) batchSize = n;
+    } else if (arg === '--rechunk') {
+      rechunk = true;
+    }
+  }
+  return { workspaceId, space, batchSize, rechunk };
 }
 
 async function ensureConfig(
   workspaceId: string,
+  space: 'text' | 'multimodal',
   model: string,
   dimensions: number
 ): Promise<string> {
   const inserted = await queryService<{ id: string }>(
     `INSERT INTO octo.embedding_configs
-       (workspace_id, model, model_version, dimensions, chunker, chunk_size, chunk_overlap)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
-     ON CONFLICT (workspace_id, model, model_version, chunker, chunk_size, chunk_overlap)
+       (workspace_id, embedding_space, model, model_version, dimensions, chunker, chunk_size, chunk_overlap)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (workspace_id, embedding_space, model, model_version, chunker, chunk_size, chunk_overlap)
      DO NOTHING
      RETURNING id`,
-    [workspaceId, model, MODEL_VERSION, dimensions, CHUNKER, CHUNK_SIZE, CHUNK_OVERLAP]
+    [workspaceId, space, model, MODEL_VERSION, dimensions, CHUNKER, CHUNK_SIZE, CHUNK_OVERLAP]
   );
   if (inserted[0]) return inserted[0].id;
 
   const existing = await queryService<{ id: string }>(
     `SELECT id FROM octo.embedding_configs
-      WHERE workspace_id = $1 AND model = $2 AND model_version = $3
-        AND chunker = $4 AND chunk_size = $5 AND chunk_overlap = $6`,
-    [workspaceId, model, MODEL_VERSION, CHUNKER, CHUNK_SIZE, CHUNK_OVERLAP]
+      WHERE workspace_id = $1 AND embedding_space = $2 AND model = $3 AND model_version = $4
+        AND chunker = $5 AND chunk_size = $6 AND chunk_overlap = $7`,
+    [workspaceId, space, model, MODEL_VERSION, CHUNKER, CHUNK_SIZE, CHUNK_OVERLAP]
   );
   return existing[0]!.id;
 }
 
 async function main(): Promise<void> {
-  const embeddingConfig = loadEmbeddingConfigFromEnv();
-  if (!embeddingConfig) {
+  const args = parseArgs(process.argv.slice(2));
+  const textConfig = args.space === 'text' ? loadEmbeddingConfigFromEnv() : null;
+  const mmConfig = args.space === 'multimodal' ? loadMultimodalEmbeddingConfigFromEnv() : null;
+
+  if (args.space === 'text' && !textConfig) {
     console.error(
       'reembed-rag: no embedding provider configured (set OCTO_EMBEDDING_BASE_URL and OCTO_EMBEDDING_MODEL)'
     );
     process.exit(2);
   }
+  if (args.space === 'multimodal' && !mmConfig) {
+    console.error(
+      'reembed-rag: no multimodal embedding provider configured (set OCTO_MULTIMODAL_EMBEDDING_URL)'
+    );
+    process.exit(2);
+  }
 
-  const versions = await queryService<VersionRow>(
+  const activeModel = args.space === 'text' ? textConfig!.model : mmConfig!.model;
+  const activeDims = args.space === 'text' ? textConfig!.dimensions : mmConfig!.dimensions;
+
+  const configIds = new Map<string, string>();
+  const getConfigId = async (workspaceId: string): Promise<string> => {
+    let id = configIds.get(workspaceId);
+    if (!id) {
+      id = await ensureConfig(workspaceId, args.space, activeModel, activeDims);
+      configIds.set(workspaceId, id);
+    }
+    return id;
+  };
+
+  if (!args.rechunk) {
+    // Fast, direct in-place chunk re-embed: preserves PDF per-page chunks & multimodal fields.
+    const rows = await queryService<{ id: string; workspace_id: string; content: string }>(
+      `SELECT c.id, c.workspace_id, c.content
+         FROM octo.chunks c
+        WHERE ($1::uuid IS NULL OR c.workspace_id = $1)
+        ORDER BY c.workspace_id, c.document_version_id, c.chunk_index`,
+      [args.workspaceId]
+    );
+
+    let embeddedTotal = 0;
+    for (let i = 0; i < rows.length; i += args.batchSize) {
+      const batch = rows.slice(i, i + args.batchSize);
+      const vectors =
+        args.space === 'text'
+          ? (await embedTexts(textConfig!, batch.map((r) => r.content))).vectors
+          : (await embedMultimodalInputs(mmConfig!, batch.map((r) => ({ text: r.content })))).vectors;
+
+      await withTransaction(async (tx) => {
+        for (let j = 0; j < batch.length; j += 1) {
+          const row = batch[j]!;
+          const configId = await getConfigId(row.workspace_id);
+          await tx.query(
+            `DELETE FROM octo.embeddings
+              WHERE chunk_id = $1 AND embedding_space = $2 AND config_id <> $3`,
+            [row.id, args.space, configId]
+          );
+          await tx.query(
+            `INSERT INTO octo.embeddings (workspace_id, chunk_id, config_id, embedding_space, embedding)
+             VALUES ($1, $2, $3, $4, $5::halfvec)
+             ON CONFLICT (chunk_id, config_id) DO UPDATE
+               SET embedding = EXCLUDED.embedding, embedding_space = EXCLUDED.embedding_space`,
+            [row.workspace_id, row.id, configId, args.space, `[${vectors[j]!.join(',')}]`]
+          );
+        }
+      }, servicePool);
+
+      embeddedTotal += batch.length;
+      if (embeddedTotal % (args.batchSize * 10) === 0 || embeddedTotal === rows.length) {
+        console.log(`  re-embedded ${embeddedTotal}/${rows.length} chunks (space=${args.space})`);
+      }
+    }
+
+    console.log(
+      JSON.stringify({
+        mode: 'in-place-chunks',
+        space: args.space,
+        model: activeModel,
+        dimensions: activeDims,
+        chunks: embeddedTotal,
+      })
+    );
+    return;
+  }
+
+  // Legacy re-chunk path for text versions when chunker rules change.
+  const versions = await queryService<{ id: string; workspace_id: string; extracted_text: string }>(
     `SELECT id, workspace_id, extracted_text
        FROM octo.document_versions
       WHERE extraction_status = 'extracted' AND extracted_text IS NOT NULL
-        -- A PDF is re-indexed by queueing its rag_ingest_file job again: its chunks
-        -- are per-page passages, which re-chunking the flat text would lose.
         AND split_part(mime_type, ';', 1) <> 'application/pdf'
-      ORDER BY workspace_id, version_number`
+        AND ($1::uuid IS NULL OR workspace_id = $1)
+      ORDER BY workspace_id, version_number`,
+    [args.workspaceId]
   );
 
   const chunkConfig: ChunkConfig = {
-    model: embeddingConfig.model,
+    model: activeModel,
     modelVersion: MODEL_VERSION,
-    dimensions: embeddingConfig.dimensions,
+    dimensions: activeDims,
     chunker: CHUNKER,
     chunkSize: CHUNK_SIZE,
     chunkOverlap: CHUNK_OVERLAP,
   };
 
-  const configIds = new Map<string, string>();
   let chunkTotal = 0;
-
   for (const version of versions) {
-    let configId = configIds.get(version.workspace_id);
-    if (!configId) {
-      configId = await ensureConfig(
-        version.workspace_id,
-        embeddingConfig.model,
-        embeddingConfig.dimensions
-      );
-      configIds.set(version.workspace_id, configId);
-    }
-
+    const configId = await getConfigId(version.workspace_id);
     const chunks = chunkText(version.extracted_text, chunkConfig).map((c) => ({
       ...c,
       chunkKey: chunkKey(version.id, configId, c.chunkIndex),
@@ -115,17 +207,21 @@ async function main(): Promise<void> {
     if (chunks.length === 0) continue;
 
     const vectors: number[][] = [];
-    for (let i = 0; i < chunks.length; i += EMBED_BATCH) {
-      const batch = chunks.slice(i, i + EMBED_BATCH);
-      const result = await embedTexts(embeddingConfig, batch.map((c) => c.content));
-      vectors.push(...result.vectors);
+    for (let i = 0; i < chunks.length; i += args.batchSize) {
+      const batch = chunks.slice(i, i + args.batchSize);
+      const res =
+        args.space === 'text'
+          ? await embedTexts(textConfig!, batch.map((c) => c.content))
+          : await embedMultimodalInputs(mmConfig!, batch.map((c) => ({ text: c.content })));
+      vectors.push(...res.vectors);
     }
 
     await withTransaction(async (tx) => {
       await tx.query(
         `DELETE FROM octo.embeddings
-          WHERE chunk_id IN (SELECT id FROM octo.chunks WHERE document_version_id = $1)`,
-        [version.id]
+          WHERE embedding_space = $2
+            AND chunk_id IN (SELECT id FROM octo.chunks WHERE document_version_id = $1)`,
+        [version.id, args.space]
       );
       await tx.query('DELETE FROM octo.chunks WHERE document_version_id = $1', [version.id]);
 
@@ -144,9 +240,9 @@ async function main(): Promise<void> {
         );
         const chunkId = (inserted.rows[0] as { id: string }).id;
         await tx.query(
-          `INSERT INTO octo.embeddings (workspace_id, chunk_id, config_id, embedding)
-           VALUES ($1, $2, $3, $4::halfvec)`,
-          [version.workspace_id, chunkId, configId, `[${vectors[i]!.join(',')}]`]
+          `INSERT INTO octo.embeddings (workspace_id, chunk_id, config_id, embedding_space, embedding)
+           VALUES ($1, $2, $3, $4, $5::halfvec)`,
+          [version.workspace_id, chunkId, configId, args.space, `[${vectors[i]!.join(',')}]`]
         );
       }
     }, servicePool);
@@ -157,16 +253,19 @@ async function main(): Promise<void> {
 
   console.log(
     JSON.stringify({
-      model: embeddingConfig.model,
-      dimensions: embeddingConfig.dimensions,
+      mode: 'rechunk',
+      space: args.space,
+      model: activeModel,
+      dimensions: activeDims,
       versions: versions.length,
       chunks: chunkTotal,
     })
   );
-  await servicePool.end();
 }
 
-main().catch((err) => {
-  console.error('reembed-rag failed:', err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+main()
+  .catch((err) => {
+    console.error(err);
+    process.exit(1);
+  })
+  .finally(() => servicePool.end().catch(() => undefined));

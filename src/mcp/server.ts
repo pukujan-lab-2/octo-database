@@ -359,19 +359,29 @@ export function createOctoMcpServer(api: OctoApi): McpServer {
 
   server.tool(
     'query_workspace',
-    'Answer a natural-language question from a workspace\'s indexed documents. Each match carries documentId, title, versionNumber and page (PDFs). The optional filter narrows the search before its limit. graph: true also follows the workspace\'s document links (link_documents) from the best matches, so a linked document can match without sharing words or meaning with the question; those matches carry graph.linkedFrom.',
+    'Answer a natural-language (or multimodal) question from a workspace\'s indexed documents. Supports collection/namespace scoping, structured metadata filters ($in/$ne/$gt/$gte/$lt/$lte/$exists), modality filters, similarity/score thresholds, dual text/multimodal spaces, signed media handles, and optional document-link graph traversal.',
     {
       workspaceId: z.string().describe('The workspace to query'),
-      query: z.string().describe('The question to answer'),
+      query: z.string().optional().describe('The question to answer (required unless querying multimodal space with imageUrl)'),
       limit: z.number().int().positive().optional().describe('Maximum number of passages to retrieve'),
       filter: z
         .object({
           documentIds: z.array(z.string()).optional().describe('Only these documents'),
           titlePrefix: z.string().optional().describe('Only documents whose title starts with this'),
           latestVersionOnly: z.boolean().optional().describe('Only each document\'s newest version'),
+          collection: z.string().optional().describe('Only documents in this collection/namespace'),
+          collections: z.array(z.string()).optional().describe('Only documents in these collections'),
+          metadata: z.record(z.string(), z.unknown()).optional().describe('Structured JSON metadata filter (exact match or $in/$ne/$gt/$gte/$lt/$lte/$exists)'),
+          modality: z.enum(['text', 'image', 'pdf_page', 'audio', 'video']).optional().describe('Only chunks of this modality'),
         })
         .optional()
-        .describe('Restrict which documents are searched'),
+        .describe('Restrict which documents and chunks are searched'),
+      minSimilarity: z.number().min(-1).max(1).optional().describe('Minimum cosine similarity threshold (-1..1)'),
+      minScore: z.number().min(0).optional().describe('Minimum fused RRF score threshold'),
+      minRerankScore: z.number().optional().describe('Minimum reranker score threshold'),
+      space: z.enum(['text', 'multimodal', 'both']).optional().describe('Embedding space to search (default: text)'),
+      imageUrl: z.string().optional().describe('Optional image URL for multimodal search'),
+      includeMediaUrls: z.boolean().optional().describe('Attach short-lived signed /api/files/content URLs for chunks with mediaFileId'),
       rerank: z
         .boolean()
         .optional()
@@ -388,9 +398,37 @@ export function createOctoMcpServer(api: OctoApi): McpServer {
         .optional()
         .describe('Also search documents linked to the best matches (off by default)'),
     },
-    async ({ workspaceId, query, limit, filter, rerank, graph }) => {
+    async ({
+      workspaceId,
+      query,
+      limit,
+      filter,
+      minSimilarity,
+      minScore,
+      minRerankScore,
+      space,
+      imageUrl,
+      includeMediaUrls,
+      rerank,
+      graph,
+    }) => {
       try {
-        return asText(await api.query({ workspaceId, query, limit, filter, rerank, graph }));
+        return asText(
+          await api.query({
+            workspaceId,
+            query,
+            limit,
+            filter,
+            minSimilarity,
+            minScore,
+            minRerankScore,
+            space,
+            imageUrl,
+            includeMediaUrls,
+            rerank,
+            graph,
+          })
+        );
       } catch (error) {
         return asError(error);
       }
@@ -399,17 +437,49 @@ export function createOctoMcpServer(api: OctoApi): McpServer {
 
   server.tool(
     'ingest_document',
-    'Index a document into a workspace so query_workspace can retrieve it. Give title and text to index text now, or fileId to index an uploaded file (PDF or text) in the background; that returns a job. PDF and text uploads are also indexed automatically when embeddings are configured. Requires the write scope and an operator or higher role.',
+    'Index a document into a workspace (and optional collection/namespace with structured metadata) so query_workspace can retrieve it. Give title and text to index now, or fileId to index an uploaded file in the background. Requires the write scope and an operator or higher role.',
     {
       workspaceId: z.string().describe('The workspace to ingest into'),
-      title: z.string().optional().describe('Document title (unique per workspace; defaults to the file name for fileId)'),
+      title: z.string().optional().describe('Document title (unique per workspace+collection; defaults to the file name for fileId)'),
       text: z.string().optional().describe('The document text to index'),
       mimeType: z.string().optional().describe('MIME type (defaults to text/plain)'),
       fileId: z.string().optional().describe('An uploaded file to index instead of text'),
+      collection: z.string().optional().describe('App-defined collection/namespace (default: default)'),
+      metadata: z.record(z.string(), z.unknown()).optional().describe('App-owned JSON metadata stored on the document'),
+      externalId: z.string().optional().describe('Optional app-owned idempotent identifier scoped to workspace+collection'),
+      modality: z.enum(['text', 'image', 'pdf_page', 'audio', 'video']).optional().describe('Chunk modality (default: text)'),
+      mediaFileId: z.string().optional().describe('Optional Octo file UUID associated with visual/audio/video chunks'),
+      locator: z.record(z.string(), z.unknown()).optional().describe('Optional structured locator (page, timestampStart, timestampEnd, bbox)'),
     },
-    async ({ workspaceId, title, text, mimeType, fileId }) => {
+    async ({
+      workspaceId,
+      title,
+      text,
+      mimeType,
+      fileId,
+      collection,
+      metadata,
+      externalId,
+      modality,
+      mediaFileId,
+      locator,
+    }) => {
       try {
-        return asText(await api.ingestDocument({ workspaceId, title, text, mimeType, fileId }));
+        return asText(
+          await api.ingestDocument({
+            workspaceId,
+            title,
+            text,
+            mimeType,
+            fileId,
+            collection,
+            metadata,
+            externalId,
+            modality,
+            mediaFileId,
+            locator,
+          })
+        );
       } catch (error) {
         return asError(error);
       }
@@ -418,11 +488,15 @@ export function createOctoMcpServer(api: OctoApi): McpServer {
 
   server.tool(
     'list_documents',
-    'List the documents indexed in a workspace, newest first, each with its version and chunk counts. Read-only; requires the read scope.',
-    { workspaceId: z.string().describe('The workspace to list documents from') },
-    async ({ workspaceId }) => {
+    'List the documents indexed in a workspace, newest first, optionally filtered by collection or titlePrefix. Read-only; requires the read scope.',
+    {
+      workspaceId: z.string().describe('The workspace to list documents from'),
+      collection: z.string().optional().describe('Optional collection/namespace filter'),
+      titlePrefix: z.string().optional().describe('Optional title prefix filter'),
+    },
+    async ({ workspaceId, collection, titlePrefix }) => {
       try {
-        return asText(await api.listDocuments(workspaceId));
+        return asText(await api.listDocuments(workspaceId, { collection, titlePrefix }));
       } catch (error) {
         return asError(error);
       }

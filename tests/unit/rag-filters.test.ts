@@ -4,6 +4,8 @@
  * cursor pagination, dual-space RRF fusion, reembed CLI parsing, and MCP parity.
  */
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -326,5 +328,56 @@ describe('MCP RAG v2 parity', () => {
       space: 'both',
       includeMediaUrls: true,
     });
+  });
+});
+
+describe('BM25 follow-up migration contract (20261205010000_rag_v2_bm25_fallback.sql)', () => {
+  const migrationPath = join(
+    __dirname,
+    '..',
+    '..',
+    'db',
+    'migrations',
+    '20261205010000_rag_v2_bm25_fallback.sql'
+  );
+  const sql = readFileSync(migrationPath, 'utf-8');
+
+  it('includes paradedb in search_chunks_bm25 search_path so @@@ resolves on ParadeDB clusters', () => {
+    const bm25Start = sql.indexOf('CREATE OR REPLACE FUNCTION octo.search_chunks_bm25(');
+    const hybridStart = sql.indexOf('CREATE OR REPLACE FUNCTION octo.match_chunks_hybrid(');
+    expect(bm25Start).toBeGreaterThan(-1);
+    expect(hybridStart).toBeGreaterThan(bm25Start);
+
+    const bm25Def = sql.slice(bm25Start, hybridStart);
+    expect(bm25Def).toMatch(/SET search_path = octo,\s*paradedb,\s*public,\s*pg_temp/i);
+    expect(bm25Def).toContain('c.content @@@ $2');
+  });
+
+  it('falls back to filtered FTS when BM25 returns 0 rows or under-fills many-mode results', () => {
+    const hybridStart = sql.indexOf('CREATE OR REPLACE FUNCTION octo.match_chunks_hybrid(');
+    const hybridDef = sql.slice(hybridStart);
+
+    // 'all' and 'few' modes fall back to FTS if BM25 produces 0 rows.
+    expect(hybridDef).toContain('NOT EXISTS (SELECT 1 FROM lex_bm25_all)');
+    expect(hybridDef).toContain('NOT EXISTS (SELECT 1 FROM lex_bm25_few)');
+
+    // 'many' mode mirrors vec_many -> vec_exact with filtered FTS fallback + dedupe.
+    expect(hybridDef).toContain('lex_bm25_many AS MATERIALIZED');
+    expect(hybridDef).toContain('lex_fts_fallback AS');
+    expect(hybridDef).toContain('(SELECT count(*) FROM lex_bm25_many) < match_count * 4');
+    expect(hybridDef).toContain('WHERE NOT EXISTS (SELECT 1 FROM lex_bm25_many b WHERE b.chunk_id = f.chunk_id)');
+
+    // Filtered FTS fallback applies every v2 filter pre-limit.
+    const fallbackSection = hybridDef.slice(hybridDef.indexOf('lex_fts_fallback AS'));
+    expect(fallbackSection).toContain('filter_collection');
+    expect(fallbackSection).toContain('filter_collections');
+    expect(fallbackSection).toContain('octo.metadata_matches(d.metadata, filter_metadata)');
+    expect(fallbackSection).toContain('filter_modality');
+    expect(fallbackSection).toContain('filter_latest_only');
+  });
+
+  it('is strictly additive and idempotent with no bare transaction control', () => {
+    expect(sql).not.toMatch(/^\s*(BEGIN|COMMIT)\s*;/im);
+    expect(sql).not.toMatch(/DROP FUNCTION/i);
   });
 });

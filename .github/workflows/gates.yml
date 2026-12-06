@@ -101,6 +101,9 @@ jobs:
       - name: Install Node dependencies
         run: npm install --no-audit --no-fund
 
+      - name: Quint multi-component models
+        run: bash verification/quint/check.sh
+
       - name: Install frontend dependencies
         # The e2e webServer starts the frontend dev server, so its tree must be
         # installed even though the root install does not cover it.

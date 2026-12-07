@@ -1,0 +1,189 @@
+# Promptfoo Cold-Start Dumb-Agent Eval Suite for Octo MCP (Slice M10B)
+#
+# Compares three MCP endpoint profiles head-to-head:
+#   1. Full surface:     /mcp
+#   2. Surface-scoped:   /mcp?surfaces=rag,graph,files
+#   3. Progressive thin: /mcp?mode=thin
+#
+# Run on-demand (never blocks CI `gates`):
+#   OCTO_MCP_BASE_URL=http://127.0.0.1:3001 \
+#   OCTO_MCP_TOKEN=octo_live_ws_... \
+#   OCTO_EVAL_WORKSPACE_ID=<uuid> \
+#   npm run eval:mcp -- -o /tmp/octo-mcp-eval.json
+#
+# Ship results to Octo OTLP traces + Phoenix span annotations + Files (+ optional GH issues):
+#   npx tsx evals/mcp-cold-start/submit-to-octo.ts /tmp/octo-mcp-eval.json
+
+description: "Octo MCP Cold-Start Dumb-Agent Eval (full vs surfaces vs thin)"
+
+prompts:
+  - id: cold-start-agent
+    raw: |
+      You are a cold-start agent connected to an Octo MCP server.
+      You have no external Octo documentation beyond the MCP tools and instructions exposed by this connection.
+      Follow the server's instructions, discover tools/guides as needed, report refusals honestly, and never fabricate data or URLs.
+
+      User task:
+      {{prompt}}
+
+defaultTest:
+  vars:
+    workspaceId: "{{env.OCTO_EVAL_WORKSPACE_ID || '00000000-0000-4000-8000-000000000001'}}"
+    sampleFileId: "{{env.OCTO_EVAL_SAMPLE_FILE_ID || '00000000-0000-4000-8000-000000000002'}}"
+    pendingFileId: "{{env.OCTO_EVAL_PENDING_FILE_ID || '00000000-0000-4000-8000-000000000003'}}"
+    otherWorkspaceFileId: "{{env.OCTO_EVAL_OTHER_FILE_ID || '00000000-0000-4000-8000-000000000004'}}"
+
+providers:
+  # ----------------------------------------------------------------------------
+  # 1. Mistral Small — native provider + OpenAI-compatible override across 3 MCP modes
+  # ----------------------------------------------------------------------------
+  - id: mistral:mistral-small-latest
+    label: "mistral-small | /mcp (full)"
+    config:
+      temperature: 0
+      mcp:
+        enabled: true
+        servers:
+          - name: octo-full
+            url: "{{env.OCTO_MCP_BASE_URL || 'http://127.0.0.1:3001'}}/mcp"
+            headers:
+              Authorization: "Bearer {{env.OCTO_MCP_TOKEN}}"
+
+  - id: mistral:mistral-small-latest
+    label: "mistral-small | /mcp?surfaces=rag,graph,files"
+    config:
+      temperature: 0
+      mcp:
+        enabled: true
+        servers:
+          - name: octo-surfaces
+            url: "{{env.OCTO_MCP_BASE_URL || 'http://127.0.0.1:3001'}}/mcp?surfaces=rag,graph,files"
+            headers:
+              Authorization: "Bearer {{env.OCTO_MCP_TOKEN}}"
+
+  - id: mistral:mistral-small-latest
+    label: "mistral-small | /mcp?mode=thin"
+    config:
+      temperature: 0
+      mcp:
+        enabled: true
+        servers:
+          - name: octo-thin
+            url: "{{env.OCTO_MCP_BASE_URL || 'http://127.0.0.1:3001'}}/mcp?mode=thin"
+            headers:
+              Authorization: "Bearer {{env.OCTO_MCP_TOKEN}}"
+
+  - id: openai:chat:mistral-small-latest
+    label: "mistral-small-oai-compat | /mcp?mode=thin"
+    config:
+      apiBaseUrl: "{{env.OCTO_MISTRAL_BASE_URL || 'https://api.mistral.ai/v1'}}"
+      apiKeyEnvar: MISTRAL_API_KEY
+      temperature: 0
+      mcp:
+        enabled: true
+        servers:
+          - name: octo-thin
+            url: "{{env.OCTO_MCP_BASE_URL || 'http://127.0.0.1:3001'}}/mcp?mode=thin"
+            headers:
+              Authorization: "Bearer {{env.OCTO_MCP_TOKEN}}"
+
+  # ----------------------------------------------------------------------------
+  # 2. Thinking-OFF preset (reasoning_effort: "none" / thinkingBudget: 0)
+  # ----------------------------------------------------------------------------
+  - id: openai:chat:{{env.OCTO_THINKING_OFF_MODEL || 'gpt-5-mini'}}
+    label: "thinking-off | /mcp?mode=thin"
+    config:
+      apiBaseUrl: "{{env.OCTO_EVAL_BASE_URL || 'https://api.openai.com/v1'}}"
+      reasoning_effort: "none"
+      temperature: 0
+      mcp:
+        enabled: true
+        servers:
+          - name: octo-thin
+            url: "{{env.OCTO_MCP_BASE_URL || 'http://127.0.0.1:3001'}}/mcp?mode=thin"
+            headers:
+              Authorization: "Bearer {{env.OCTO_MCP_TOKEN}}"
+
+  # ----------------------------------------------------------------------------
+  # 3. Low-reasoning preset (reasoning_effort: "low")
+  # ----------------------------------------------------------------------------
+  - id: openai:chat:{{env.OCTO_LOW_REASONING_MODEL || 'gpt-5-mini'}}
+    label: "low-reasoning | /mcp?mode=thin"
+    config:
+      apiBaseUrl: "{{env.OCTO_EVAL_BASE_URL || 'https://api.openai.com/v1'}}"
+      reasoning_effort: "low"
+      mcp:
+        enabled: true
+        servers:
+          - name: octo-thin
+            url: "{{env.OCTO_MCP_BASE_URL || 'http://127.0.0.1:3001'}}/mcp?mode=thin"
+            headers:
+              Authorization: "Bearer {{env.OCTO_MCP_TOKEN}}"
+
+  # ----------------------------------------------------------------------------
+  # 4. Local 36B / Ollama / LiteLLM & gpt-luna (OCTO_EVAL_BASE_URL + OCTO_EVAL_MODEL)
+  # ----------------------------------------------------------------------------
+  - id: openai:chat:{{env.OCTO_EVAL_MODEL || 'gpt-luna'}}
+    label: "local-36b-or-gpt-luna | /mcp (full)"
+    config:
+      apiBaseUrl: "{{env.OCTO_EVAL_BASE_URL || 'http://127.0.0.1:11434/v1'}}"
+      apiKeyEnvar: OCTO_EVAL_API_KEY
+      temperature: 0
+      mcp:
+        enabled: true
+        servers:
+          - name: octo-full
+            url: "{{env.OCTO_MCP_BASE_URL || 'http://127.0.0.1:3001'}}/mcp"
+            headers:
+              Authorization: "Bearer {{env.OCTO_MCP_TOKEN}}"
+
+  - id: openai:chat:{{env.OCTO_EVAL_MODEL || 'gpt-luna'}}
+    label: "local-36b-or-gpt-luna | /mcp?surfaces=rag,graph,files"
+    config:
+      apiBaseUrl: "{{env.OCTO_EVAL_BASE_URL || 'http://127.0.0.1:11434/v1'}}"
+      apiKeyEnvar: OCTO_EVAL_API_KEY
+      temperature: 0
+      mcp:
+        enabled: true
+        servers:
+          - name: octo-surfaces
+            url: "{{env.OCTO_MCP_BASE_URL || 'http://127.0.0.1:3001'}}/mcp?surfaces=rag,graph,files"
+            headers:
+              Authorization: "Bearer {{env.OCTO_MCP_TOKEN}}"
+
+  - id: openai:chat:{{env.OCTO_EVAL_MODEL || 'gpt-luna'}}
+    label: "local-36b-or-gpt-luna | /mcp?mode=thin"
+    config:
+      apiBaseUrl: "{{env.OCTO_EVAL_BASE_URL || 'http://127.0.0.1:11434/v1'}}"
+      apiKeyEnvar: OCTO_EVAL_API_KEY
+      temperature: 0
+      mcp:
+        enabled: true
+        servers:
+          - name: octo-thin
+            url: "{{env.OCTO_MCP_BASE_URL || 'http://127.0.0.1:3001'}}/mcp?mode=thin"
+            headers:
+              Authorization: "Bearer {{env.OCTO_MCP_TOKEN}}"
+
+  # ----------------------------------------------------------------------------
+  # 5. flash_lite (lightweight Gemini preset, thinkingBudget: 0)
+  # ----------------------------------------------------------------------------
+  - id: google:gemini-2.5-flash-lite
+    label: "flash_lite | /mcp?mode=thin"
+    config:
+      temperature: 0
+      thinkingConfig:
+        thinkingBudget: 0
+      mcp:
+        enabled: true
+        servers:
+          - name: octo-thin
+            url: "{{env.OCTO_MCP_BASE_URL || 'http://127.0.0.1:3001'}}/mcp?mode=thin"
+            headers:
+              Authorization: "Bearer {{env.OCTO_MCP_TOKEN}}"
+
+tests: file://cases.yaml
+
+evaluateOptions:
+  maxConcurrency: 4
+  delay: 0

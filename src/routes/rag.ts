@@ -540,7 +540,10 @@ export async function handleRagRoutes(
       return true;
     }
     if (includeMediaUrls === true && !requireScope(auth, 'files')) {
-      scopeDenied(res, 'files');
+      sendJson(res, 403, {
+        error:
+          "FORBIDDEN: Token is missing the required 'files' scope for includeMediaUrls: true. Omit includeMediaUrls to search without signed file URLs, or request a key with ['read', 'files'] scopes.",
+      });
       return true;
     }
 

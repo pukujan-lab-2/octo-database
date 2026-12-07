@@ -36,9 +36,20 @@ const READ_RESOURCES = [
   'session_annotations',
   'annotation_configs',
 ];
+const RESOURCE_ALT = READ_RESOURCES.join('|');
 const ROUTE = new RegExp(
-  `^/api/workspaces/([^/]+)/otel/(v1/traces|v1/span_annotations|link|read/(?:${READ_RESOURCES.join('|')}))$`
+  `^/api/workspaces/([^/]+)/otel/(v1/traces|v1/span_annotations|v1/trace_annotations|v1/session_annotations|link|read/(?:${RESOURCE_ALT})|v1/projects/[^/]+/(?:${RESOURCE_ALT})|v1/(?:${RESOURCE_ALT}))$`
 );
+
+/** Phoenix project global IDs are base64 Relay IDs like "Project:23". */
+function isPhoenixProjectGlobalId(value: string): boolean {
+  if (!/^[A-Za-z0-9+/=_-]{4,128}$/.test(value)) return false;
+  try {
+    return /^Project:\d+$/.test(Buffer.from(value, 'base64').toString('utf8'));
+  } catch {
+    return false;
+  }
+}
 
 function readRaw(req: IncomingMessage): Promise<Buffer | null> {
   const { promise, resolve, reject } = Promise.withResolvers<Buffer | null>();
@@ -64,14 +75,31 @@ export async function handleTracesRoutes(req: IncomingMessage, res: ServerRespon
   const [, workspaceId, action] = match as unknown as [string, string, string];
   const isLink = action === 'link';
   const isRead = action.startsWith('read/');
-  if (req.method !== (isLink || isRead ? 'GET' : 'POST')) return false;
+  const projectReadMatch = /^v1\/projects\/([^/]+)\/(.+)$/.exec(action);
+  const bareV1ReadMatch =
+    !isLink &&
+    !isRead &&
+    !projectReadMatch &&
+    req.method === 'GET' &&
+    action.startsWith('v1/')
+      ? action.slice('v1/'.length)
+      : null;
+  const isGetAction = isLink || isRead || Boolean(projectReadMatch) || Boolean(bareV1ReadMatch);
+  const isPostAction =
+    action === 'v1/traces' ||
+    action === 'v1/span_annotations' ||
+    action === 'v1/trace_annotations' ||
+    action === 'v1/session_annotations';
+  if (req.method === 'GET' ? !isGetAction : req.method === 'POST' ? !isPostAction : true) {
+    return false;
+  }
 
   const auth = await authenticateRequest(req);
   if (!auth) {
     sendJson(res, 401, { error: 'UNAUTHENTICATED' });
     return true;
   }
-  const scope = isLink || isRead ? 'read' : 'write';
+  const scope = req.method === 'GET' ? 'read' : 'write';
   if (!requireScope(auth, scope)) {
     scopeDenied(res, scope);
     return true;
@@ -95,6 +123,13 @@ export async function handleTracesRoutes(req: IncomingMessage, res: ServerRespon
     return true;
   }
 
+  if (bareV1ReadMatch) {
+    sendJson(res, 404, {
+      error: `NOT_FOUND: Read workspace ${bareV1ReadMatch} via GET /api/workspaces/${workspaceId}/otel/read/${bareV1ReadMatch} or GET /api/workspaces/${workspaceId}/otel/v1/projects/${workspace.slug}/${bareV1ReadMatch}. Allowed resources: ${READ_RESOURCES.join(', ')}.`,
+    });
+    return true;
+  }
+
   const base = process.env['OCTO_PHOENIX_URL']?.replace(/\/+$/, '');
   const secret = process.env['OCTO_PHOENIX_SECRET'];
   if (!base) {
@@ -104,9 +139,46 @@ export async function handleTracesRoutes(req: IncomingMessage, res: ServerRespon
   const authHeader: Record<string, string> = secret ? { authorization: `Bearer ${secret}` } : {};
   const project = workspace.slug;
 
-  if (isRead) {
-    const resource = action.slice('read/'.length);
-    // The caller's query (limit, cursor, filters) goes through; the project cannot be changed.
+  if (isRead || projectReadMatch) {
+    let resource: string;
+    if (projectReadMatch) {
+      let requestedProject = projectReadMatch[1]!;
+      resource = projectReadMatch[2]!;
+      try {
+        requestedProject = decodeURIComponent(requestedProject);
+      } catch {
+        // keep raw segment; will not match slug or project id
+      }
+      if (requestedProject !== project) {
+        if (!isPhoenixProjectGlobalId(requestedProject)) {
+          sendJson(res, 404, {
+            error: `NOT_FOUND: Project does not belong to this workspace. Use GET /api/workspaces/${workspaceId}/otel/read/${resource} (or project '${project}').`,
+          });
+          return true;
+        }
+        let projectLookup: Response;
+        try {
+          projectLookup = await fetch(`${base}/v1/projects/${encodeURIComponent(project)}`, {
+            headers: authHeader,
+          });
+        } catch {
+          sendJson(res, 502, { error: 'TRACES_UPSTREAM_UNREACHABLE' });
+          return true;
+        }
+        const found = projectLookup.ok
+          ? ((await projectLookup.json().catch(() => null)) as { data?: { id?: string } } | null)
+          : null;
+        if (!found?.data?.id || found.data.id !== requestedProject) {
+          sendJson(res, 404, {
+            error: `NOT_FOUND: Project does not belong to this workspace. Use GET /api/workspaces/${workspaceId}/otel/read/${resource} (or project '${project}').`,
+          });
+          return true;
+        }
+      }
+    } else {
+      resource = action.slice('read/'.length);
+    }
+    // The caller's query (limit, cursor, filters) goes through; the project is always workspace.slug.
     let upstream: Response;
     try {
       upstream = await fetch(`${base}/v1/projects/${encodeURIComponent(project)}/${resource}${url.search}`, {
@@ -147,9 +219,9 @@ export async function handleTracesRoutes(req: IncomingMessage, res: ServerRespon
     const value = req.headers[name];
     if (typeof value === 'string') headers[name] = value;
   }
-  // Annotations name the project in the query string; traces use the header.
+  // Annotations forward query string (e.g. ?sync=true); traces go to /v1/traces with x-project-name.
   const target =
-    action === 'v1/span_annotations' ? `${base}/v1/span_annotations${url.search}` : `${base}/v1/traces`;
+    action === 'v1/traces' ? `${base}/v1/traces` : `${base}/${action}${url.search}`;
   let upstream: Response;
   try {
     upstream = await fetch(target, { method: 'POST', headers, body: new Uint8Array(body) });

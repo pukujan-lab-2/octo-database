@@ -5,11 +5,11 @@
  */
 
 import { JobOutcome, processJob } from '../jobs/worker';
-import { dbClaimJob, dbEnsureEmbeddingConfig, dbReplaceChunksAndEmbeddings, dbUpsertDocumentVersion, queryService, dbCompleteJob, dbEnqueueFileTransition, dbEnqueueJob, dbEpistemicWatermarkService, dbFailJob, dbGetArchiveRecord, dbGetDatasetVersion, dbGetLatestDatasetVersion, dbGetWorkspaceSpec, dbListDueAnalyticsSchedules, dbMarkAnalyticsScheduleRan, dbHasOpenFileJob, dbListAgedActiveFiles, dbListRetentionWorkspaces, dbPruneGuests, dbPruneKeyUses, dbReadEpistemicGraphService, dbRecordActivity, dbRecordOpsEvent, dbRegisterAnalyticsResult, dbUpsertGraphProjectionService } from './db';
+import { dbClaimJob, dbEnsureEmbeddingConfig, dbReplaceChunksAndEmbeddings, dbUpsertDocumentVersion, queryService, dbCompleteJob, dbEnqueueFileTransition, dbEnqueueJob, dbEpistemicWatermarkService, dbFailJob, dbGetArchiveRecord, dbGetDatasetVersion, dbGetFileForTranscodeService, dbGetLatestDatasetVersion, dbGetWorkspaceSpec, dbListDueAnalyticsSchedules, dbMarkAnalyticsScheduleRan, dbHasOpenFileJob, dbListAgedActiveFiles, dbListRetentionWorkspaces, dbPruneGuests, dbPruneKeyUses, dbReadEpistemicGraphService, dbRecordActivity, dbRecordOpsEvent, dbRegisterAnalyticsResult, dbUpdateFileVariantService, dbUpsertGraphProjectionService } from './db';
 import { writeAnalyticsSink } from './analytics-sink';
 import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from '../rag/embeddings';
 import { loadReaderConfigFromEnv } from '../rag/reader';
-import { loadArchiveRecord } from './present';
+import { ensureActiveBytes, loadArchiveRecord } from './present';
 import { archiveDeps, graphClient, objectStore } from './runtime';
 import { randomUUID } from 'crypto';
 
@@ -121,6 +121,15 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
             embeddingSpace ?? 'text'
           ),
       },
+      // Opt-in media transcoding (`media_transcode` jobs). Runs via the trusted
+      // service pool pinned to the job's workspace; never modifies original files.
+      mediaTranscode: objectStore
+        ? {
+            loadFile: (workspaceId, fileId) => dbGetFileForTranscodeService(workspaceId, fileId),
+            loadOriginalBytes: (workspaceId, file) => ensureActiveBytes(workspaceId, file),
+            markVariant: (input) => dbUpdateFileVariantService(input),
+          }
+        : undefined,
       // Resolve the thumbnail target through the trusted service pool: the app
       // pool is RLS-fenced and the scheduler drain runs with no caller identity.
       // Pinning to the job's workspace is what stops a payload from pointing the

@@ -823,6 +823,218 @@ export async function dbGetArchiveRecord(
   return rows[0] ?? null;
 }
 
+export interface FileVariantRecord {
+  id: string;
+  fileId: string;
+  workspaceId: string;
+  variantKey: string;
+  mimeType: string;
+  storageKey: string;
+  sizeBytes: number;
+  sha256: string | null;
+  width: number | null;
+  height: number | null;
+  durationMs: number | null;
+  status: 'pending' | 'ready' | 'failed' | 'skipped';
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export async function dbUpsertPendingFileVariant(
+  workspaceId: string,
+  fileId: string,
+  variantKey: string,
+  mimeType: string,
+  storageKey: string
+): Promise<FileVariantRecord> {
+  const sql = `
+    INSERT INTO octo.file_variants (
+      file_id, workspace_id, variant_key, mime_type, storage_key,
+      size_bytes, sha256, width, height, duration_ms, status, error, updated_at
+    )
+    VALUES ($1, $2, $3, $4, $5, 0, NULL, NULL, NULL, NULL, 'pending', NULL, now())
+    ON CONFLICT (file_id, variant_key)
+    DO UPDATE SET
+      mime_type = EXCLUDED.mime_type,
+      storage_key = EXCLUDED.storage_key,
+      status = 'pending',
+      error = NULL,
+      updated_at = now()
+    RETURNING
+      id,
+      file_id AS "fileId",
+      workspace_id AS "workspaceId",
+      variant_key AS "variantKey",
+      mime_type AS "mimeType",
+      storage_key AS "storageKey",
+      size_bytes::double precision AS "sizeBytes",
+      sha256,
+      width,
+      height,
+      duration_ms AS "durationMs",
+      status,
+      error,
+      created_at AS "createdAt",
+      updated_at AS "updatedAt";
+  `;
+  const rows = await query<FileVariantRecord>(sql, [
+    fileId,
+    workspaceId,
+    variantKey,
+    mimeType,
+    storageKey,
+  ]);
+  return rows[0]!;
+}
+
+export async function dbListFileVariants(
+  workspaceId: string,
+  fileId: string
+): Promise<FileVariantRecord[]> {
+  const sql = `
+    SELECT
+      id,
+      file_id AS "fileId",
+      workspace_id AS "workspaceId",
+      variant_key AS "variantKey",
+      mime_type AS "mimeType",
+      storage_key AS "storageKey",
+      size_bytes::double precision AS "sizeBytes",
+      sha256,
+      width,
+      height,
+      duration_ms AS "durationMs",
+      status,
+      error,
+      created_at AS "createdAt",
+      updated_at AS "updatedAt"
+    FROM octo.file_variants
+    WHERE workspace_id = $1 AND file_id = $2
+    ORDER BY variant_key ASC;
+  `;
+  return query<FileVariantRecord>(sql, [workspaceId, fileId]);
+}
+
+export async function dbGetReadyFileVariant(
+  workspaceId: string,
+  fileId: string,
+  variantKey: string
+): Promise<FileVariantRecord | null> {
+  const sql = `
+    SELECT
+      id,
+      file_id AS "fileId",
+      workspace_id AS "workspaceId",
+      variant_key AS "variantKey",
+      mime_type AS "mimeType",
+      storage_key AS "storageKey",
+      size_bytes::double precision AS "sizeBytes",
+      sha256,
+      width,
+      height,
+      duration_ms AS "durationMs",
+      status,
+      error,
+      created_at AS "createdAt",
+      updated_at AS "updatedAt"
+    FROM octo.file_variants
+    WHERE workspace_id = $1 AND file_id = $2 AND variant_key = $3 AND status = 'ready'
+    LIMIT 1;
+  `;
+  const rows = await query<FileVariantRecord>(sql, [workspaceId, fileId, variantKey]);
+  return rows[0] ?? null;
+}
+
+export async function dbGetFileForTranscodeService(
+  workspaceId: string,
+  fileId: string
+): Promise<{
+  id: string;
+  name: string;
+  mimeType: string;
+  storageKey: string;
+  originalSizeBytes: number;
+  compressionAlgorithm: 'none' | 'zstd';
+  archiveState: string;
+  uploadStatus: string;
+} | null> {
+  const sql = `
+    SELECT
+      id,
+      name,
+      mime_type AS "mimeType",
+      storage_key AS "storageKey",
+      COALESCE(original_size_bytes, size_bytes)::double precision AS "originalSizeBytes",
+      compression_algorithm AS "compressionAlgorithm",
+      archive_state AS "archiveState",
+      upload_status AS "uploadStatus"
+    FROM octo.files
+    WHERE id = $1 AND workspace_id = $2 AND status = 'active' AND upload_status = 'ready'
+    LIMIT 1;
+  `;
+  const rows = await queryService<{
+    id: string;
+    name: string;
+    mimeType: string;
+    storageKey: string;
+    originalSizeBytes: number;
+    compressionAlgorithm: 'none' | 'zstd';
+    archiveState: string;
+    uploadStatus: string;
+  }>(sql, [fileId, workspaceId]);
+  return rows[0] ?? null;
+}
+
+export async function dbUpdateFileVariantService(input: {
+  fileId: string;
+  workspaceId: string;
+  variantKey: string;
+  mimeType: string;
+  storageKey: string;
+  sizeBytes: number;
+  sha256: string | null;
+  width?: number | null;
+  height?: number | null;
+  durationMs?: number | null;
+  status: 'ready' | 'failed' | 'skipped';
+  error?: string | null;
+}): Promise<void> {
+  const sql = `
+    INSERT INTO octo.file_variants (
+      file_id, workspace_id, variant_key, mime_type, storage_key,
+      size_bytes, sha256, width, height, duration_ms, status, error, updated_at
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
+    ON CONFLICT (file_id, variant_key)
+    DO UPDATE SET
+      mime_type = EXCLUDED.mime_type,
+      storage_key = EXCLUDED.storage_key,
+      size_bytes = EXCLUDED.size_bytes,
+      sha256 = EXCLUDED.sha256,
+      width = EXCLUDED.width,
+      height = EXCLUDED.height,
+      duration_ms = EXCLUDED.duration_ms,
+      status = EXCLUDED.status,
+      error = EXCLUDED.error,
+      updated_at = now();
+  `;
+  await queryService(sql, [
+    input.fileId,
+    input.workspaceId,
+    input.variantKey,
+    input.mimeType,
+    input.storageKey,
+    input.sizeBytes,
+    input.sha256,
+    input.width ?? null,
+    input.height ?? null,
+    input.durationMs ?? null,
+    input.status,
+    input.error ?? null,
+  ]);
+}
+
 /** Persists a lifecycle transition. Only the supplied columns are written. */
 export async function dbUpdateArchiveState(
   fileId: string,

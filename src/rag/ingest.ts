@@ -8,6 +8,7 @@
  * records its page.
  */
 
+import { CompressionAlgorithm, decompressFromStorage } from '../storage/compression';
 import type { ObjectStore } from '../storage/object-store';
 import {
   embedMultimodalInputs,
@@ -225,7 +226,15 @@ export interface RagIngestDeps {
   embedding: EmbeddingConfig | null;
   multimodalEmbedding?: MultimodalEmbeddingConfig | null;
   reader: ReaderConfig | null;
-  loadFile: (workspaceId: string, fileId: string) => Promise<{ name: string; mimeType: string; storageKey: string } | null>;
+  loadFile: (
+    workspaceId: string,
+    fileId: string
+  ) => Promise<{
+    name: string;
+    mimeType: string;
+    storageKey: string;
+    compressionAlgorithm?: CompressionAlgorithm | string | null;
+  } | null>;
   ensureConfig: (
     workspaceId: string,
     config: ChunkConfig,
@@ -299,8 +308,9 @@ export async function runRagIngestJob(
   const file = await deps.loadFile(job.workspaceId, fileId);
   if (!file) return { ok: true, detail: `no-op: file ${fileId} no longer exists` };
 
-  const bytes = await deps.store.get(file.storageKey);
-  if (!bytes) return { ok: false, code: 'OBJECT_MISSING', summary: `No stored bytes for file ${fileId}` };
+  const rawBytes = await deps.store.get(file.storageKey);
+  if (!rawBytes) return { ok: false, code: 'OBJECT_MISSING', summary: `No stored bytes for file ${fileId}` };
+  const bytes = decompressFromStorage(rawBytes, file.compressionAlgorithm ?? 'none');
 
   const title =
     typeof job.payload['title'] === 'string' && job.payload['title'] ? job.payload['title'] : file.name;

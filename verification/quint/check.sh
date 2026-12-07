@@ -27,6 +27,7 @@ specs=(
   "ArcadeDBGraphTenancy.qnt:ArcadeDBGraphTenancy"
   "MultimodalMediaRevocation.qnt:MultimodalMediaRevocation"
   "RagDualSpaceRebuild.qnt:RagDualSpaceRebuild"
+  "FileDataPlaneCompression.qnt:FileDataPlaneCompression"
 )
 
 # Format: "<file> <main-module> <invariant> <expected-exit>"
@@ -49,6 +50,11 @@ expectations=(
   "RagDualSpaceRebuild.qnt RagDualSpaceRebuild SpaceSeparation 0"
   "RagDualSpaceRebuild.qnt RagDualSpaceRebuild PreLimitFilterRecall 0"
   "RagDualSpaceRebuild.qnt RagPostLimitFilterBug PreLimitFilterRecall 1"
+  "FileDataPlaneCompression.qnt FileDataPlaneCompression StoredNeverLargerThanOriginal 0"
+  "FileDataPlaneCompression.qnt FileDataPlaneCompression PendingUploadNeverServed 0"
+  "FileDataPlaneCompression.qnt FileDataPlaneCompression RoundTripHashIntegrity 0"
+  "FileDataPlaneCompression.qnt FileDataPlaneCompression CrossWorkspaceUploadIsolation 0"
+  "FileDataPlaneCompression.qnt ServePendingUploadBug PendingUploadNeverServed 1"
 )
 
 tmp="$(mktemp -d)"

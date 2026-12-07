@@ -20,6 +20,7 @@ required `gates` CI job.
 | `ArcadeDBGraphTenancy.qnt` | Postgres `workspace_graph_namespaces` catalog + ArcadeDB per-`(workspace, namespace)` DBs + `_ro`/`_rw` scoped users + reserved `ledger` projection (`src/graph/arcadedb-client.ts`, `src/graph/projector.ts`). |
 | `MultimodalMediaRevocation.qnt` | `workspace_members` + `api_keys` + `files` + HMAC-signed `mediaUrl` tokens bound to `keyId` + multi-endpoint GPU embedder failover (`src/media/media-token.ts`, `src/server/auth-context.ts`, `src/routes/rag.ts`, `src/routes/files.ts`, `src/rag/embeddings.ts`). |
 | `RagDualSpaceRebuild.qnt` | Canonical `documents`/`document_versions`/`chunks` + derived `text`/`multimodal` embeddings + in-place `reembedChunksInPlace` + pre-limit filtered hybrid retrieval (`scripts/reembed-rag.ts`, `db/migrations/20261205010000_rag_v2_bm25_fallback.sql`). |
+| `FileDataPlaneCompression.qnt` | Selective Zstd L3 compression with shrink-only invariant + real SHA-256 round-trip integrity + two-phase direct presigned R2 uploads (`src/storage/compression.ts`, `src/routes/files.ts`, `src/server/present.ts`). |
 
 ## Run
 
@@ -63,3 +64,8 @@ one specific guard to prove the spec catches the bug.
 | `RagDualSpaceRebuild.qnt` | `RagDualSpaceRebuild` | `SpaceSeparation` | `0` | Safe: `text` and `multimodal` queries stay within their embedding space and rebuilding one space never mutates the other. |
 | `RagDualSpaceRebuild.qnt` | `RagDualSpaceRebuild` | `PreLimitFilterRecall` | `0` | Safe: applying filters before top-K truncation preserves full recall over qualifying chunks. |
 | `RagDualSpaceRebuild.qnt` | `RagPostLimitFilterBug` | `PreLimitFilterRecall` | `1` | Negative control: truncating top-K before applying collection/metadata filters drops matching chunks when non-matching chunks rank higher. |
+| `FileDataPlaneCompression.qnt` | `FileDataPlaneCompression` | `StoredNeverLargerThanOriginal` | `0` | Safe: selective Zstd L3 obeys the shrink-only invariant (`storedSize <= originalSize`), falling back to `'none'` when compression would inflate. |
+| `FileDataPlaneCompression.qnt` | `FileDataPlaneCompression` | `PendingUploadNeverServed` | `0` | Safe: pending presigned uploads are never served before `/complete` verifies the object in storage. |
+| `FileDataPlaneCompression.qnt` | `FileDataPlaneCompression` | `RoundTripHashIntegrity` | `0` | Safe: downloading any ready file transparently decompresses `'zstd'` to the exact original SHA-256. |
+| `FileDataPlaneCompression.qnt` | `FileDataPlaneCompression` | `CrossWorkspaceUploadIsolation` | `0` | Safe: cross-workspace upload completion and downloads never breach workspace boundaries. |
+| `FileDataPlaneCompression.qnt` | `ServePendingUploadBug` | `PendingUploadNeverServed` | `1` | Negative control: omitting the `uploadStatus == "ready"` guard on download allows unverified pending uploads to be served. |

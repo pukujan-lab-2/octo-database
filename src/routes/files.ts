@@ -526,7 +526,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
 
@@ -572,7 +575,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
 
@@ -662,7 +668,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
 
@@ -808,7 +817,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
     if (!isMimeCompatibleWithProfile(file.mimeType, profileRaw)) {
@@ -821,7 +833,7 @@ export async function handleFilesRoutes(
     if (!isMediaTranscodeEnabled()) {
       sendJson(res, 503, {
         error:
-          'VIDEO_TRANSCODE_DISABLED: Media transcoding is disabled on this server. Set OCTO_VIDEO_TRANSCODE_ENABLED=true or OCTO_VIDEO_TRANSCODE_URL to enable.',
+          'VIDEO_TRANSCODE_DISABLED: Server-side media transcoding is disabled by default (OCTO_VIDEO_TRANSCODE_ENABLED=false). Set OCTO_VIDEO_TRANSCODE_ENABLED=true or OCTO_VIDEO_TRANSCODE_URL to enable.',
       });
       return true;
     }
@@ -911,7 +923,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
     if (file.archiveState !== 'active_r2') {
@@ -1003,7 +1018,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
 
@@ -1285,7 +1303,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
 

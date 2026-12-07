@@ -170,7 +170,9 @@ export async function getWorkspaceFile(
 
   const file = mapFileRowToRecord(data);
   if ((file.uploadStatus ?? 'ready') !== 'ready') {
-    throw new Error(`UPLOAD_PENDING: File ${fileId} upload has not completed`);
+    throw new Error(
+      `UPLOAD_PENDING: File ${fileId} upload has not completed. Call POST /api/files/uploads/${fileId}/complete before reading or downloading.`
+    );
   }
   // An archived file has no R2 object to presign, and a zstd-compressed file
   // must be transparently decompressed so callers always receive original bytes.

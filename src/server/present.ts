@@ -5,6 +5,7 @@
  */
 
 import { ArchiveFileRecord, ArchiveState, restoreFile } from '../storage/archive-service';
+import { CompressionAlgorithm, decompressFromStorage } from '../storage/compression';
 import { publishedFileUrl, PublishStepError } from '../storage/publish-service';
 import { dbGetArchiveRecord } from './db';
 import { archiveDeps, objectStore, publicLocalStore, publicTarget, r2Provider } from './runtime';
@@ -56,18 +57,25 @@ export async function loadArchiveRecord(
 
 /**
  * Ensures a file's bytes are present in the active tier, restoring them from the
- * cold tier first when the file has been archived. Returns the bytes, or null
- * when they are unavailable. This is what lets an archived image still open
- * through its unchanged logical file id.
+ * cold tier first when the file has been archived, and transparently decompressing
+ * Zstd-compressed payloads so callers always receive the original logical bytes.
+ * Returns null when bytes are unavailable or the upload is not ready.
  */
 export async function ensureActiveBytes(
   workspaceId: string,
-  file: { id: string; storageKey: string; archiveState: string }
+  file: {
+    id: string;
+    storageKey: string;
+    archiveState: string;
+    compressionAlgorithm?: CompressionAlgorithm | string | null;
+    uploadStatus?: string | null;
+  }
 ): Promise<Buffer | null> {
   if (!objectStore) return null;
+  if (file.uploadStatus && file.uploadStatus !== 'ready') return null;
 
   const direct = await objectStore.get(file.storageKey);
-  if (direct) return direct;
+  if (direct) return decompressFromStorage(direct, file.compressionAlgorithm);
 
   if (file.archiveState !== 'archived_drive' || !archiveDeps) return null;
 
@@ -80,5 +88,6 @@ export async function ensureActiveBytes(
     return null;
   }
 
-  return objectStore.get(file.storageKey);
+  const restored = await objectStore.get(file.storageKey);
+  return restored ? decompressFromStorage(restored, file.compressionAlgorithm) : null;
 }

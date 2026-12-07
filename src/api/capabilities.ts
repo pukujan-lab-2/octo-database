@@ -91,6 +91,22 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     description: 'Upload bytes into an authorized workspace.',
   },
   {
+    action: 'files.upload.init',
+    method: 'POST',
+    path: '/api/files/uploads/init',
+    requiredScope: 'write',
+    description:
+      'Initialize a direct presigned R2 upload ({ workspaceId, filename, mimeType, sizeBytes, expectedSha256? }) and return a short-lived PUT URL. Operator role or higher.',
+  },
+  {
+    action: 'files.upload.complete',
+    method: 'POST',
+    path: '/api/files/uploads/<fileId>/complete',
+    requiredScope: 'write',
+    description:
+      'Verify and finalize a direct presigned upload, computing SHA-256, applying selective Zstd compression, and marking the file ready. Operator role or higher.',
+  },
+  {
     action: 'files.publish',
     method: 'POST',
     path: '/api/files/<fileId>/publish?workspaceId=<id>',
@@ -523,7 +539,7 @@ export function capabilitiesForScopes(scopes: string[]): CapabilityDescriptor[] 
 export function minimumRoleForCapability(action: string): 'member' | 'operator' | 'admin' {
   if (['files.delete', 'rag.delete', 'ux_analytics.enable', 'workspaces.set_brief'].includes(action)) return 'admin';
   if (
-    ['files.upload', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'jobs.enqueue', 'jobs.run', 'epistemic.record', 'graph.project', 'graph.execute', 'graph.upsert', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
+    ['files.upload', 'files.upload.init', 'files.upload.complete', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'jobs.enqueue', 'jobs.run', 'epistemic.record', 'graph.project', 'graph.execute', 'graph.upsert', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
       action
     )
   ) {

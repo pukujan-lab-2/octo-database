@@ -132,6 +132,8 @@ export const ROUTE_TABLE: RouteSpec[] = [
   // Files
   { method: 'GET', path: '/api/files', tenancy: 'workspace', scope: 'files', ws: 'query', source: 'src/routes/files.ts' },
   { method: 'POST', path: '/api/files/upload', tenancy: 'workspace', scope: 'write', ws: 'body', body: { name: 'probe.txt', data: 'aGk=', dataEncoding: 'base64' }, source: 'src/routes/files.ts' },
+  { method: 'POST', path: '/api/files/uploads/init', tenancy: 'workspace', scope: 'write', ws: 'body', body: { filename: 'probe.txt', mimeType: 'text/plain', sizeBytes: 16 }, source: 'src/routes/files.ts' },
+  { method: 'POST', path: '/api/files/uploads/:id/complete', tenancy: 'workspace', scope: 'write', ws: 'body', source: 'src/routes/files.ts' },
   { method: 'GET', path: '/api/files/download', tenancy: 'workspace', scope: 'files', ws: 'query', query: { fileId: ':id' }, source: 'src/routes/files.ts' },
   { method: 'POST', path: '/api/files/:id/publish', tenancy: 'workspace', scope: 'write', ws: 'query', source: 'src/routes/files.ts' },
   { method: 'POST', path: '/api/files/:id/unpublish', tenancy: 'workspace', scope: 'write', ws: 'query', source: 'src/routes/files.ts' },

@@ -606,16 +606,15 @@ export async function handleFilesRoutes(
       return true;
     }
 
-    if (file.archiveState === 'archived_drive' && !archiveDeps) {
-      sendJson(res, 503, {
-        error:
-          'ARCHIVE_UNAVAILABLE: File is archived in Google Drive and archival restore is disabled on this server.',
-      });
-      return true;
-    }
-
     const bytes = await ensureActiveBytes(workspaceId, file);
     if (!bytes) {
+      if (file.archiveState === 'archived_drive' && !archiveDeps) {
+        sendJson(res, 503, {
+          error:
+            'ARCHIVE_UNAVAILABLE: File is archived in Google Drive and archival restore is disabled on this server.',
+        });
+        return true;
+      }
       sendJson(res, 404, { error: 'OBJECT_MISSING: Stored bytes not found for this record.' });
       return true;
     }

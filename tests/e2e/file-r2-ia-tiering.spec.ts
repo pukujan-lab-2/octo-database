@@ -392,12 +392,15 @@ test.describe('Slice M8: R2 IA cold tiering & cold-aware multimodal rehydration'
     );
     expect(afterMediaRead[0]?.last_accessed_at).toBeTruthy();
 
-    // 5. Archived Drive file when Google Drive archival is disabled:
+    // 5. Archived Drive file (active R2 bytes pruned) when Google Drive archival is disabled:
     //    - POST /api/files/:id/tier -> 409 FILE_ARCHIVED
     //    - POST /api/rag/query (includeMediaUrls: true) -> storageTier: 'archived_drive'
     //    - GET /api/files/content -> 503 ARCHIVE_UNAVAILABLE (never 500)
     await queryService(
-      `UPDATE octo.files SET archive_state = 'archived_drive' WHERE id = $1 AND workspace_id = $2`,
+      `UPDATE octo.files
+          SET archive_state = 'archived_drive',
+              storage_key = 'archived/pruned/' || id::text
+        WHERE id = $1 AND workspace_id = $2`,
       [pngFileId, workspaceId]
     );
 

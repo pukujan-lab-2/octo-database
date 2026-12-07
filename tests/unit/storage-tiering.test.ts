@@ -134,9 +134,21 @@ describe('Slice M8: R2 Infrequent Access (STANDARD_IA) tiering policy & S3 comma
       expect(isEligibleForAutoTier(makeCandidate({ archiveState: 'archiving' }), { minAgeDays: 30 }, NOW)).toBe(false);
     });
 
-    it('rejects invalid policy age or timestamps', () => {
+    it('rejects invalid policy age, minSizeBytes, or timestamps', () => {
       expect(isEligibleForAutoTier(makeCandidate(), { minAgeDays: -1 }, NOW)).toBe(false);
       expect(isEligibleForAutoTier(makeCandidate(), { minAgeDays: Number.NaN }, NOW)).toBe(false);
+      expect(
+        isEligibleForAutoTier(makeCandidate(), { minAgeDays: 30, minSizeBytes: Number.NaN }, NOW)
+      ).toBe(false);
+      expect(
+        isEligibleForAutoTier(makeCandidate(), { minAgeDays: 30, minSizeBytes: -1 }, NOW)
+      ).toBe(false);
+      expect(
+        isEligibleForAutoTier(makeCandidate(), { minAgeDays: 30, minSizeBytes: Number.NEGATIVE_INFINITY }, NOW)
+      ).toBe(false);
+      expect(
+        isEligibleForAutoTier(makeCandidate(), { minAgeDays: 30, minSizeBytes: Number.POSITIVE_INFINITY }, NOW)
+      ).toBe(false);
       expect(isEligibleForAutoTier(makeCandidate({ createdAt: 'not-a-date' }), { minAgeDays: 30 }, NOW)).toBe(false);
     });
   });

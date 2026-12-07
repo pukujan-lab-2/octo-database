@@ -923,6 +923,13 @@ export async function handleFilesRoutes(
       return true;
     }
 
+    // Short-circuit idempotent same-tier requests so S3/R2 CopyObject is never
+    // invoked with an unchanged StorageClass (which S3/R2 rejects with InvalidRequest).
+    if (file.storageTier === targetTier) {
+      sendJson(res, 200, presentFile(file));
+      return true;
+    }
+
     if (r2Provider) {
       await r2Provider.setObjectStorageClass(file.storageKey, r2StorageClassForTier(targetTier));
     }

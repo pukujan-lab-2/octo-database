@@ -231,21 +231,23 @@ test.describe('Slice M8: R2 IA cold tiering & cold-aware multimodal rehydration'
     const alice = await createGuest(apiBaseUrl, 'alice');
     const bob = await createGuest(apiBaseUrl, 'bob');
     const member = await createGuest(apiBaseUrl, 'member');
-    createdWorkspaces.push(alice.workspace.id, bob.workspace.id, member.workspace.id);
-    createdPrincipals.push(alice.principal.id, bob.principal.id, member.principal.id);
+    const operator = await createGuest(apiBaseUrl, 'operator');
+    createdWorkspaces.push(alice.workspace.id, bob.workspace.id, member.workspace.id, operator.workspace.id);
+    createdPrincipals.push(alice.principal.id, bob.principal.id, member.principal.id, operator.principal.id);
 
     const workspaceId = alice.workspace.id;
 
-    // Add `member` as a read-only member of Alice's workspace.
+    // Add `member` (read-only) and `operator` (operator+) to Alice's workspace.
     await queryService(
       `INSERT INTO octo.workspace_memberships (workspace_id, principal_id, role)
-       VALUES ($1, $2, 'member')
-       ON CONFLICT (workspace_id, principal_id) DO UPDATE SET role = 'member', updated_at = now()`,
-      [workspaceId, member.principal.id]
+       VALUES ($1, $2, 'member'), ($1, $3, 'operator')
+       ON CONFLICT (workspace_id, principal_id) DO UPDATE SET role = EXCLUDED.role, updated_at = now()`,
+      [workspaceId, member.principal.id, operator.principal.id]
     );
 
     const aliceFullKey = await mintKey(apiBaseUrl, alice.sessionToken, workspaceId, ['read', 'write', 'files', 'delete']);
     const aliceReadFilesKey = await mintKey(apiBaseUrl, alice.sessionToken, workspaceId, ['read', 'files']);
+    const operatorWriteKey = await mintKey(apiBaseUrl, operator.sessionToken, workspaceId, ['read', 'write', 'files']);
     const bobFullKey = await mintKey(apiBaseUrl, bob.sessionToken, bob.workspace.id, ['read', 'write', 'files', 'delete']);
 
     // 1. Upload compressible JSON (triggers Zstd level 3 compression).
@@ -335,6 +337,31 @@ test.describe('Slice M8: R2 IA cold tiering & cold-aware multimodal rehydration'
     expect(toStdRes.body.storageTier).toBe('standard');
     expect(toStdRes.body.originalSha256).toBe(COMPRESSIBLE_JSON_SHA256);
     expect(toStdRes.body.compressionAlgorithm).toBe('zstd');
+
+    // 3b. Workspace `operator` (not owner/admin) succeeds on POST /api/files/:id/tier under live octo_app RLS,
+    //     and an idempotent same-tier call short-circuits cleanly with 200.
+    const opToIa = await apiJson(apiBaseUrl, 'POST', `/api/files/${jsonFileId}/tier`, operatorWriteKey, {
+      workspaceId,
+      targetTier: 'infrequent_access',
+    });
+    expect(opToIa.status).toBe(200);
+    expect(opToIa.body.storageTier).toBe('infrequent_access');
+    expect(opToIa.body.originalSha256).toBe(COMPRESSIBLE_JSON_SHA256);
+
+    const opSameTier = await apiJson(apiBaseUrl, 'POST', `/api/files/${jsonFileId}/tier`, operatorWriteKey, {
+      workspaceId,
+      targetTier: 'infrequent_access',
+    });
+    expect(opSameTier.status).toBe(200);
+    expect(opSameTier.body.storageTier).toBe('infrequent_access');
+    expect(opSameTier.body.tieredAt).toBe(opToIa.body.tieredAt);
+
+    const opToStd = await apiJson(apiBaseUrl, 'POST', `/api/files/${jsonFileId}/tier`, operatorWriteKey, {
+      workspaceId,
+      targetTier: 'standard',
+    });
+    expect(opToStd.status).toBe(200);
+    expect(opToStd.body.storageTier).toBe('standard');
 
     // 4. Cold-aware multimodal RAG retrieval & transparent rehydration.
     const pngUpload = await apiJson(apiBaseUrl, 'POST', '/api/files/upload', aliceFullKey, {

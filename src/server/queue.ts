@@ -5,7 +5,7 @@
  */
 
 import { JobOutcome, processJob } from '../jobs/worker';
-import { dbClaimJob, dbEnsureEmbeddingConfig, dbReplaceChunksAndEmbeddings, dbUpsertDocumentVersion, queryService, dbCompleteJob, dbEnqueueFileTransition, dbEnqueueJob, dbEpistemicWatermarkService, dbFailJob, dbGetArchiveRecord, dbGetDatasetVersion, dbGetFileForTranscodeService, dbGetLatestDatasetVersion, dbGetWorkspaceSpec, dbListDueAnalyticsSchedules, dbMarkAnalyticsScheduleRan, dbHasOpenFileJob, dbListAgedActiveFiles, dbListRetentionWorkspaces, dbPruneGuests, dbPruneKeyUses, dbReadEpistemicGraphService, dbRecordActivity, dbRecordOpsEvent, dbRegisterAnalyticsResult, dbUpdateFileVariantService, dbUpsertGraphProjectionService } from './db';
+import { dbClaimJob, dbEnsureEmbeddingConfig, dbReplaceChunksAndEmbeddings, dbUpsertDocumentVersion, queryService, dbCompleteJob, dbEnqueueFileTransition, dbEnqueueJob, dbEpistemicWatermarkService, dbFailJob, dbGetArchiveRecord, dbGetDatasetSnapshotById, dbGetDatasetVersion, dbGetFileForTranscodeService, dbGetLatestDatasetVersion, dbGetWorkspaceSpec, dbListDueAnalyticsSchedules, dbMarkAnalyticsScheduleRan, dbHasOpenFileJob, dbListAgedActiveFiles, dbListRetentionWorkspaces, dbPruneGuests, dbPruneKeyUses, dbReadEpistemicGraphService, dbRecordActivity, dbRecordOpsEvent, dbRegisterAnalyticsResult, dbUpdateFileVariantService, dbUpsertGraphProjectionService } from './db';
 import { writeAnalyticsSink } from './analytics-sink';
 import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from '../rag/embeddings';
 import { loadReaderConfigFromEnv } from '../rag/reader';
@@ -60,6 +60,8 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
         ? {
             loadVersion: (workspaceId, datasetVersionId) =>
               dbGetDatasetVersion(workspaceId, datasetVersionId, queryService),
+            loadSnapshot: (workspaceId, snapshotId) =>
+              dbGetDatasetSnapshotById(workspaceId, snapshotId, queryService),
             loadWorkspaceSpec: (workspaceId, slug, version) =>
               dbGetWorkspaceSpec(workspaceId, slug, version, queryService),
             writeSink: writeAnalyticsSink,

@@ -84,6 +84,12 @@ describe('Capability discovery', () => {
     expect(minimumRoleForCapability('rag.link')).toBe('operator');
     expect(minimumRoleForCapability('rag.links')).toBe('member');
     expect(minimumRoleForCapability('rag.unlink')).toBe('operator');
+    expect(byAction.get('analytics.snapshots.list')?.requiredScope).toBe('read');
+    expect(byAction.get('analytics.snapshots.list')?.method).toBe('GET');
+    expect(minimumRoleForCapability('analytics.snapshots.list')).toBe('member');
+    expect(byAction.get('analytics.datasets.compact')?.requiredScope).toBe('write');
+    expect(byAction.get('analytics.datasets.compact')?.method).toBe('POST');
+    expect(minimumRoleForCapability('analytics.datasets.compact')).toBe('operator');
 
     const program = capabilitiesForScopes(['read', 'write', 'files']);
     expect(program.some((c) => c.action === 'files.publish')).toBe(true);

@@ -19,7 +19,13 @@ import {
 } from './paths';
 import { analyticsEngineStatus, inspectParquetFile, prepareJobDirectory, removeJobDirectory } from './engine';
 import { schemaMatchesDeclared, validateDeclaredSchema } from './specs';
-import type { ColumnSpec, DatasetVersionRecord } from '../types/analytics';
+import { parseSnapshotExpectation, toSnapshotSummary } from './snapshots';
+import type {
+  AnalyticsSnapshotRecord,
+  AnalyticsSnapshotSummary,
+  ColumnSpec,
+  DatasetVersionRecord,
+} from '../types/analytics';
 
 export interface RegisterVersionInput {
   workspaceId: string;
@@ -31,7 +37,12 @@ export interface RegisterVersionInput {
   provenance: Record<string, unknown>;
   watermark: string | null;
   rowCount: number;
+  /** Byte size of the newly uploaded Parquet parts in this request. */
+  newBytes?: number;
   idempotencyKey: string | null;
+  /** Optional optimistic-concurrency guards evaluated inside the locked transaction. */
+  expectedSnapshotId?: string;
+  expectedSnapshotSeq?: number;
   buildObjectKeys: (version: number) => string[];
   writeObjects: (keys: string[]) => Promise<void>;
   /**
@@ -43,17 +54,18 @@ export interface RegisterVersionInput {
 }
 
 export type RegisterVersionResult =
-  | { status: 'created' | 'existing'; version: DatasetVersionRecord }
-  | { status: 'conflict' };
+  | { status: 'created' | 'existing'; version: DatasetVersionRecord; snapshot?: AnalyticsSnapshotRecord | null }
+  | { status: 'conflict' }
+  | { status: 'snapshot_conflict'; message?: string };
 
 export interface AnalyticsCatalogWriter {
   createVersion(input: RegisterVersionInput): Promise<RegisterVersionResult>;
   /** The newest version of a dataset, used as the base of an append. */
-  latestVersion(workspaceId: string, slug: string): Promise<DatasetVersionRecord | null>;
+  latestVersion?(workspaceId: string, slug: string): Promise<DatasetVersionRecord | null>;
 }
 
 export type RegisterOutcome =
-  | { ok: true; created: boolean; version: DatasetVersionRecord }
+  | { ok: true; created: boolean; version: DatasetVersionRecord; snapshot?: AnalyticsSnapshotSummary | null }
   | { ok: false; http: number; error: string; message: string };
 
 interface ParsedPart {
@@ -156,6 +168,9 @@ export async function registerDatasetVersion(
   const parsedParts = parseParts(body['parts']);
   if (typeof parsedParts === 'string') return bad(parsedParts);
 
+  const parsedExpectation = parseSnapshotExpectation(body);
+  if (!parsedExpectation.ok) return bad(parsedExpectation.message);
+
   // `append: true` extends the newest version with new partitions. The result is
   // still a new immutable version; the earlier parts are referenced, not copied.
   const appendRequested = body['append'];
@@ -164,14 +179,14 @@ export async function registerDatasetVersion(
   }
   let base: DatasetVersionRecord | null = null;
   if (appendRequested) {
-    base = await catalog.latestVersion(input.workspaceId, dataset);
+    base = catalog.latestVersion ? await catalog.latestVersion(input.workspaceId, dataset) : null;
     if (!base) {
       return { ok: false, http: 404, error: 'DATASET_NOT_FOUND', message: 'nothing to append to; register the dataset first' };
     }
     if (!schemaMatchesDeclared(base.schema, declared)) {
       return { ok: false, http: 400, error: 'SCHEMA_MISMATCH', message: 'an append must use the dataset\'s existing schema' };
     }
-    const existing = new Set(base.objectKeys.map(partitionOfKey));
+    const existing = new Set(base.objectKeys.map(partitionOfKey).filter(Boolean));
     for (const part of parsedParts) {
       if (existing.has(part.partition)) {
         return { ok: false, http: 409, error: 'PARTITION_EXISTS', message: `partition ${part.partition} is already in this dataset` };
@@ -258,6 +273,8 @@ export async function registerDatasetVersion(
       }
     };
 
+    const newBytes = parsedParts.reduce((sum, part) => sum + part.bytes.byteLength, 0);
+
     const result = await catalog.createVersion({
       workspaceId: input.workspaceId,
       createdBy: input.createdBy,
@@ -268,7 +285,9 @@ export async function registerDatasetVersion(
       provenance: provenance as Record<string, unknown>,
       watermark: typeof watermark === 'string' ? watermark : null,
       rowCount: base ? base.rowCount + rowCount : rowCount,
+      newBytes,
       idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : null,
+      ...parsedExpectation.expectation,
       buildObjectKeys,
       writeObjects,
       append: base
@@ -276,6 +295,14 @@ export async function registerDatasetVersion(
         : null,
     });
 
+    if (result.status === 'snapshot_conflict') {
+      return {
+        ok: false,
+        http: 409,
+        error: 'SNAPSHOT_CONFLICT',
+        message: result.message ?? 'expected snapshot does not match the current latest snapshot',
+      };
+    }
     if (result.status === 'conflict') {
       return {
         ok: false,
@@ -284,7 +311,12 @@ export async function registerDatasetVersion(
         message: 'a concurrent registration assigned the same version; retry',
       };
     }
-    return { ok: true, created: result.status === 'created', version: result.version };
+    return {
+      ok: true,
+      created: result.status === 'created',
+      version: result.version,
+      ...(result.snapshot ? { snapshot: toSnapshotSummary(result.snapshot) } : {}),
+    };
   } finally {
     removeJobDirectory(dir);
   }

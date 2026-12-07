@@ -186,6 +186,8 @@ export const ROUTE_TABLE: RouteSpec[] = [
   // Analytics
   { method: 'POST', path: '/api/workspaces/:ws/datasets', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/analytics.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/datasets', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/analytics.ts' },
+  { method: 'GET', path: '/api/workspaces/:ws/datasets/:id/snapshots', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/analytics.ts' },
+  { method: 'POST', path: '/api/workspaces/:ws/datasets/:id/compact', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/analytics.ts' },
   { method: 'POST', path: '/api/workspaces/:ws/analytics/specs', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/analytics.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/analytics/specs', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/analytics.ts' },
   { method: 'POST', path: '/api/workspaces/:ws/analytics/schedules', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/analytics.ts' },

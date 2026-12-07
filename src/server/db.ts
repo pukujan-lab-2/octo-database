@@ -3794,6 +3794,104 @@ export async function dbGetConfirmSecretHash(principalId: string): Promise<strin
   return rows[0]?.hash ?? null;
 }
 
+/**
+ * Replaces any unconsumed confirmation challenge for `(principalId, scope, workspaceId)`
+ * and inserts the newly issued SHA-256 `codeHash` in one atomic statement on the trusted
+ * service pool. Plaintext codes are never stored in Postgres.
+ */
+export async function dbIssueConfirmChallenge(
+  principalId: string,
+  scope: 'account' | 'members',
+  workspaceId: string | null,
+  codeHash: string,
+  expiresAt: Date
+): Promise<void> {
+  await queryService<{ id: string }>(
+    `WITH cleared AS (
+       DELETE FROM octo.confirm_challenges
+       WHERE principal_id = $1
+         AND scope = $2
+         AND workspace_id IS NOT DISTINCT FROM $3
+         AND consumed_at IS NULL
+     )
+     INSERT INTO octo.confirm_challenges (principal_id, workspace_id, scope, code_hash, expires_at)
+     VALUES ($1, $3, $2, $4, $5)
+     RETURNING id`,
+    [principalId, scope, workspaceId, codeHash, expiresAt.toISOString()]
+  );
+}
+
+/** Returns true when an unconsumed, unexpired challenge exists for the given scope. */
+export async function dbHasActiveConfirmChallenge(
+  principalId: string,
+  scope: 'account' | 'members',
+  workspaceId: string | null
+): Promise<boolean> {
+  const rows = await queryService<{ id: string }>(
+    `SELECT id
+     FROM octo.confirm_challenges
+     WHERE principal_id = $1
+       AND scope = $2
+       AND workspace_id IS NOT DISTINCT FROM $3
+       AND consumed_at IS NULL
+       AND expires_at > now()
+     LIMIT 1`,
+    [principalId, scope, workspaceId]
+  );
+  return rows.length > 0;
+}
+
+/**
+ * Atomically consumes a single-use confirmation challenge matching `(principalId, scope, workspaceId, codeHash)`.
+ * Because consumption is a single conditional UPDATE on `consumed_at IS NULL AND expires_at > now()`,
+ * two concurrent requests racing across replicas can never both redeem the same code.
+ */
+export async function dbConsumeConfirmChallenge(
+  principalId: string,
+  scope: 'account' | 'members',
+  workspaceId: string | null,
+  codeHash: string
+): Promise<boolean> {
+  const rows = await queryService<{ id: string }>(
+    `UPDATE octo.confirm_challenges
+     SET consumed_at = now()
+     WHERE principal_id = $1
+       AND scope = $2
+       AND workspace_id IS NOT DISTINCT FROM $3
+       AND code_hash = $4
+       AND consumed_at IS NULL
+       AND expires_at > now()
+     RETURNING id`,
+    [principalId, scope, workspaceId, codeHash]
+  );
+  return rows.length > 0;
+}
+
+/** Opens or extends the 15-minute account-wide confirmation window for `principalId`. */
+export async function dbOpenConfirmWindow(principalId: string, expiresAt: Date): Promise<void> {
+  await queryService(
+    `INSERT INTO octo.confirm_windows (principal_id, expires_at, updated_at)
+     VALUES ($1, $2, now())
+     ON CONFLICT (principal_id) DO UPDATE
+       SET expires_at = GREATEST(octo.confirm_windows.expires_at, EXCLUDED.expires_at),
+           updated_at = now()`,
+    [principalId, expiresAt.toISOString()]
+  );
+}
+
+/** Returns true when `principalId` currently has an unexpired account confirm window. */
+export async function dbIsInConfirmWindow(principalId: string): Promise<boolean> {
+  const rows = await queryService<{ principal_id: string }>(
+    `SELECT principal_id
+     FROM octo.confirm_windows
+     WHERE principal_id = $1
+       AND expires_at > now()
+     LIMIT 1`,
+    [principalId]
+  );
+  return rows.length > 0;
+}
+
 export interface MfaRecord {
   secretEncrypted: string;
   confirmedAt: string | null;

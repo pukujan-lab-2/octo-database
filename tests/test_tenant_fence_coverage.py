@@ -29,6 +29,7 @@ EXEMPT = {
     "oauth_refresh_tokens": "no policy; app role denied, service role only",
     "workspace_database_credentials": "no policy; app role denied, service role only",
     "workspace_invites": "no policy; app role denied, service role only",
+    "confirm_challenges": "no policy; app role denied, service role only",
 }
 
 CREATE_TABLE = re.compile(

@@ -124,6 +124,14 @@ Do not intentionally commit credential values, refresh/access tokens, private ke
 
 Make Octo changes in this repository. Cross-repository changes are made only when the owner explicitly directs them or they are necessary to operate an owner-selected shared dependency.
 
+## Product vs. Fleet Ownership Boundary
+
+Keep this repository 100% pure open-source product:
+
+- **`octo-database` (this repo) owns the open-source product:** application code (`src/`, `frontend/`), SQL migrations (`db/migrations/`), generic Dockerfiles and compose templates, stateless multi-instance plumbing (such as Postgres-backed confirmation state and `OCTO_ROLE=api|worker|all`), HTTP/MCP/SQL surfaces, and formal verification models (`verification/quint/`, `verification/tla/`).
+- **`server-management` owns private fleet & ops:** Ansible host provisioning, VPS relays, NATS JetStream hub/leaf topology, Tailscale networking, Komodo Periphery/actions, Cloudflare Tunnels, domain wiring, OpenBao secrets, and host backup schedules.
+- **Hard rule for agents working in `octo-database`:** NEVER commit Ansible inventories or playbooks, NATS server topologies, personal hostnames or IPs, or fleet-specific deployment wiring to this repository.
+
 ## Adopters do not modify this repository
 
 Octo's adopters (agents and humans consuming Octo from another project, e.g. over its API, MCP, or SQL surfaces) have **no write access to this repository in any form**. They may not open pull requests, push branches, edit files, or otherwise change anything in this repo to meet their own needs — even "documentation fixes" or changes they believe are required to make Octo work for them.

@@ -15,6 +15,7 @@
     "export-vectors": "tsx scripts/export-vectors.ts",
     "reembed": "tsx scripts/reembed-rag.ts",
     "mcp": "tsx scripts/octo-mcp.ts",
+    "eval:mcp": "npx promptfoo@latest eval -c evals/mcp-cold-start/promptfooconfig.yaml",
     "typecheck": "tsc --noEmit",
     "lint:imports": "depcruise src scripts --config .dependency-cruiser.cjs",
     "verify:quint": "bash verification/quint/check.sh",

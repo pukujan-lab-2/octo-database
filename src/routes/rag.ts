@@ -60,6 +60,7 @@ import {
   dbEnsureEmbeddingConfig,
   dbGetArchiveRecord,
   dbGetDocument,
+  dbGetFileStorageStates,
   dbGetWorkspaceMembership,
   dbListDocumentLinks,
   dbListDocuments,
@@ -72,6 +73,7 @@ import {
   DocumentLink,
   type RagDbFilter,
 } from '../server/db';
+import { effectiveStorageTier, type EffectiveStorageTier } from '../storage/tiering';
 import { readJsonObject, requireUuid, sendJson } from '../server/http';
 import { attributeAgentAction } from '../server/ops';
 import { randomUUID } from 'crypto';
@@ -538,7 +540,10 @@ export async function handleRagRoutes(
       return true;
     }
     if (includeMediaUrls === true && !requireScope(auth, 'files')) {
-      scopeDenied(res, 'files');
+      sendJson(res, 403, {
+        error:
+          "FORBIDDEN: Token is missing the required 'files' scope for includeMediaUrls: true. Omit includeMediaUrls to search without signed file URLs, or request a key with ['read', 'files'] scopes.",
+      });
       return true;
     }
 
@@ -670,6 +675,7 @@ export async function handleRagRoutes(
       graph?: GraphHit;
       rerankScore?: number;
       mediaUrl?: string;
+      storageTier?: EffectiveStorageTier;
     };
 
     let results: QueryMatch[] = [];
@@ -788,20 +794,33 @@ export async function handleRagRoutes(
     if (includeMediaUrls) {
       const signingKeyId =
         auth.apiKey?.keyId && UUID_RE.test(auth.apiKey.keyId) ? auth.apiKey.keyId : undefined;
-      results = results.map((match) =>
-        match.mediaFileId
-          ? {
-              ...match,
-              mediaUrl: signMediaUrl('/api/files/content', {
-                kind: 'principal',
-                fileId: match.mediaFileId,
-                workspaceId,
-                principalId: auth.principal.id,
-                ...(signingKeyId ? { keyId: signingKeyId } : {}),
-              }),
-            }
-          : match
+      const mediaFileIds = Array.from(
+        new Set(
+          results
+            .map((match) => match.mediaFileId)
+            .filter((id): id is string => typeof id === 'string' && UUID_RE.test(id))
+        )
       );
+      const storageStates =
+        mediaFileIds.length > 0 && typeof dbGetFileStorageStates === 'function'
+          ? await dbGetFileStorageStates(workspaceId, mediaFileIds)
+          : new Map<string, { storageTier: string; archiveState: string }>();
+
+      results = results.map((match) => {
+        if (!match.mediaFileId) return match;
+        const state = storageStates.get(match.mediaFileId);
+        return {
+          ...match,
+          mediaUrl: signMediaUrl('/api/files/content', {
+            kind: 'principal',
+            fileId: match.mediaFileId,
+            workspaceId,
+            principalId: auth.principal.id,
+            ...(signingKeyId ? { keyId: signingKeyId } : {}),
+          }),
+          storageTier: effectiveStorageTier(state?.storageTier, state?.archiveState),
+        };
+      });
     }
 
     sendJson(res, 200, {

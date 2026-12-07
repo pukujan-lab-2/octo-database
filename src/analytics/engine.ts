@@ -274,6 +274,92 @@ export function removeJobDirectory(dir: string): void {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+export type ParquetCompactResult =
+  | { ok: true; bytes: Buffer; rowCount: number }
+  | { ok: false; code: string; summary: string };
+
+/**
+ * Merges multiple Parquet part files into one Parquet+Zstd file via DuckDB.
+ * Reads strictly the supplied server-derived file paths and writes to `outFile`.
+ */
+export async function compactParquetFiles(input: {
+  files: string[];
+  outFile: string;
+  spillDir: string;
+  timeoutMs?: number;
+}): Promise<ParquetCompactResult> {
+  if (input.files.length === 0) {
+    return { ok: false, code: 'PARQUET_MISSING', summary: 'no Parquet files provided for compaction' };
+  }
+  const timeoutMs = input.timeoutMs ?? ANALYTICS_QUERY_TIMEOUT_MS;
+  fs.mkdirSync(input.spillDir, { recursive: true });
+
+  const { instance, connection } = await openInstance();
+  let timedOut = false;
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    await connection.run(`SET max_memory = ${sqlLiteral(ANALYTICS_MAX_MEMORY)}`);
+    await connection.run('SET threads = 2');
+    await connection.run(`SET temp_directory = ${sqlLiteral(input.spillDir)}`);
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        connection.interrupt();
+      } catch {
+        // ignore: the run's rejection carries the outcome
+      }
+    }, timeoutMs);
+
+    const list = input.files.map(sqlLiteral).join(', ');
+    await connection.run(
+      `COPY (SELECT * FROM read_parquet([${list}])) TO ${sqlLiteral(input.outFile)} (FORMAT PARQUET, COMPRESSION ZSTD)`
+    );
+
+    const counted = await (
+      await connection.run(
+        `SELECT count(*)::BIGINT AS n FROM read_parquet(${sqlLiteral(input.outFile)})`
+      )
+    ).getRowObjects();
+    const raw = counted[0]?.['n'];
+
+    return {
+      ok: true,
+      bytes: fs.readFileSync(input.outFile),
+      rowCount: Number(raw ?? 0),
+    };
+  } catch (error) {
+    const classified = classifyEngineError(error, timedOut);
+    return { ok: false, ...classified };
+  } finally {
+    if (timer) clearTimeout(timer);
+    closeQuietly(instance, connection);
+  }
+}
+
+/**
+ * Returns the distinct Parquet column compression codecs recorded in the file
+ * metadata (e.g. `['ZSTD']`). Useful for verifying compacted output compression.
+ */
+export async function inspectParquetCompression(bytes: Buffer): Promise<string[]> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'octo-analytics-meta-'));
+  const file = path.join(dir, 'inspect.parquet');
+  fs.writeFileSync(file, bytes);
+
+  const { instance, connection } = await openInstance();
+  try {
+    const rows = await (
+      await connection.run(
+        `SELECT DISTINCT compression FROM parquet_metadata(${sqlLiteral(file)}) ORDER BY compression`
+      )
+    ).getRowObjects();
+    return rows.map((row) => String(row['compression']));
+  } finally {
+    closeQuietly(instance, connection);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // Workspace-registered specs -------------------------------------------------------
 //
 // A workspace writes its own SELECT, so the fence cannot be the SQL text. It is

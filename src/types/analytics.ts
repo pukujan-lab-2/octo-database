@@ -114,3 +114,38 @@ export interface AnalyticsScheduleRecord {
   workspaceId: string;
   createdAt: string;
 }
+
+/** Operation that produced an immutable DuckLake analytics snapshot (Slice M9). */
+export type SnapshotOperation = 'register' | 'append' | 'compact';
+
+/** Full DuckLake snapshot record stored in `octo.analytics_snapshots`. */
+export interface AnalyticsSnapshotRecord {
+  id: string;
+  workspaceId: string;
+  datasetId: string;
+  dataset: string;
+  datasetVersionId: string;
+  version: number;
+  snapshotSeq: number;
+  parentSnapshotId: string | null;
+  operation: SnapshotOperation;
+  partKeys: string[];
+  rowCount: number;
+  fileCount: number;
+  totalBytes: number;
+  createdBy: string | null;
+  createdAt: string;
+}
+
+/** Public API summary of one DuckLake snapshot. */
+export interface AnalyticsSnapshotSummary {
+  id: string;
+  datasetVersionId: string;
+  snapshotSeq: number;
+  parentSnapshotId: string | null;
+  operation: SnapshotOperation;
+  rowCount: number;
+  fileCount: number;
+  totalBytes: number;
+  createdAt: string;
+}

@@ -21,13 +21,21 @@ export type {
   GraphProjectionRow,
 } from '../types/graph';
 import type { RegisterVersionInput, RegisterVersionResult } from '../analytics/registration';
+import {
+  checkSnapshotExpectation,
+  nextSnapshotSeq,
+  type CompactionCommitInput,
+  type CompactionCommitResult,
+} from '../analytics/snapshots';
 import type {
   AnalyticsResultRecord,
   AnalyticsScheduleRecord,
   AnalyticsSink,
+  AnalyticsSnapshotRecord,
   AnalyticsRunSummary,
   DatasetSummary,
   DatasetVersionRecord,
+  SnapshotOperation,
   SpecParam,
   WorkspaceSpecRecord,
 } from '../types/analytics';
@@ -567,6 +575,9 @@ export interface InsertedFileRecord {
   originalSha256: string | null;
   storedSha256: string | null;
   uploadStatus: 'pending' | 'ready' | 'failed';
+  storageTier: 'standard' | 'infrequent_access';
+  tieredAt: string | null;
+  lastAccessedAt: string | null;
   mimeType: string;
   storageKey: string;
 }
@@ -609,6 +620,9 @@ export async function dbInsertFile(
       original_sha256 AS "originalSha256",
       stored_sha256 AS "storedSha256",
       upload_status AS "uploadStatus",
+      storage_tier AS "storageTier",
+      tiered_at AS "tieredAt",
+      last_accessed_at AS "lastAccessedAt",
       mime_type AS "mimeType",
       storage_key AS "storageKey";
   `;
@@ -669,6 +683,9 @@ export async function dbCompleteFileUpload(
       original_sha256 AS "originalSha256",
       stored_sha256 AS "storedSha256",
       upload_status AS "uploadStatus",
+      storage_tier AS "storageTier",
+      tiered_at AS "tieredAt",
+      last_accessed_at AS "lastAccessedAt",
       mime_type AS "mimeType",
       storage_key AS "storageKey";
   `;
@@ -696,6 +713,9 @@ export async function dbListWorkspaceFiles(workspaceId: string): Promise<
     originalSha256: string | null;
     storedSha256: string | null;
     uploadStatus: 'pending' | 'ready' | 'failed';
+    storageTier: 'standard' | 'infrequent_access';
+    tieredAt: string | null;
+    lastAccessedAt: string | null;
     mimeType: string;
     storageKey: string;
     createdAt: string;
@@ -711,6 +731,9 @@ export async function dbListWorkspaceFiles(workspaceId: string): Promise<
            original_sha256 AS "originalSha256",
            stored_sha256 AS "storedSha256",
            upload_status AS "uploadStatus",
+           storage_tier AS "storageTier",
+           tiered_at AS "tieredAt",
+           last_accessed_at AS "lastAccessedAt",
            mime_type AS "mimeType",
            storage_key AS "storageKey", created_at AS "createdAt",
            archive_state AS "archiveState", published_at AS "publishedAt"
@@ -735,6 +758,9 @@ export async function dbGetFile(
   originalSha256: string | null;
   storedSha256: string | null;
   uploadStatus: 'pending' | 'ready' | 'failed';
+  storageTier: 'standard' | 'infrequent_access';
+  tieredAt: string | null;
+  lastAccessedAt: string | null;
   mimeType: string;
   archiveState: string;
   archiveLocator: string | null;
@@ -751,6 +777,9 @@ export async function dbGetFile(
            original_sha256 AS "originalSha256",
            stored_sha256 AS "storedSha256",
            upload_status AS "uploadStatus",
+           storage_tier AS "storageTier",
+           tiered_at AS "tieredAt",
+           last_accessed_at AS "lastAccessedAt",
            mime_type AS "mimeType", archive_state AS "archiveState",
            archive_locator AS "archiveLocator", archive_hash AS "archiveHash",
            published_at AS "publishedAt", public_key AS "publicKey",
@@ -770,6 +799,9 @@ export async function dbGetFile(
     originalSha256: string | null;
     storedSha256: string | null;
     uploadStatus: 'pending' | 'ready' | 'failed';
+    storageTier: 'standard' | 'infrequent_access';
+    tieredAt: string | null;
+    lastAccessedAt: string | null;
     mimeType: string;
     archiveState: string;
     archiveLocator: string | null;
@@ -779,6 +811,128 @@ export async function dbGetFile(
     metadata: Record<string, unknown>;
   }>(sql, [fileId, workspaceId]);
   return rows[0] ?? null;
+}
+
+/**
+ * Updates an active, ready R2 file's storage tier ('standard' | 'infrequent_access')
+ * and stamps `tiered_at = now()`, preserving `original_sha256`, `compression_algorithm`,
+ * and all other file metadata.
+ *
+ * Runs on the trusted service pool pinned strictly to `(id, workspace_id)` because
+ * `octo.files` RLS `FOR UPDATE` is limited to `owner | admin`, while `POST /api/files/:id/tier`
+ * authorizes `operator+` callers before calling this function (matching `dbMarkFilePublished`
+ * and `dbClearFilePublished`).
+ */
+export async function dbUpdateFileStorageTier(
+  workspaceId: string,
+  fileId: string,
+  targetTier: 'standard' | 'infrequent_access'
+): Promise<{
+  id: string;
+  name: string;
+  storageKey: string;
+  sizeBytes: number;
+  originalSizeBytes: number;
+  storedSizeBytes: number;
+  compressionAlgorithm: 'none' | 'zstd';
+  originalSha256: string | null;
+  storedSha256: string | null;
+  uploadStatus: 'pending' | 'ready' | 'failed';
+  storageTier: 'standard' | 'infrequent_access';
+  tieredAt: string | null;
+  lastAccessedAt: string | null;
+  mimeType: string;
+  archiveState: string;
+  publishedAt: string | null;
+  publicKey: string | null;
+} | null> {
+  const sql = `
+    UPDATE octo.files
+    SET
+      storage_tier = $3,
+      tiered_at = now(),
+      updated_at = now()
+    WHERE id = $1
+      AND workspace_id = $2
+      AND status = 'active'
+      AND upload_status = 'ready'
+      AND archive_state = 'active_r2'
+    RETURNING
+      id,
+      name,
+      storage_key AS "storageKey",
+      size_bytes::double precision AS "sizeBytes",
+      COALESCE(original_size_bytes, size_bytes)::double precision AS "originalSizeBytes",
+      COALESCE(stored_size_bytes, size_bytes)::double precision AS "storedSizeBytes",
+      compression_algorithm AS "compressionAlgorithm",
+      original_sha256 AS "originalSha256",
+      stored_sha256 AS "storedSha256",
+      upload_status AS "uploadStatus",
+      storage_tier AS "storageTier",
+      tiered_at AS "tieredAt",
+      last_accessed_at AS "lastAccessedAt",
+      mime_type AS "mimeType",
+      archive_state AS "archiveState",
+      published_at AS "publishedAt",
+      public_key AS "publicKey";
+  `;
+  const rows = await queryService<{
+    id: string;
+    name: string;
+    storageKey: string;
+    sizeBytes: number;
+    originalSizeBytes: number;
+    storedSizeBytes: number;
+    compressionAlgorithm: 'none' | 'zstd';
+    originalSha256: string | null;
+    storedSha256: string | null;
+    uploadStatus: 'pending' | 'ready' | 'failed';
+    storageTier: 'standard' | 'infrequent_access';
+    tieredAt: string | null;
+    lastAccessedAt: string | null;
+    mimeType: string;
+    archiveState: string;
+    publishedAt: string | null;
+    publicKey: string | null;
+  }>(sql, [fileId, workspaceId, targetTier]);
+  return rows[0] ?? null;
+}
+
+/**
+ * Stamps `last_accessed_at = now()` on an authorized file read via `/api/files/content`.
+ * Runs on the trusted service pool pinned explicitly to `(id, workspace_id)` because
+ * read-only workspace members and share tokens are authorized to read content but
+ * do not hold RLS UPDATE privileges on `octo.files`.
+ */
+export async function dbTouchFileAccessedAt(workspaceId: string, fileId: string): Promise<void> {
+  await queryService(
+    `UPDATE octo.files
+        SET last_accessed_at = now()
+      WHERE id = $1 AND workspace_id = $2 AND status = 'active'`,
+    [fileId, workspaceId]
+  );
+}
+
+/**
+ * Batch-reads live `storage_tier` and `archive_state` for a set of file IDs in one
+ * workspace (RLS-fenced). Used to annotate multimodal RAG hits when `includeMediaUrls: true`.
+ */
+export async function dbGetFileStorageStates(
+  workspaceId: string,
+  fileIds: string[]
+): Promise<Map<string, { storageTier: string; archiveState: string }>> {
+  const result = new Map<string, { storageTier: string; archiveState: string }>();
+  if (fileIds.length === 0) return result;
+  const rows = await query<{ id: string; storageTier: string; archiveState: string }>(
+    `SELECT id, storage_tier AS "storageTier", archive_state AS "archiveState"
+       FROM octo.files
+      WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND status != 'deleted'`,
+    [workspaceId, fileIds]
+  );
+  for (const row of rows) {
+    result.set(row.id, { storageTier: row.storageTier, archiveState: row.archiveState });
+  }
+  return result;
 }
 
 /**
@@ -821,6 +975,218 @@ export async function dbGetArchiveRecord(
     archiveHash: string | null;
   }>(sql, [fileId, workspaceId]);
   return rows[0] ?? null;
+}
+
+export interface FileVariantRecord {
+  id: string;
+  fileId: string;
+  workspaceId: string;
+  variantKey: string;
+  mimeType: string;
+  storageKey: string;
+  sizeBytes: number;
+  sha256: string | null;
+  width: number | null;
+  height: number | null;
+  durationMs: number | null;
+  status: 'pending' | 'ready' | 'failed' | 'skipped';
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export async function dbUpsertPendingFileVariant(
+  workspaceId: string,
+  fileId: string,
+  variantKey: string,
+  mimeType: string,
+  storageKey: string
+): Promise<FileVariantRecord> {
+  const sql = `
+    INSERT INTO octo.file_variants (
+      file_id, workspace_id, variant_key, mime_type, storage_key,
+      size_bytes, sha256, width, height, duration_ms, status, error, updated_at
+    )
+    VALUES ($1, $2, $3, $4, $5, 0, NULL, NULL, NULL, NULL, 'pending', NULL, now())
+    ON CONFLICT (file_id, variant_key)
+    DO UPDATE SET
+      mime_type = EXCLUDED.mime_type,
+      storage_key = EXCLUDED.storage_key,
+      status = 'pending',
+      error = NULL,
+      updated_at = now()
+    RETURNING
+      id,
+      file_id AS "fileId",
+      workspace_id AS "workspaceId",
+      variant_key AS "variantKey",
+      mime_type AS "mimeType",
+      storage_key AS "storageKey",
+      size_bytes::double precision AS "sizeBytes",
+      sha256,
+      width,
+      height,
+      duration_ms AS "durationMs",
+      status,
+      error,
+      created_at AS "createdAt",
+      updated_at AS "updatedAt";
+  `;
+  const rows = await query<FileVariantRecord>(sql, [
+    fileId,
+    workspaceId,
+    variantKey,
+    mimeType,
+    storageKey,
+  ]);
+  return rows[0]!;
+}
+
+export async function dbListFileVariants(
+  workspaceId: string,
+  fileId: string
+): Promise<FileVariantRecord[]> {
+  const sql = `
+    SELECT
+      id,
+      file_id AS "fileId",
+      workspace_id AS "workspaceId",
+      variant_key AS "variantKey",
+      mime_type AS "mimeType",
+      storage_key AS "storageKey",
+      size_bytes::double precision AS "sizeBytes",
+      sha256,
+      width,
+      height,
+      duration_ms AS "durationMs",
+      status,
+      error,
+      created_at AS "createdAt",
+      updated_at AS "updatedAt"
+    FROM octo.file_variants
+    WHERE workspace_id = $1 AND file_id = $2
+    ORDER BY variant_key ASC;
+  `;
+  return query<FileVariantRecord>(sql, [workspaceId, fileId]);
+}
+
+export async function dbGetReadyFileVariant(
+  workspaceId: string,
+  fileId: string,
+  variantKey: string
+): Promise<FileVariantRecord | null> {
+  const sql = `
+    SELECT
+      id,
+      file_id AS "fileId",
+      workspace_id AS "workspaceId",
+      variant_key AS "variantKey",
+      mime_type AS "mimeType",
+      storage_key AS "storageKey",
+      size_bytes::double precision AS "sizeBytes",
+      sha256,
+      width,
+      height,
+      duration_ms AS "durationMs",
+      status,
+      error,
+      created_at AS "createdAt",
+      updated_at AS "updatedAt"
+    FROM octo.file_variants
+    WHERE workspace_id = $1 AND file_id = $2 AND variant_key = $3 AND status = 'ready'
+    LIMIT 1;
+  `;
+  const rows = await query<FileVariantRecord>(sql, [workspaceId, fileId, variantKey]);
+  return rows[0] ?? null;
+}
+
+export async function dbGetFileForTranscodeService(
+  workspaceId: string,
+  fileId: string
+): Promise<{
+  id: string;
+  name: string;
+  mimeType: string;
+  storageKey: string;
+  originalSizeBytes: number;
+  compressionAlgorithm: 'none' | 'zstd';
+  archiveState: string;
+  uploadStatus: string;
+} | null> {
+  const sql = `
+    SELECT
+      id,
+      name,
+      mime_type AS "mimeType",
+      storage_key AS "storageKey",
+      COALESCE(original_size_bytes, size_bytes)::double precision AS "originalSizeBytes",
+      compression_algorithm AS "compressionAlgorithm",
+      archive_state AS "archiveState",
+      upload_status AS "uploadStatus"
+    FROM octo.files
+    WHERE id = $1 AND workspace_id = $2 AND status = 'active' AND upload_status = 'ready'
+    LIMIT 1;
+  `;
+  const rows = await queryService<{
+    id: string;
+    name: string;
+    mimeType: string;
+    storageKey: string;
+    originalSizeBytes: number;
+    compressionAlgorithm: 'none' | 'zstd';
+    archiveState: string;
+    uploadStatus: string;
+  }>(sql, [fileId, workspaceId]);
+  return rows[0] ?? null;
+}
+
+export async function dbUpdateFileVariantService(input: {
+  fileId: string;
+  workspaceId: string;
+  variantKey: string;
+  mimeType: string;
+  storageKey: string;
+  sizeBytes: number;
+  sha256: string | null;
+  width?: number | null;
+  height?: number | null;
+  durationMs?: number | null;
+  status: 'ready' | 'failed' | 'skipped';
+  error?: string | null;
+}): Promise<void> {
+  const sql = `
+    INSERT INTO octo.file_variants (
+      file_id, workspace_id, variant_key, mime_type, storage_key,
+      size_bytes, sha256, width, height, duration_ms, status, error, updated_at
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
+    ON CONFLICT (file_id, variant_key)
+    DO UPDATE SET
+      mime_type = EXCLUDED.mime_type,
+      storage_key = EXCLUDED.storage_key,
+      size_bytes = EXCLUDED.size_bytes,
+      sha256 = EXCLUDED.sha256,
+      width = EXCLUDED.width,
+      height = EXCLUDED.height,
+      duration_ms = EXCLUDED.duration_ms,
+      status = EXCLUDED.status,
+      error = EXCLUDED.error,
+      updated_at = now();
+  `;
+  await queryService(sql, [
+    input.fileId,
+    input.workspaceId,
+    input.variantKey,
+    input.mimeType,
+    input.storageKey,
+    input.sizeBytes,
+    input.sha256,
+    input.width ?? null,
+    input.height ?? null,
+    input.durationMs ?? null,
+    input.status,
+    input.error ?? null,
+  ]);
 }
 
 /** Persists a lifecycle transition. Only the supplied columns are written. */
@@ -3428,6 +3794,104 @@ export async function dbGetConfirmSecretHash(principalId: string): Promise<strin
   return rows[0]?.hash ?? null;
 }
 
+/**
+ * Replaces any unconsumed confirmation challenge for `(principalId, scope, workspaceId)`
+ * and inserts the newly issued SHA-256 `codeHash` in one atomic statement on the trusted
+ * service pool. Plaintext codes are never stored in Postgres.
+ */
+export async function dbIssueConfirmChallenge(
+  principalId: string,
+  scope: 'account' | 'members',
+  workspaceId: string | null,
+  codeHash: string,
+  expiresAt: Date
+): Promise<void> {
+  await queryService<{ id: string }>(
+    `WITH cleared AS (
+       DELETE FROM octo.confirm_challenges
+       WHERE principal_id = $1
+         AND scope = $2
+         AND workspace_id IS NOT DISTINCT FROM $3
+         AND consumed_at IS NULL
+     )
+     INSERT INTO octo.confirm_challenges (principal_id, workspace_id, scope, code_hash, expires_at)
+     VALUES ($1, $3, $2, $4, $5)
+     RETURNING id`,
+    [principalId, scope, workspaceId, codeHash, expiresAt.toISOString()]
+  );
+}
+
+/** Returns true when an unconsumed, unexpired challenge exists for the given scope. */
+export async function dbHasActiveConfirmChallenge(
+  principalId: string,
+  scope: 'account' | 'members',
+  workspaceId: string | null
+): Promise<boolean> {
+  const rows = await queryService<{ id: string }>(
+    `SELECT id
+     FROM octo.confirm_challenges
+     WHERE principal_id = $1
+       AND scope = $2
+       AND workspace_id IS NOT DISTINCT FROM $3
+       AND consumed_at IS NULL
+       AND expires_at > now()
+     LIMIT 1`,
+    [principalId, scope, workspaceId]
+  );
+  return rows.length > 0;
+}
+
+/**
+ * Atomically consumes a single-use confirmation challenge matching `(principalId, scope, workspaceId, codeHash)`.
+ * Because consumption is a single conditional UPDATE on `consumed_at IS NULL AND expires_at > now()`,
+ * two concurrent requests racing across replicas can never both redeem the same code.
+ */
+export async function dbConsumeConfirmChallenge(
+  principalId: string,
+  scope: 'account' | 'members',
+  workspaceId: string | null,
+  codeHash: string
+): Promise<boolean> {
+  const rows = await queryService<{ id: string }>(
+    `UPDATE octo.confirm_challenges
+     SET consumed_at = now()
+     WHERE principal_id = $1
+       AND scope = $2
+       AND workspace_id IS NOT DISTINCT FROM $3
+       AND code_hash = $4
+       AND consumed_at IS NULL
+       AND expires_at > now()
+     RETURNING id`,
+    [principalId, scope, workspaceId, codeHash]
+  );
+  return rows.length > 0;
+}
+
+/** Opens or extends the 15-minute account-wide confirmation window for `principalId`. */
+export async function dbOpenConfirmWindow(principalId: string, expiresAt: Date): Promise<void> {
+  await queryService(
+    `INSERT INTO octo.confirm_windows (principal_id, expires_at, updated_at)
+     VALUES ($1, $2, now())
+     ON CONFLICT (principal_id) DO UPDATE
+       SET expires_at = GREATEST(octo.confirm_windows.expires_at, EXCLUDED.expires_at),
+           updated_at = now()`,
+    [principalId, expiresAt.toISOString()]
+  );
+}
+
+/** Returns true when `principalId` currently has an unexpired account confirm window. */
+export async function dbIsInConfirmWindow(principalId: string): Promise<boolean> {
+  const rows = await queryService<{ principal_id: string }>(
+    `SELECT principal_id
+     FROM octo.confirm_windows
+     WHERE principal_id = $1
+       AND expires_at > now()
+     LIMIT 1`,
+    [principalId]
+  );
+  return rows.length > 0;
+}
+
 export interface MfaRecord {
   secretEncrypted: string;
   confirmedAt: string | null;
@@ -4345,8 +4809,125 @@ const ANALYTICS_RESULT_COLUMNS = `
   created_at AS "createdAt"
 `;
 
+const ANALYTICS_SNAPSHOT_COLUMNS = `
+  s.id, s.workspace_id AS "workspaceId", s.dataset_id AS "datasetId", d.slug AS dataset,
+  s.dataset_version_id AS "datasetVersionId", v.version AS version,
+  s.snapshot_seq AS "snapshotSeq", s.parent_snapshot_id AS "parentSnapshotId",
+  s.operation, s.part_keys AS "partKeys",
+  s.row_count::double precision AS "rowCount", s.file_count AS "fileCount",
+  s.total_bytes::double precision AS "totalBytes",
+  s.created_by AS "createdBy", s.created_at AS "createdAt"
+`;
+
 function isoInstant(value: unknown): string {
   return value instanceof Date ? value.toISOString() : String(value);
+}
+
+function toAnalyticsSnapshotRecord(row: Record<string, unknown>): AnalyticsSnapshotRecord {
+  const rawKeys = row['partKeys'];
+  const partKeys = Array.isArray(rawKeys) ? rawKeys.map(String) : [];
+  return {
+    id: String(row['id']),
+    workspaceId: String(row['workspaceId']),
+    datasetId: String(row['datasetId']),
+    dataset: String(row['dataset']),
+    datasetVersionId: String(row['datasetVersionId']),
+    version: Number(row['version']),
+    snapshotSeq: Number(row['snapshotSeq']),
+    parentSnapshotId:
+      row['parentSnapshotId'] === null || row['parentSnapshotId'] === undefined
+        ? null
+        : String(row['parentSnapshotId']),
+    operation: String(row['operation']) as SnapshotOperation,
+    partKeys,
+    rowCount: Number(row['rowCount'] ?? 0),
+    fileCount: Number(row['fileCount'] ?? partKeys.length),
+    totalBytes: Number(row['totalBytes'] ?? 0),
+    createdBy:
+      row['createdBy'] === null || row['createdBy'] === undefined ? null : String(row['createdBy']),
+    createdAt: isoInstant(row['createdAt']),
+  };
+}
+
+/**
+ * Inside a transaction holding `FOR UPDATE` on `octo.datasets`, returns the
+ * dataset's latest snapshot row. If the dataset has legacy pre-M9
+ * `dataset_versions` rows with no snapshots yet, backfills them in ascending
+ * version order so snapshot_seq remains monotonic and historical versions
+ * stay queryable.
+ */
+async function loadOrBackfillLatestSnapshotTx(
+  tx: { query: (text: string, params?: unknown[]) => Promise<{ rows: unknown[] }> },
+  workspaceId: string,
+  datasetId: string
+): Promise<AnalyticsSnapshotRecord | null> {
+  const existing = (
+    await tx.query(
+      `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+       FROM octo.analytics_snapshots s
+       JOIN octo.datasets d ON d.id = s.dataset_id
+       JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+       WHERE s.workspace_id = $1 AND s.dataset_id = $2
+       ORDER BY s.snapshot_seq DESC
+       LIMIT 1`,
+      [workspaceId, datasetId]
+    )
+  ).rows[0] as Record<string, unknown> | undefined;
+  if (existing) return toAnalyticsSnapshotRecord(existing);
+
+  const legacyVersions = (
+    await tx.query(
+      `SELECT id, version, object_keys AS "objectKeys",
+              row_count::double precision AS "rowCount",
+              created_by AS "createdBy", created_at AS "createdAt"
+       FROM octo.dataset_versions
+       WHERE workspace_id = $1 AND dataset_id = $2
+       ORDER BY version ASC`,
+      [workspaceId, datasetId]
+    )
+  ).rows as Array<Record<string, unknown>>;
+  if (legacyVersions.length === 0) return null;
+
+  let parentId: string | null = null;
+  let lastSnapshotId: string | null = null;
+  for (let index = 0; index < legacyVersions.length; index += 1) {
+    const v = legacyVersions[index]!;
+    const keys = Array.isArray(v['objectKeys']) ? (v['objectKeys'] as unknown[]).map(String) : [];
+    const inserted = await tx.query(
+      `INSERT INTO octo.analytics_snapshots
+         (workspace_id, dataset_id, dataset_version_id, snapshot_seq, parent_snapshot_id,
+          operation, part_keys, row_count, file_count, total_bytes, created_by, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, 0, $10, $11)
+       RETURNING id`,
+      [
+        workspaceId,
+        datasetId,
+        String(v['id']),
+        index + 1,
+        parentId,
+        index === 0 ? 'register' : 'append',
+        JSON.stringify(keys),
+        Number(v['rowCount'] ?? 0),
+        keys.length,
+        v['createdBy'] ?? null,
+        v['createdAt'],
+      ]
+    );
+    lastSnapshotId = String((inserted.rows[0] as { id: string }).id);
+    parentId = lastSnapshotId;
+  }
+
+  const latest = (
+    await tx.query(
+      `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+       FROM octo.analytics_snapshots s
+       JOIN octo.datasets d ON d.id = s.dataset_id
+       JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+       WHERE s.id = $1`,
+      [lastSnapshotId]
+    )
+  ).rows[0] as Record<string, unknown> | undefined;
+  return latest ? toAnalyticsSnapshotRecord(latest) : null;
 }
 
 function toDatasetVersionRecord(row: Record<string, unknown>): DatasetVersionRecord {
@@ -4398,6 +4979,17 @@ export async function dbRegisterDatasetVersion(
       ).rows[0] as { id: string } | undefined;
 
       if (!dataset) {
+        // Enforce optimistic-concurrency expectation before inserting a new
+        // octo.datasets row so a stale expectedSnapshotId/Seq never leaves an
+        // empty dataset row behind.
+        const preCheck = checkSnapshotExpectation(null, {
+          expectedSnapshotId: input.expectedSnapshotId,
+          expectedSnapshotSeq: input.expectedSnapshotSeq,
+        });
+        if (!preCheck.ok) {
+          return { status: 'snapshot_conflict' as const, message: preCheck.reason };
+        }
+
         const inserted = await tx.query(
           `INSERT INTO octo.datasets (workspace_id, slug, name, created_by)
            VALUES ($1, $2, $3, $4)
@@ -4426,11 +5018,34 @@ export async function dbRegisterDatasetVersion(
           [dataset.id, input.idempotencyKey]
         );
         if (existing.rows[0]) {
+          const existingVersion = toDatasetVersionRecord(existing.rows[0] as Record<string, unknown>);
+          const existingSnap = (
+            await tx.query(
+              `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+               FROM octo.analytics_snapshots s
+               JOIN octo.datasets d ON d.id = s.dataset_id
+               JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+               WHERE s.workspace_id = $1 AND s.dataset_version_id = $2
+               ORDER BY s.snapshot_seq ASC
+               LIMIT 1`,
+              [input.workspaceId, existingVersion.id]
+            )
+          ).rows[0] as Record<string, unknown> | undefined;
           return {
             status: 'existing' as const,
-            version: toDatasetVersionRecord(existing.rows[0] as Record<string, unknown>),
+            version: existingVersion,
+            snapshot: existingSnap ? toAnalyticsSnapshotRecord(existingSnap) : null,
           };
         }
+      }
+
+      const latestSnapshot = await loadOrBackfillLatestSnapshotTx(tx, input.workspaceId, dataset.id);
+      const expectation = checkSnapshotExpectation(latestSnapshot, {
+        expectedSnapshotId: input.expectedSnapshotId,
+        expectedSnapshotSeq: input.expectedSnapshotSeq,
+      });
+      if (!expectation.ok) {
+        return { status: 'snapshot_conflict' as const, message: expectation.reason };
       }
 
       const next = (
@@ -4447,7 +5062,12 @@ export async function dbRegisterDatasetVersion(
 
       const newKeys = input.buildObjectKeys(version);
       await input.writeObjects(newKeys);
-      const objectKeys = input.append ? [...input.append.carryKeys, ...newKeys] : newKeys;
+      const carryKeys = input.append
+        ? (latestSnapshot ? latestSnapshot.partKeys : input.append.carryKeys)
+        : [];
+      const objectKeys = input.append ? [...carryKeys, ...newKeys] : newKeys;
+      const totalBytes =
+        (input.append ? (latestSnapshot?.totalBytes ?? 0) : 0) + (input.newBytes ?? 0);
 
       const inserted = await tx.query(
         `INSERT INTO octo.dataset_versions
@@ -4469,6 +5089,30 @@ export async function dbRegisterDatasetVersion(
           input.createdBy,
         ]
       );
+      const datasetVersionId = String((inserted.rows[0] as { id: string }).id);
+
+      const snapshotSeq = nextSnapshotSeq(latestSnapshot);
+      const insertedSnap = await tx.query(
+        `INSERT INTO octo.analytics_snapshots
+           (workspace_id, dataset_id, dataset_version_id, snapshot_seq, parent_snapshot_id,
+            operation, part_keys, row_count, file_count, total_bytes, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
+         RETURNING id`,
+        [
+          input.workspaceId,
+          dataset.id,
+          datasetVersionId,
+          snapshotSeq,
+          latestSnapshot?.id ?? null,
+          input.append ? 'append' : 'register',
+          JSON.stringify(objectKeys),
+          input.rowCount,
+          objectKeys.length,
+          totalBytes,
+          input.createdBy,
+        ]
+      );
+      const snapshotId = String((insertedSnap.rows[0] as { id: string }).id);
 
       const row = (
         await tx.query(
@@ -4476,11 +5120,26 @@ export async function dbRegisterDatasetVersion(
            FROM octo.dataset_versions v
            JOIN octo.datasets d ON d.id = v.dataset_id
            WHERE v.id = $1`,
-          [(inserted.rows[0] as { id: string }).id]
+          [datasetVersionId]
         )
       ).rows[0] as Record<string, unknown>;
 
-      return { status: 'created' as const, version: toDatasetVersionRecord(row) };
+      const snapRow = (
+        await tx.query(
+          `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+           FROM octo.analytics_snapshots s
+           JOIN octo.datasets d ON d.id = s.dataset_id
+           JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+           WHERE s.id = $1`,
+          [snapshotId]
+        )
+      ).rows[0] as Record<string, unknown>;
+
+      return {
+        status: 'created' as const,
+        version: toDatasetVersionRecord(row),
+        snapshot: toAnalyticsSnapshotRecord(snapRow),
+      };
     });
   } catch (error) {
     if ((error as { code?: string }).code === '23505') return { status: 'conflict' };
@@ -4519,6 +5178,240 @@ export async function dbGetLatestDatasetVersion(
     [workspaceId, datasetSlug]
   );
   return rows[0] ? toDatasetVersionRecord(rows[0]) : null;
+}
+
+/**
+ * Lists snapshots for a workspace's dataset in ascending or descending
+ * `snapshot_seq` order. Returns `null` if the dataset slug does not exist in
+ * the workspace; gracefully synthesizes entries for legacy pre-M9 datasets.
+ */
+export async function dbListDatasetSnapshots(
+  workspaceId: string,
+  datasetSlug: string,
+  order: 'asc' | 'desc' = 'asc',
+  run: typeof query = query
+): Promise<AnalyticsSnapshotRecord[] | null> {
+  const dsRows = await run<{ id: string }>(
+    `SELECT id FROM octo.datasets WHERE workspace_id = $1 AND slug = $2`,
+    [workspaceId, datasetSlug]
+  );
+  const dataset = dsRows[0];
+  if (!dataset) return null;
+
+  const direction = order === 'desc' ? 'DESC' : 'ASC';
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+     FROM octo.analytics_snapshots s
+     JOIN octo.datasets d ON d.id = s.dataset_id
+     JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+     WHERE s.workspace_id = $1 AND s.dataset_id = $2
+     ORDER BY s.snapshot_seq ${direction}`,
+    [workspaceId, dataset.id]
+  );
+  if (rows.length > 0) return rows.map(toAnalyticsSnapshotRecord);
+
+  // Legacy pre-M9 fallback: synthesize snapshot views from immutable versions.
+  const versions = await run<Record<string, unknown>>(
+    `SELECT v.id, v.workspace_id AS "workspaceId", v.dataset_id AS "datasetId",
+            d.slug AS dataset, v.version, v.object_keys AS "objectKeys",
+            v.row_count::double precision AS "rowCount",
+            v.created_by AS "createdBy", v.created_at AS "createdAt"
+     FROM octo.dataset_versions v
+     JOIN octo.datasets d ON d.id = v.dataset_id
+     WHERE v.workspace_id = $1 AND v.dataset_id = $2
+     ORDER BY v.version ASC`,
+    [workspaceId, dataset.id]
+  );
+  const synthesized: AnalyticsSnapshotRecord[] = versions.map((v, index) => {
+    const keys = Array.isArray(v['objectKeys']) ? (v['objectKeys'] as unknown[]).map(String) : [];
+    return {
+      id: String(v['id']),
+      workspaceId: String(v['workspaceId']),
+      datasetId: String(v['datasetId']),
+      dataset: String(v['dataset']),
+      datasetVersionId: String(v['id']),
+      version: Number(v['version']),
+      snapshotSeq: index + 1,
+      parentSnapshotId: index === 0 ? null : String(versions[index - 1]!['id']),
+      operation: index === 0 ? 'register' : 'append',
+      partKeys: keys,
+      rowCount: Number(v['rowCount'] ?? 0),
+      fileCount: keys.length,
+      totalBytes: 0,
+      createdBy: v['createdBy'] ? String(v['createdBy']) : null,
+      createdAt: isoInstant(v['createdAt']),
+    };
+  });
+  return order === 'desc' ? synthesized.reverse() : synthesized;
+}
+
+export async function dbGetDatasetSnapshotById(
+  workspaceId: string,
+  snapshotId: string,
+  run: typeof query = query
+): Promise<AnalyticsSnapshotRecord | null> {
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+     FROM octo.analytics_snapshots s
+     JOIN octo.datasets d ON d.id = s.dataset_id
+     JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+     WHERE s.workspace_id = $1 AND s.id = $2`,
+    [workspaceId, snapshotId]
+  );
+  return rows[0] ? toAnalyticsSnapshotRecord(rows[0]) : null;
+}
+
+export async function dbGetDatasetSnapshotBySeq(
+  workspaceId: string,
+  datasetSlug: string,
+  snapshotSeq: number,
+  run: typeof query = query
+): Promise<AnalyticsSnapshotRecord | null> {
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+     FROM octo.analytics_snapshots s
+     JOIN octo.datasets d ON d.id = s.dataset_id
+     JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+     WHERE s.workspace_id = $1 AND d.slug = $2 AND s.snapshot_seq = $3`,
+    [workspaceId, datasetSlug, snapshotSeq]
+  );
+  return rows[0] ? toAnalyticsSnapshotRecord(rows[0]) : null;
+}
+
+export async function dbGetLatestDatasetSnapshot(
+  workspaceId: string,
+  datasetSlug: string,
+  run: typeof query = query
+): Promise<AnalyticsSnapshotRecord | null> {
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+     FROM octo.analytics_snapshots s
+     JOIN octo.datasets d ON d.id = s.dataset_id
+     JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+     WHERE s.workspace_id = $1 AND d.slug = $2
+     ORDER BY s.snapshot_seq DESC
+     LIMIT 1`,
+    [workspaceId, datasetSlug]
+  );
+  return rows[0] ? toAnalyticsSnapshotRecord(rows[0]) : null;
+}
+
+export async function dbGetLatestSnapshotForVersion(
+  workspaceId: string,
+  datasetVersionId: string,
+  run: typeof query = query
+): Promise<AnalyticsSnapshotRecord | null> {
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+     FROM octo.analytics_snapshots s
+     JOIN octo.datasets d ON d.id = s.dataset_id
+     JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+     WHERE s.workspace_id = $1 AND s.dataset_version_id = $2
+     ORDER BY s.snapshot_seq DESC
+     LIMIT 1`,
+    [workspaceId, datasetVersionId]
+  );
+  return rows[0] ? toAnalyticsSnapshotRecord(rows[0]) : null;
+}
+
+/**
+ * Loads the latest snapshot for a dataset, backfilling legacy pre-M9 versions
+ * inside a locked transaction if no snapshot rows exist yet.
+ */
+export async function dbGetOrBackfillLatestSnapshot(
+  workspaceId: string,
+  datasetSlug: string
+): Promise<AnalyticsSnapshotRecord | null> {
+  const existing = await dbGetLatestDatasetSnapshot(workspaceId, datasetSlug);
+  if (existing) return existing;
+
+  return withTransaction(async (tx) => {
+    const dataset = (
+      await tx.query(
+        'SELECT id FROM octo.datasets WHERE workspace_id = $1 AND slug = $2 FOR UPDATE',
+        [workspaceId, datasetSlug]
+      )
+    ).rows[0] as { id: string } | undefined;
+    if (!dataset) return null;
+    return loadOrBackfillLatestSnapshotTx(tx, workspaceId, dataset.id);
+  });
+}
+
+/**
+ * Atomically commits a compaction snapshot under `SELECT ... FOR UPDATE` on the
+ * owning dataset row. Rejects with `{ status: 'conflict' }` if another writer
+ * committed a snapshot while compaction was running.
+ */
+export async function dbCommitCompactionSnapshot(
+  input: CompactionCommitInput
+): Promise<CompactionCommitResult> {
+  try {
+    return await withTransaction(async (tx) => {
+      const dataset = (
+        await tx.query(
+          'SELECT id FROM octo.datasets WHERE id = $1 AND workspace_id = $2 FOR UPDATE',
+          [input.datasetId, input.workspaceId]
+        )
+      ).rows[0] as { id: string } | undefined;
+      if (!dataset) return { status: 'conflict' as const };
+
+      const current = (
+        await tx.query(
+          `SELECT id, snapshot_seq AS "snapshotSeq"
+           FROM octo.analytics_snapshots
+           WHERE workspace_id = $1 AND dataset_id = $2
+           ORDER BY snapshot_seq DESC
+           LIMIT 1`,
+          [input.workspaceId, input.datasetId]
+        )
+      ).rows[0] as { id: string; snapshotSeq: number } | undefined;
+
+      if (
+        !current ||
+        current.id !== input.expectedParentSnapshotId ||
+        Number(current.snapshotSeq) !== input.expectedParentSnapshotSeq
+      ) {
+        return { status: 'conflict' as const };
+      }
+
+      const nextSeq = Number(current.snapshotSeq) + 1;
+      const inserted = await tx.query(
+        `INSERT INTO octo.analytics_snapshots
+           (workspace_id, dataset_id, dataset_version_id, snapshot_seq, parent_snapshot_id,
+            operation, part_keys, row_count, file_count, total_bytes, created_by)
+         VALUES ($1, $2, $3, $4, $5, 'compact', $6::jsonb, $7, 1, $8, $9)
+         RETURNING id`,
+        [
+          input.workspaceId,
+          input.datasetId,
+          input.datasetVersionId,
+          nextSeq,
+          current.id,
+          JSON.stringify([input.partKey]),
+          input.rowCount,
+          input.totalBytes,
+          input.createdBy,
+        ]
+      );
+      const snapshotId = String((inserted.rows[0] as { id: string }).id);
+
+      const snapRow = (
+        await tx.query(
+          `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+           FROM octo.analytics_snapshots s
+           JOIN octo.datasets d ON d.id = s.dataset_id
+           JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+           WHERE s.id = $1`,
+          [snapshotId]
+        )
+      ).rows[0] as Record<string, unknown>;
+
+      return { status: 'created' as const, snapshot: toAnalyticsSnapshotRecord(snapRow) };
+    });
+  } catch (error) {
+    if ((error as { code?: string }).code === '23505') return { status: 'conflict' };
+    throw error;
+  }
 }
 
 const WORKSPACE_SPEC_COLUMNS = 'id, slug, version, sql, params, created_at AS "createdAt"';
@@ -4726,8 +5619,8 @@ export async function dbListDatasets(workspaceId: string): Promise<DatasetSummar
     `SELECT d.id AS "datasetId", d.slug AS dataset, d.name,
             v.id AS "latestVersionId", v.version AS "latestVersion",
             (SELECT count(*) FROM octo.dataset_versions x WHERE x.dataset_id = d.id)::int AS "versionCount",
-            v.row_count::double precision AS "rowCount",
-            cardinality(v.object_keys) AS "partCount",
+            COALESCE(s.row_count, v.row_count)::double precision AS "rowCount",
+            COALESCE(s.file_count, cardinality(v.object_keys)) AS "partCount",
             v.watermark,
             v.created_at AS "createdAt"
      FROM octo.datasets d
@@ -4737,6 +5630,12 @@ export async function dbListDatasets(workspaceId: string): Promise<DatasetSummar
        ORDER BY v.version DESC
        LIMIT 1
      ) v ON true
+     LEFT JOIN LATERAL (
+       SELECT row_count, file_count FROM octo.analytics_snapshots s
+       WHERE s.dataset_id = d.id
+       ORDER BY s.snapshot_seq DESC
+       LIMIT 1
+     ) s ON true
      WHERE d.workspace_id = $1
      ORDER BY d.slug`,
     [workspaceId]

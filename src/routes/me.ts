@@ -6,10 +6,9 @@
  */
 
 import { hashApiKeySecret } from '../api/keys';
-import { issueConfirmChallenge } from '../auth/confirm-challenge';
 import { decryptSecret, encryptSecret, generateRecoveryCodes, generateTotpSecret, hashRecoveryCode, totpProvisioningUri, verifyTotpCode } from '../lib/mfa';
 import { authenticateRequest, effectiveWorkspaceRole } from '../server/auth-context';
-import { verifyMfaCode } from '../server/confirm';
+import { issueAccountConfirmChallenge, verifyMfaCode } from '../server/confirm';
 import { dbClearMfa, dbConfirmMfa, dbGetConfirmSecretHash, dbGetMfa, dbGetWorkspaceMembership, dbSetConfirmSecret, dbSetMfaPending, dbSetMfaRecoveryCodes } from '../server/db';
 import { readJsonObject, sendJson } from '../server/http';
 import { IncomingMessage, ServerResponse } from 'http';
@@ -105,7 +104,7 @@ export async function handleMeRoutes(
       });
       return true;
     }
-    sendJson(res, 200, issueConfirmChallenge(auth.principal.id));
+    sendJson(res, 200, await issueAccountConfirmChallenge(auth.principal.id));
     return true;
   }
 

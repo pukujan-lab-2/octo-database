@@ -140,6 +140,9 @@ export const ROUTE_TABLE: RouteSpec[] = [
   { method: 'DELETE', path: '/api/files/:id', tenancy: 'workspace', scope: 'delete', ws: 'query', source: 'src/routes/files.ts' },
   { method: 'POST', path: '/api/files/:id/archive', tenancy: 'workspace', scope: 'delete', ws: 'query', source: 'src/routes/files.ts' },
   { method: 'POST', path: '/api/files/:id/restore', tenancy: 'workspace', scope: 'write', ws: 'query', source: 'src/routes/files.ts' },
+  { method: 'GET', path: '/api/files/:id/variants', tenancy: 'workspace', scope: 'read', ws: 'query', source: 'src/routes/files.ts' },
+  { method: 'POST', path: '/api/files/:id/transcode', tenancy: 'workspace', scope: 'write', ws: 'body', body: { profile: 'web_1080p' }, source: 'src/routes/files.ts' },
+  { method: 'POST', path: '/api/files/:id/tier', tenancy: 'workspace', scope: 'write', ws: 'body', body: { targetTier: 'infrequent_access' }, source: 'src/routes/files.ts' },
   { method: 'GET', path: '/api/gallery', tenancy: 'workspace', scope: 'files', ws: 'query', source: 'src/routes/gallery.ts' },
 
   // Shares
@@ -183,6 +186,8 @@ export const ROUTE_TABLE: RouteSpec[] = [
   // Analytics
   { method: 'POST', path: '/api/workspaces/:ws/datasets', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/analytics.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/datasets', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/analytics.ts' },
+  { method: 'GET', path: '/api/workspaces/:ws/datasets/:id/snapshots', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/analytics.ts' },
+  { method: 'POST', path: '/api/workspaces/:ws/datasets/:id/compact', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/analytics.ts' },
   { method: 'POST', path: '/api/workspaces/:ws/analytics/specs', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/analytics.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/analytics/specs', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/analytics.ts' },
   { method: 'POST', path: '/api/workspaces/:ws/analytics/schedules', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/analytics.ts' },

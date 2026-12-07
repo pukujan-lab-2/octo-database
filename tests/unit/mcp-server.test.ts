@@ -164,6 +164,19 @@ describe('Octo MCP adapter', () => {
     expect(textOf(result)).toBe('"Ynl0ZXM="');
   });
 
+  it('forwards optional variant on download_file to the content route', async () => {
+    const calls: string[] = [];
+    const client = await connect(apiWith(200, 'bytes', calls));
+
+    const result = await client.callTool({
+      name: 'download_file',
+      arguments: { workspaceId: 'w1', fileId: 'f1', variant: 'web_1080p' },
+    });
+
+    expect(calls).toEqual(['http://octo.test/api/files/content?workspaceId=w1&fileId=f1&variant=web_1080p']);
+    expect(result.isError).toBeFalsy();
+  });
+
   it('deletes a file through the file route', async () => {
     const calls: string[] = [];
     const client = await connect(apiWith(200, '{"success":true,"fileId":"f1"}', calls));
@@ -611,6 +624,34 @@ describe('Octo MCP analytics tools', () => {
       'POST http://octo.test/api/workspaces/ws-1/analytics/queries',
     ]);
     expect(calls[2]!.body).toEqual({ dataset: 'log', querySpec: 'ws:err@1', params: { since: '2026-01-01' } });
+  });
+
+  it('forwards optional DuckLake snapshotId and snapshotSeq on query_dataset', async () => {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    const fetchImpl = (async (url: unknown, init?: { method?: string; body?: string }) => {
+      calls.push({ url: String(url), method: init?.method ?? 'GET', body: init?.body ? JSON.parse(init.body) : undefined });
+      return new Response('{"job":{"id":"j2"},"created":true}', { status: 201 });
+    }) as unknown as typeof fetch;
+    const client = await connect(new OctoApi({ baseUrl: 'http://octo.test', token: 'octo_live_acc_test', fetchImpl }));
+
+    await client.callTool({
+      name: 'query_dataset',
+      arguments: {
+        workspaceId: 'ws-1',
+        dataset: 'log',
+        querySpec: 'ws:err@1',
+        snapshotId: '11111111-1111-4111-8111-111111111111',
+        snapshotSeq: 3,
+      },
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body).toEqual({
+      dataset: 'log',
+      querySpec: 'ws:err@1',
+      snapshotId: '11111111-1111-4111-8111-111111111111',
+      snapshotSeq: 3,
+    });
   });
 });
 

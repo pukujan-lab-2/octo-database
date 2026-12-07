@@ -37,7 +37,8 @@ import { RouteHandler, sendJson } from './http';
 import { handleOAuthRoutes } from './oauth';
 import { captureOpsEvent } from './ops';
 import { runRetentionSweep, startSchedulers } from './queue';
-import { createServer, IncomingMessage, ServerResponse } from 'http';
+import { OctoRole, parseOctoRole, shouldRunSchedulers, shouldServeApi } from './role';
+import { createServer, IncomingMessage, Server, ServerResponse } from 'http';
 import * as path from 'path';
 import { PORT, r2Provider } from './runtime';
 
@@ -88,7 +89,15 @@ const ROUTES: RouteHandler[] = [
   handleStaticRoutes,
 ];
 
-async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+export function getRoutesForRole(role: OctoRole): RouteHandler[] {
+  return shouldServeApi(role) ? ROUTES : [handleHealthRoutes];
+}
+
+async function handleRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  routes: RouteHandler[]
+): Promise<void> {
   // Handle CORS Preflight
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -114,7 +123,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   const pathname = url.pathname;
 
   try {
-    for (const route of ROUTES) {
+    for (const route of routes) {
       if (await route(req, res, url)) return;
     }
 
@@ -131,17 +140,36 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 }
 
-// Every request runs inside a fresh identity holder so concurrent requests can
-// never share RLS claims. `authenticateRequest` fills it in; `query()` binds it,
-// transaction-scoped, on the fenced app pool.
-export const server = createServer((req, res) => {
-  void runWithRequestIdentity(() => handleRequest(req, res));
-});
+/**
+ * Builds the HTTP server for a given `OctoRole`.
+ * - `api` and `all` dispatch the full HTTP/MCP/OAuth route table and vault WebSocket upgrades.
+ * - `worker` exposes only `/health` for container health probes and skips all public API routes.
+ */
+export function createOctoServer(role: OctoRole = parseOctoRole(process.env['OCTO_ROLE'])): Server {
+  const routes = getRoutesForRole(role);
+  // Every request runs inside a fresh identity holder so concurrent requests can
+  // never share RLS claims. `authenticateRequest` fills it in; `query()` binds it,
+  // transaction-scoped, on the fenced app pool.
+  const httpServer = createServer((req, res) => {
+    void runWithRequestIdentity(() => handleRequest(req, res, routes));
+  });
 
-// WebSocket upgrades are only relayed for the vault; anything else is refused.
-server.on('upgrade', (req, socket, head) => {
-  void runWithRequestIdentity(() => handleVaultRelayUpgrade(req, socket, head));
-});
+  // WebSocket upgrades are only relayed for the vault on API-serving roles;
+  // anything else is refused.
+  if (shouldServeApi(role)) {
+    httpServer.on('upgrade', (req, socket, head) => {
+      void runWithRequestIdentity(() => handleVaultRelayUpgrade(req, socket, head));
+    });
+  } else {
+    httpServer.on('upgrade', (_req, socket) => {
+      socket.destroy();
+    });
+  }
+
+  return httpServer;
+}
+
+export const server = createOctoServer();
 
 // Start listening if run directly. Compare on the basename so the guard holds on
 // Windows too, where argv[1] is a backslash path and never matches 'server/index.ts'.
@@ -150,18 +178,23 @@ if (
   (entryFile === 'index.ts' || entryFile === 'index.js') &&
   path.basename(path.dirname(process.argv[1]!)) === 'server'
 ) {
+  const role = parseOctoRole(process.env['OCTO_ROLE']);
   server.listen(PORT, () => {
-    console.log(`Octo Platform Server listening on http://localhost:${PORT}`);
+    console.log(`Octo Platform Server (role=${role}) listening on http://localhost:${PORT}`);
     console.log(`- Health: http://localhost:${PORT}/health`);
-    console.log(`- Guest Login: POST http://localhost:${PORT}/api/auth/guest`);
-    console.log(`- R2 Active Bucket: ${r2Provider ? r2Provider.bucket : 'none'}`);
-    // Apply the retention policy once at boot, then on the hourly tick, so a
-    // deployment does not wait up to an hour to honour an existing window.
-    void runRetentionSweep()
-      .then((enqueued) => {
-        if (enqueued > 0) console.log(`Retention sweep enqueued ${enqueued} archive job(s)`);
-      })
-      .catch((err) => console.warn('Retention sweep failed:', err));
-    startSchedulers();
+    if (shouldServeApi(role)) {
+      console.log(`- Guest Login: POST http://localhost:${PORT}/api/auth/guest`);
+      console.log(`- R2 Active Bucket: ${r2Provider ? r2Provider.bucket : 'none'}`);
+    }
+    if (shouldRunSchedulers(role)) {
+      // Apply the retention policy once at boot, then on the hourly tick, so a
+      // deployment does not wait up to an hour to honour an existing window.
+      void runRetentionSweep()
+        .then((enqueued) => {
+          if (enqueued > 0) console.log(`Retention sweep enqueued ${enqueued} archive job(s)`);
+        })
+        .catch((err) => console.warn('Retention sweep failed:', err));
+      startSchedulers();
+    }
   });
 }

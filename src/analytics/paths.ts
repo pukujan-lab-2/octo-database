@@ -33,6 +33,16 @@ export function datasetPartKey(input: {
   return `workspaces/${input.workspaceId}/lake/${input.datasetSlug}/v${input.version}/dt=${input.partition}/part-${input.partId}.parquet`;
 }
 
+export function compactedPartKey(input: {
+  workspaceId: string;
+  datasetSlug: string;
+  version: number;
+  snapshotSeq: number;
+  partId: string;
+}): string {
+  return `workspaces/${input.workspaceId}/lake/${input.datasetSlug}/v${input.version}/compacted-${input.snapshotSeq}-${input.partId}.parquet`;
+}
+
 export function resultObjectKey(workspaceId: string, resultId: string): string {
   return `workspaces/${workspaceId}/lake/_results/${resultId}.parquet`;
 }

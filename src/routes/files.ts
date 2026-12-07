@@ -7,11 +7,19 @@
 
 import { OctoScope } from '../api/capabilities';
 import { signMediaUrl } from '../media/media-token';
+import {
+  derivedVariantStorageKey,
+  isMediaTranscodeEnabled,
+  isMimeCompatibleWithProfile,
+  isValidVariantProfile,
+  outputMimeTypeForProfile,
+  VARIANT_PROFILES,
+} from '../media/video-transcode';
 import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from '../rag/embeddings';
 import { isIndexable, isIndexableImage } from '../rag/ingest';
 import { ensureThumbnail } from '../media/thumbnail-service';
 import { authenticateRequest, authorizeMediaRequest, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
-import { dbClearFilePublished, dbCompleteFileUpload, dbDeleteFileIfIdle, dbEnqueueJob, dbFinishFileDelete, dbGetFile, dbGetWorkspaceMembership, dbInsertFile, dbListWorkspaceFiles, dbMarkFilePublished, dbRecordActivity } from '../server/db';
+import { dbClearFilePublished, dbCompleteFileUpload, dbDeleteFileIfIdle, dbEnqueueJob, dbFinishFileDelete, dbGetFile, dbGetReadyFileVariant, dbGetWorkspaceMembership, dbInsertFile, dbListFileVariants, dbListWorkspaceFiles, dbMarkFilePublished, dbRecordActivity, dbTouchFileAccessedAt, dbUpdateFileStorageTier, dbUpsertPendingFileVariant } from '../server/db';
 import { readJsonObject, requireUuid, sendJson } from '../server/http';
 import { attributeAgentAction } from '../server/ops';
 import { deletePublicObject, ensureActiveBytes, presentFile } from '../server/present';
@@ -19,6 +27,7 @@ import { enqueueFileTransition } from '../server/queue';
 import { archiveDeps, objectStore, publicLocalStore, publicTarget, r2Provider } from '../server/runtime';
 import { compressForStorage, sha256Hex } from '../storage/compression';
 import { clearPublishedObject, publishSnapshot, PublishStepError } from '../storage/publish-service';
+import { isValidStorageTier, r2StorageClassForTier, STORAGE_TIERS } from '../storage/tiering';
 import { randomUUID } from 'crypto';
 import { IncomingMessage, ServerResponse } from 'http';
 
@@ -517,7 +526,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
 
@@ -549,13 +561,24 @@ export async function handleFilesRoutes(
 
     const { fileId, workspaceId } = auth;
 
+    const variantParam = url.searchParams.get('variant');
+    if (variantParam !== null && variantParam !== '' && !isValidVariantProfile(variantParam)) {
+      sendJson(res, 400, {
+        error: `INVALID_VARIANT: variant must be one of ${VARIANT_PROFILES.join(', ')}`,
+      });
+      return true;
+    }
+
     const file = await dbGetFile(workspaceId, fileId);
     if (!file) {
       sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
 
@@ -564,10 +587,50 @@ export async function handleFilesRoutes(
       return true;
     }
 
+    if (variantParam) {
+      const variant = await dbGetReadyFileVariant(workspaceId, fileId, variantParam);
+      if (!variant) {
+        sendJson(res, 404, { error: 'VARIANT_NOT_FOUND' });
+        return true;
+      }
+      const variantBytes = await objectStore.get(variant.storageKey);
+      if (!variantBytes) {
+        sendJson(res, 404, { error: 'VARIANT_NOT_FOUND' });
+        return true;
+      }
+      const variantHeaders: Record<string, string> = {
+        'Content-Type': variant.mimeType || 'application/octet-stream',
+        'Content-Length': String(variantBytes.byteLength),
+        'Cache-Control': 'private, no-store',
+        'Access-Control-Allow-Origin': '*',
+      };
+      if (variant.sha256) {
+        variantHeaders['ETag'] = `"${variant.sha256}"`;
+      }
+      res.writeHead(200, variantHeaders);
+      res.end(variantBytes);
+      return true;
+    }
+
     const bytes = await ensureActiveBytes(workspaceId, file);
     if (!bytes) {
+      if (file.archiveState === 'archived_drive' && !archiveDeps) {
+        sendJson(res, 503, {
+          error:
+            'ARCHIVE_UNAVAILABLE: File is archived in Google Drive and archival restore is disabled on this server.',
+        });
+        return true;
+      }
       sendJson(res, 404, { error: 'OBJECT_MISSING: Stored bytes not found for this record.' });
       return true;
+    }
+
+    if (typeof dbTouchFileAccessedAt === 'function') {
+      try {
+        await dbTouchFileAccessedAt(workspaceId, fileId);
+      } catch {
+        // Best-effort access tracking must never block serving bytes.
+      }
     }
 
     const headers: Record<string, string> = {
@@ -605,7 +668,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
 
@@ -652,6 +718,251 @@ export async function handleFilesRoutes(
       'Access-Control-Allow-Origin': '*',
     });
     res.end(thumb.bytes);
+    return true;
+  }
+
+  // 6d. File Variants List: GET /api/files/:id/variants?workspaceId=...
+  const variantsMatch = pathname.match(/^\/api\/files\/([^/]+)\/variants$/);
+  if (variantsMatch && req.method === 'GET') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'read')) {
+      scopeDenied(res, 'read');
+      return true;
+    }
+
+    const fileId = variantsMatch[1]!;
+    const workspaceId = url.searchParams.get('workspaceId');
+    if (!fileId || !workspaceId) {
+      sendJson(res, 400, { error: 'fileId and workspaceId required' });
+      return true;
+    }
+    if (!requireUuid(res, fileId, 'fileId')) return true;
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem || !roleAllows(auth, mem.role, 'member')) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Not a member of this workspace' });
+      return true;
+    }
+
+    const file = await dbGetFile(workspaceId, fileId);
+    if (!file) {
+      sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
+      return true;
+    }
+
+    const variants = await dbListFileVariants(workspaceId, fileId);
+    sendJson(res, 200, { fileId, workspaceId, variants });
+    return true;
+  }
+
+  // 6e. Opt-In Media Transcode: POST /api/files/:id/transcode
+  const transcodeMatch = pathname.match(/^\/api\/files\/([^/]+)\/transcode$/);
+  if (transcodeMatch && req.method === 'POST') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'write')) {
+      scopeDenied(res, 'write');
+      return true;
+    }
+
+    const fileId = transcodeMatch[1]!;
+    const parsed = (await readJsonObject(req)) as Record<string, unknown>;
+    const workspaceId =
+      typeof parsed['workspaceId'] === 'string'
+        ? parsed['workspaceId']
+        : (url.searchParams.get('workspaceId') ?? '');
+
+    if (!fileId || !workspaceId) {
+      sendJson(res, 400, { error: 'fileId and workspaceId required' });
+      return true;
+    }
+    if (!requireUuid(res, fileId, 'fileId')) return true;
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem || !roleAllows(auth, mem.role, 'operator')) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Operator role or higher required to transcode files' });
+      return true;
+    }
+
+    const profileRaw = parsed['profile'] ?? parsed['variant'] ?? parsed['variantKey'];
+    if (!isValidVariantProfile(profileRaw)) {
+      sendJson(res, 400, {
+        error: `INVALID_VARIANT: profile must be one of ${VARIANT_PROFILES.join(', ')}`,
+      });
+      return true;
+    }
+
+    const file = await dbGetFile(workspaceId, fileId);
+    if (!file) {
+      sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
+      return true;
+    }
+    if (file.uploadStatus !== 'ready') {
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
+      return true;
+    }
+    if (!isMimeCompatibleWithProfile(file.mimeType, profileRaw)) {
+      sendJson(res, 400, {
+        error: `UNSUPPORTED_MEDIA_TYPE: File MIME type '${file.mimeType}' is not compatible with profile '${profileRaw}'`,
+      });
+      return true;
+    }
+
+    if (!isMediaTranscodeEnabled()) {
+      sendJson(res, 503, {
+        error:
+          'VIDEO_TRANSCODE_DISABLED: Server-side media transcoding is disabled by default (OCTO_VIDEO_TRANSCODE_ENABLED=false). Set OCTO_VIDEO_TRANSCODE_ENABLED=true or OCTO_VIDEO_TRANSCODE_URL to enable.',
+      });
+      return true;
+    }
+
+    if (!objectStore) {
+      sendJson(res, 503, { error: 'STORAGE_UNAVAILABLE: no storage backend configured.' });
+      return true;
+    }
+
+    const variantStorageKey = derivedVariantStorageKey(workspaceId, fileId, profileRaw);
+    const variantMimeType = outputMimeTypeForProfile(profileRaw);
+    await dbUpsertPendingFileVariant(
+      workspaceId,
+      fileId,
+      profileRaw,
+      variantMimeType,
+      variantStorageKey
+    );
+
+    const { job } = await dbEnqueueJob(
+      randomUUID(),
+      workspaceId,
+      'media_transcode',
+      `transcode:${fileId}:${profileRaw}:${Date.now()}`,
+      { fileId, variantKey: profileRaw, replaceOriginal: false },
+      auth.principal.id
+    );
+
+    sendJson(res, 202, {
+      fileId,
+      variantKey: profileRaw,
+      status: 'pending',
+      jobId: job.id,
+    });
+    return true;
+  }
+
+  // 6f. R2 Storage Tier Transition: POST /api/files/:id/tier
+  const tierMatch = pathname.match(/^\/api\/files\/([^/]+)\/tier$/);
+  if (tierMatch && req.method === 'POST') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'write')) {
+      scopeDenied(res, 'write');
+      return true;
+    }
+
+    const fileId = tierMatch[1]!;
+    const parsed = (await readJsonObject(req)) as Record<string, unknown>;
+    const workspaceId =
+      typeof parsed['workspaceId'] === 'string'
+        ? parsed['workspaceId']
+        : (url.searchParams.get('workspaceId') ?? '');
+
+    if (!fileId || !workspaceId) {
+      sendJson(res, 400, { error: 'fileId and workspaceId required' });
+      return true;
+    }
+    if (!requireUuid(res, fileId, 'fileId')) return true;
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem || !roleAllows(auth, mem.role, 'operator')) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Operator role or higher required to change file storage tier' });
+      return true;
+    }
+
+    const targetTier = parsed['targetTier'];
+    if (!isValidStorageTier(targetTier)) {
+      sendJson(res, 400, {
+        error: `INVALID_STORAGE_TIER: targetTier must be one of ${STORAGE_TIERS.join(', ')}`,
+      });
+      return true;
+    }
+
+    const file = await dbGetFile(workspaceId, fileId);
+    if (!file) {
+      sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
+      return true;
+    }
+    if (file.uploadStatus !== 'ready') {
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
+      return true;
+    }
+    if (file.archiveState !== 'active_r2') {
+      sendJson(res, 409, { error: 'FILE_ARCHIVED: Only active R2 files can transition storage tier.' });
+      return true;
+    }
+    if (!objectStore) {
+      sendJson(res, 503, { error: 'STORAGE_UNAVAILABLE: no storage backend configured.' });
+      return true;
+    }
+
+    // Short-circuit idempotent same-tier requests so S3/R2 CopyObject is never
+    // invoked with an unchanged StorageClass (which S3/R2 rejects with InvalidRequest).
+    if (file.storageTier === targetTier) {
+      sendJson(res, 200, presentFile(file));
+      return true;
+    }
+
+    if (r2Provider) {
+      await r2Provider.setObjectStorageClass(file.storageKey, r2StorageClassForTier(targetTier));
+    }
+
+    const updated = await dbUpdateFileStorageTier(workspaceId, fileId, targetTier);
+    if (!updated) {
+      sendJson(res, 409, { error: 'FILE_ARCHIVED: File state changed and could not transition storage tier.' });
+      return true;
+    }
+
+    await attributeAgentAction(
+      auth,
+      workspaceId,
+      'file.tiered',
+      `File ${fileId} transitioned to storage tier ${targetTier}`
+    );
+
+    sendJson(res, 200, presentFile(updated));
     return true;
   }
 
@@ -707,7 +1018,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
 
@@ -989,7 +1303,10 @@ export async function handleFilesRoutes(
       return true;
     }
     if (file.uploadStatus !== 'ready') {
-      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      sendJson(res, 409, {
+        error:
+          'UPLOAD_PENDING: File upload has not been completed. Call POST /api/files/uploads/:id/complete before reading, downloading, or acting on this file.',
+      });
       return true;
     }
 

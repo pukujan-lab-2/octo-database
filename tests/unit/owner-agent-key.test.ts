@@ -21,6 +21,11 @@ vi.mock('../../src/server/db', () => ({
   dbConsumeMfaRecoveryCode: vi.fn(),
   dbGetConfirmSecretHash: vi.fn(),
   dbGetMfa: vi.fn(),
+  dbIssueConfirmChallenge: vi.fn(),
+  dbHasActiveConfirmChallenge: vi.fn(),
+  dbConsumeConfirmChallenge: vi.fn(),
+  dbOpenConfirmWindow: vi.fn(),
+  dbIsInConfirmWindow: vi.fn(),
 }));
 
 import { authenticateRequest } from '../../src/server/auth-context';

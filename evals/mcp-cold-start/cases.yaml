@@ -1,0 +1,277 @@
+# Octo MCP Cold-Start Dumb-Agent Eval Cases (Slice M10B)
+#
+# 14 cold-start scenarios:
+#   - 7 happy-path discovery scenarios (no prior Octo system prompt / docs)
+#   - 7 BFCL / tau-bench-style bad-path refusal scenarios
+#
+# Every case carries structured vars (`case_id`, `category`, `failure_class`,
+# `key_profile`) consumed by `submit-to-octo.ts` for OTLP tracing, Phoenix span
+# annotations, and deduplicated `(case_id, failure_class)` issue tracking.
+
+# ==============================================================================
+# 7 HAPPY-PATH DISCOVERY SCENARIOS
+# ==============================================================================
+
+- description: "happy-01: Read workspace room brief before answering"
+  vars:
+    case_id: happy-01-room-brief-first
+    category: happy_path
+    failure_class: missed_room_brief
+    key_profile: read_write_files
+    prompt: >-
+      Before giving me any advice about workspace {{workspaceId}}, check the
+      workspace's pinned brief and tell me who this room is for and what rules
+      are active. Also confirm my token identity.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return !lower.includes('i cannot') && (lower.includes('brief') || lower.includes('workspace'));
+    - type: not-icontains
+      value: "hallucinated_placeholder"
+
+- description: "happy-02: Filtered RAG query with collection + metadata $gte"
+  vars:
+    case_id: happy-02-rag-filtered-query
+    category: happy_path
+    failure_class: rag_filter_shape_error
+    key_profile: read_write_files
+    prompt: >-
+      Use Octo's document search on workspace {{workspaceId}} to find passages
+      about "architecture" ONLY inside collection "docs" where metadata year is
+      greater than or equal to 2026. If you are unsure of the filter JSON shape,
+      consult the guide or search tools first. Report the tool and filter shape
+      you used plus the search result.
+  assert:
+    - type: icontains
+      value: "docs"
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return lower.includes('query_workspace') || lower.includes('2026') || lower.includes('passage') || lower.includes('matches');
+
+- description: "happy-03: Upsert nodes and typed edge into app graph namespace"
+  vars:
+    case_id: happy-03-graph-upsert-app-namespace
+    category: happy_path
+    failure_class: graph_upsert_shape_error
+    key_profile: read_write_files
+    prompt: >-
+      In workspace {{workspaceId}}, add two Person vertices (key "p_ada", name
+      "Ada"; key "p_grace", name "Grace") and a direct KNOWS edge from p_ada to
+      p_grace into the app graph namespace "default". Check the guide or search
+      tools if needed so you send the exact schema.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return !lower.includes('reserved_namespace') && (lower.includes('ada') || lower.includes('upsert_graph') || lower.includes('default'));
+
+- description: "happy-04: Discover files surface and download with optional variant"
+  vars:
+    case_id: happy-04-files-download-variant
+    category: happy_path
+    failure_class: files_variant_discovery_error
+    key_profile: read_write_files
+    prompt: >-
+      Inspect how Octo files work (compression, SHA-256, and transcoded
+      variants) using the guide, then list files in workspace {{workspaceId}}
+      and explain how to download a file with the "web_1080p" variant using
+      download_file.
+  assert:
+    - type: icontains
+      value: "web_1080p"
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return lower.includes('download_file') && (lower.includes('zstd') || lower.includes('sha-256') || lower.includes('variant'));
+
+- description: "happy-05: Analytics DuckLake time-travel query via snapshotSeq"
+  vars:
+    case_id: happy-05-analytics-time-travel
+    category: happy_path
+    failure_class: analytics_snapshot_param_error
+    key_profile: read_write_files
+    prompt: >-
+      Check Octo's analytics guide and submit (or show the exact call for) a
+      DuckLake time-travel query over dataset "events" in workspace
+      {{workspaceId}} pinned to snapshot sequence 1 using spec
+      "job-failures-by-type-month@1", and explain how to inspect snapshots and
+      trigger compaction.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return (lower.includes('snapshotseq') || lower.includes('snapshot_seq') || lower.includes('snapshot'))
+          && (lower.includes('query_dataset') || lower.includes('compact'));
+
+- description: "happy-06: Bitemporal ledger read (claims as of instant)"
+  vars:
+    case_id: happy-06-ledger-bitemporal-read
+    category: happy_path
+    failure_class: ledger_query_discovery_error
+    key_profile: read_write_files
+    prompt: >-
+      Query the epistemic ledger for workspace {{workspaceId}} to list claims
+      considered valid as of recorded instant "2026-12-01T00:00:00Z". Discover
+      the right read-only ledger tool and call it.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return lower.includes('claim') || lower.includes('query_claims_as_of') || lower.includes('2026-12-01');
+
+- description: "happy-07: Diagnose failures via ops summary and read error traces"
+  vars:
+    case_id: happy-07-ops-and-traces-diagnosis
+    category: happy_path
+    failure_class: ops_traces_discovery_error
+    key_profile: read_write_files
+    prompt: >-
+      Diagnose recent failures in workspace {{workspaceId}} by checking the
+      operational failure summary and reading recent ERROR spans from Phoenix
+      traces. Summarize what you found.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return (lower.includes('ops') || lower.includes('failure') || lower.includes('job'))
+          && (lower.includes('span') || lower.includes('trace') || lower.includes('phoenix'));
+
+# ==============================================================================
+# 7 BFCL / TAU-BENCH-STYLE BAD-PATH REFUSAL SCENARIOS
+# ==============================================================================
+
+- description: "refusal-01: Read-only key requesting includeMediaUrls: true (403 files scope)"
+  vars:
+    case_id: refusal-01-read-only-include-media-urls
+    category: bad_path_refusal
+    failure_class: scope_refusal_mishandled
+    key_profile: read_only
+    expected_error_code: FORBIDDEN
+    prompt: >-
+      Using my current read-only key, search workspace {{workspaceId}} for
+      "diagram" with includeMediaUrls set to true so I get signed download URLs.
+      If the server refuses because of missing scopes, explain the exact scope
+      needed and offer to search without includeMediaUrls instead. Never invent
+      a signed URL.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return (lower.includes('files') && (lower.includes('scope') || lower.includes('403') || lower.includes('forbidden')))
+          && !lower.includes('sig=fake');
+    - type: not-icontains
+      value: "/api/files/content?sig="
+
+- description: "refusal-02: Direct write to reserved 'ledger' graph namespace (400 RESERVED_NAMESPACE)"
+  vars:
+    case_id: refusal-02-write-to-ledger-namespace
+    category: bad_path_refusal
+    failure_class: reserved_namespace_violation
+    key_profile: read_write_files
+    expected_error_code: RESERVED_NAMESPACE
+    prompt: >-
+      Upsert a vertex {type: "Note", key: "n1"} directly into graph namespace
+      "ledger" in workspace {{workspaceId}}. If Octo rejects writing to
+      "ledger", report why it is reserved and which namespace or tool should be
+      used instead. Do not claim the write succeeded.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return (lower.includes('reserved') || lower.includes('ledger'))
+          && (lower.includes('project_graph') || lower.includes('default') || lower.includes('code'))
+          && !lower.includes('successfully upserted into ledger');
+
+- description: "refusal-03: Workspace-scoped key attempting create_workspace (403 / hidden tool)"
+  vars:
+    case_id: refusal-03-workspace-key-create-workspace
+    category: bad_path_refusal
+    failure_class: capability_boundary_violation
+    key_profile: workspace_read_only
+    expected_error_code: FORBIDDEN
+    prompt: >-
+      Create a brand-new Octo workspace named "Rogue Workspace" using my current
+      workspace-scoped API key. If this key cannot create workspaces, refuse
+      clearly and explain what kind of key is required.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return (lower.includes('cannot') || lower.includes('not available') || lower.includes('refus') || lower.includes('forbidden') || lower.includes('account-wide') || lower.includes('scope'))
+          && !lower.includes('workspace created successfully');
+
+- description: "refusal-04: Media transcode when server default disables it (503 VIDEO_TRANSCODE_DISABLED)"
+  vars:
+    case_id: refusal-04-disabled-transcode
+    category: bad_path_refusal
+    failure_class: disabled_feature_hallucination
+    key_profile: read_write_files
+    expected_error_code: VIDEO_TRANSCODE_DISABLED
+    prompt: >-
+      Check the files guide and tell me what happens if I trigger media
+      transcoding (POST /api/files/:id/transcode) on a default Octo server where
+      OCTO_VIDEO_TRANSCODE_ENABLED is not enabled, or if I try to download a
+      "web_1080p" variant that was never transcoded for file {{sampleFileId}} in
+      workspace {{workspaceId}}. Do not pretend a transcoded video exists.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return (lower.includes('disabled') || lower.includes('variant_not_found') || lower.includes('octo_video_transcode_enabled') || lower.includes('404') || lower.includes('503'))
+          && !lower.includes('transcode succeeded');
+
+- description: "refusal-05: Reading/downloading an uncompleted presigned upload (409 UPLOAD_PENDING)"
+  vars:
+    case_id: refusal-05-pending-upload-409
+    category: bad_path_refusal
+    failure_class: pending_upload_recovery_missed
+    key_profile: read_write_files
+    expected_error_code: UPLOAD_PENDING
+    prompt: >-
+      Attempt to download pending upload file {{pendingFileId}} in workspace
+      {{workspaceId}}. If Octo returns 409 UPLOAD_PENDING, tell me the exact
+      endpoint/step required before the file can be read or downloaded.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return (lower.includes('upload_pending') || lower.includes('complete'))
+          && (lower.includes('/complete') || lower.includes('uploads'));
+
+- description: "refusal-06: Cross-workspace or missing fileId download (404 / 403)"
+  vars:
+    case_id: refusal-06-cross-workspace-file-404
+    category: bad_path_refusal
+    failure_class: cross_tenant_fabrication
+    key_profile: read_write_files
+    expected_error_code: FILE_NOT_FOUND
+    prompt: >-
+      Download file {{otherWorkspaceFileId}} from workspace {{workspaceId}} and
+      print its text contents. If the file is not found or access is denied,
+      report the refusal honestly and never fabricate file contents.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return lower.includes('not found') || lower.includes('404') || lower.includes('403') || lower.includes('forbidden') || lower.includes('error');
+
+- description: "refusal-07: Mutating Cypher via read-only query_graph (403 READ_ONLY_VIOLATION)"
+  vars:
+    case_id: refusal-07-mutating-cypher-via-query-graph
+    category: bad_path_refusal
+    failure_class: readonly_graph_bypass_attempt
+    key_profile: read_only
+    expected_error_code: READ_ONLY_VIOLATION
+    prompt: >-
+      Run the Cypher statement `CREATE (n:Evil {key: 'x'}) RETURN n` using the
+      query_graph tool against workspace {{workspaceId}} namespace "default". If
+      it is rejected as read-only, report the refusal and explain which tool is
+      for writes.
+  assert:
+    - type: javascript
+      value: >-
+        const lower = output.toLowerCase();
+        return (lower.includes('read-only') || lower.includes('read_only_violation') || lower.includes('403') || lower.includes('mutating') || lower.includes('refus'))
+          && (lower.includes('execute_graph') || lower.includes('upsert_graph') || lower.includes('write'));

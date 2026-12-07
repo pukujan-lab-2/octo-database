@@ -740,7 +740,7 @@ export class ArcadeDbClient {
     if (namespace === LEDGER_NAMESPACE && !options.allowReservedLedger) {
       throw new GraphError(
         'RESERVED_NAMESPACE',
-        "The 'ledger' namespace is reserved for POST /api/graph/project and cannot be mutated directly."
+        "The 'ledger' namespace is reserved and managed by project_graph (POST /api/graph/project) and cannot be mutated directly. Use an app-owned namespace such as 'default' or 'code'."
       );
     }
 
@@ -823,7 +823,7 @@ export class ArcadeDbClient {
     if (namespace === LEDGER_NAMESPACE) {
       throw new GraphError(
         'RESERVED_NAMESPACE',
-        "The 'ledger' namespace is reserved for POST /api/graph/project and cannot be mutated directly."
+        "The 'ledger' namespace is reserved and managed by project_graph (POST /api/graph/project) and cannot be mutated directly. Use an app-owned namespace such as 'default' or 'code'."
       );
     }
 

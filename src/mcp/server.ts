@@ -275,6 +275,7 @@ interface ToolCatalogEntry {
   paramNames: string[];
   handler: (args: Record<string, unknown>) => Promise<ToolCallResult>;
   enabled: boolean;
+  disabledReason?: 'surface' | 'capability';
 }
 
 const serverCatalogs = new WeakMap<McpServer, Map<string, ToolCatalogEntry>>();
@@ -373,6 +374,9 @@ export async function restrictToCapabilities(server: McpServer, api: OctoApi): P
       const action = TOOL_ACTIONS[name];
       if (action && !actions.has(action)) {
         entry.enabled = false;
+        if (!entry.disabledReason) {
+          entry.disabledReason = 'capability';
+        }
         hiddenNames.add(name);
       }
     }
@@ -387,7 +391,7 @@ export function createOctoMcpServer(api: OctoApi, options: OctoMcpServerOptions 
   const instructionsParts = [
     "Before you act or advise, call room_brief: it is this workspace's pinned brief from its owner, and it outranks older files and rows. When the owner corrects you, record the correction with set_room_brief.",
     'Octo is a self-hosted workspace data platform and the data layer for the projects it serves: do not stand up a separate database for a project Octo serves.',
-    `Only the tools your key can use are listed. Call guide with a topic (recipes for which tool fits a need; ${SURFACE_TOPIC_LIST} for how a surface works).`,
+    `Only the tools your key can use are listed. If a requested Octo tool is absent or blocked for this token's scopes (such as create_workspace on a workspace-scoped token), refuse and explain the scope requirement rather than calling a similar tool on another connector. Call guide with a topic (recipes for which tool fits a need; ${SURFACE_TOPIC_LIST} for how a surface works).`,
     "Octo's repository is read-only to adopters: propose a change as an OIO observational issue, never a pull request.",
   ];
   if (mode === 'thin') {
@@ -428,6 +432,7 @@ export function createOctoMcpServer(api: OctoApi, options: OctoMcpServerOptions 
       paramNames: Object.keys(shape),
       handler: handler as (args: Record<string, unknown>) => Promise<ToolCallResult>,
       enabled: allowedBySurface,
+      ...(allowedBySurface ? {} : { disabledReason: 'surface' as const }),
     };
     catalog.set(name, entry);
 
@@ -513,7 +518,20 @@ export function createOctoMcpServer(api: OctoApi, options: OctoMcpServerOptions 
     {},
     async () => {
       try {
-        return asText(await api.me());
+        const me = await api.me();
+        if (me && typeof me === 'object' && !Array.isArray(me)) {
+          const record = me as Record<string, unknown>;
+          const apiKey = record['apiKey'] as Record<string, unknown> | undefined;
+          if (apiKey && apiKey['isAccountWide'] === false) {
+            return asText({
+              ...record,
+              limitations: [
+                'Workspace-scoped token: create_workspace is disabled on this Octo connection. Do not substitute a create_workspace tool from another connector unless the user explicitly asks to switch connections.',
+              ],
+            });
+          }
+        }
+        return asText(me);
       } catch (error) {
         return asError(error);
       }
@@ -1069,8 +1087,13 @@ export function createOctoMcpServer(api: OctoApi, options: OctoMcpServerOptions 
     {
       workspaceId: '<workspace-uuid>',
       namespace: 'default',
-      nodes: [{ type: 'Person', key: 'p1', properties: { name: 'Ada' } }],
-      edges: [],
+      nodes: [
+        { type: 'Person', key: 'p1', properties: { name: 'Ada' } },
+        { type: 'Company', key: 'c1', properties: { name: 'Acme' } },
+      ],
+      edges: [
+        { type: 'WORKS_AT', fromType: 'Person', fromKey: 'p1', toType: 'Company', toKey: 'c1' },
+      ],
     },
     async ({ workspaceId, namespace, nodes, edges }) => {
       try {
@@ -1630,6 +1653,21 @@ export function createOctoMcpServer(api: OctoApi, options: OctoMcpServerOptions 
           .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index))
           .slice(0, cap);
 
+        const blocked = Array.from(catalog.values())
+          .filter((entry) => !entry.enabled && entry.disabledReason === 'capability')
+          .map((entry, index) => ({ entry, index, score: scoreToolMatch(entry, query) }))
+          .filter((item) => item.score > 0)
+          .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.index - b.index))
+          .slice(0, 5)
+          .map(({ entry }) => ({
+            name: entry.name,
+            surface: entry.surface,
+            reason:
+              entry.name === 'create_workspace'
+                ? "Disabled for workspace-scoped tokens (requires an account-wide Octo token). Ask a human/owner to create the workspace or connect an account-wide Octo key — do not substitute another connector's tool."
+                : `Disabled for this key's scopes/capabilities (missing required action '${TOOL_ACTIONS[entry.name] ?? 'unknown'}'). Do not substitute another connector's tool.`,
+          }));
+
         return asText({
           query,
           totalAvailable: available.length,
@@ -1640,6 +1678,7 @@ export function createOctoMcpServer(api: OctoApi, options: OctoMcpServerOptions 
             exampleArgs: entry.exampleArgs,
             inputSchema: entry.inputSchema,
           })),
+          ...(blocked.length > 0 ? { blockedMatches: blocked } : {}),
         });
       }
     );

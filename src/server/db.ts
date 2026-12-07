@@ -809,6 +809,11 @@ export async function dbGetFile(
  * Updates an active, ready R2 file's storage tier ('standard' | 'infrequent_access')
  * and stamps `tiered_at = now()`, preserving `original_sha256`, `compression_algorithm`,
  * and all other file metadata.
+ *
+ * Runs on the trusted service pool pinned strictly to `(id, workspace_id)` because
+ * `octo.files` RLS `FOR UPDATE` is limited to `owner | admin`, while `POST /api/files/:id/tier`
+ * authorizes `operator+` callers before calling this function (matching `dbMarkFilePublished`
+ * and `dbClearFilePublished`).
  */
 export async function dbUpdateFileStorageTier(
   workspaceId: string,
@@ -863,7 +868,7 @@ export async function dbUpdateFileStorageTier(
       published_at AS "publishedAt",
       public_key AS "publicKey";
   `;
-  const rows = await query<{
+  const rows = await queryService<{
     id: string;
     name: string;
     storageKey: string;

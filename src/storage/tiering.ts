@@ -79,6 +79,7 @@ export function isEligibleForAutoTier(
 
   const effectiveSize = file.storedSizeBytes ?? file.sizeBytes;
   const minSize = policy.minSizeBytes ?? DEFAULT_MIN_IA_SIZE_BYTES;
+  if (!Number.isFinite(minSize) || minSize < 0) return false;
   if (!Number.isFinite(effectiveSize) || effectiveSize < minSize) return false;
 
   if (!Number.isFinite(policy.minAgeDays) || policy.minAgeDays < 0) return false;

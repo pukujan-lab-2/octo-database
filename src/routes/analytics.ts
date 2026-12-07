@@ -11,6 +11,11 @@
 
 import { randomUUID } from 'crypto';
 import { registerDatasetVersion } from '../analytics/registration';
+import {
+  compactDatasetSnapshot,
+  parseSnapshotExpectation,
+  toSnapshotSummary,
+} from '../analytics/snapshots';
 import { analyticsEngineStatus, normalizeSpecSql, readParquetRows, validateWorkspaceSql } from '../analytics/engine';
 import { createHash } from 'crypto';
 import {
@@ -23,6 +28,7 @@ import { assertWorkspaceKey, DATASET_SLUG_PATTERN } from '../analytics/paths';
 import { validateSink } from '../analytics/sink';
 import { authenticateRequest, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
 import {
+  dbCommitCompactionSnapshot,
   dbCreateAnalyticsSchedule,
   dbCreateWorkspaceSpec,
   dbDeleteAnalyticsSchedule,
@@ -30,21 +36,30 @@ import {
   dbGetAnalyticsJob,
   dbGetAnalyticsResult,
   dbGetAnalyticsResultByJob,
+  dbGetDatasetSnapshotById,
+  dbGetDatasetSnapshotBySeq,
   dbGetDatasetVersion,
+  dbGetLatestDatasetSnapshot,
   dbGetLatestDatasetVersion,
+  dbGetLatestSnapshotForVersion,
+  dbGetOrBackfillLatestSnapshot,
   dbGetWorkspaceSpec,
   dbGetWorkspaceMembership,
   dbListAnalyticsRuns,
   dbListAnalyticsSchedules,
+  dbListDatasetSnapshots,
   dbListDatasets,
   dbListWorkspaceSpecs,
   dbRegisterDatasetVersion,
 } from '../server/db';
+import type { AnalyticsSnapshotRecord } from '../types/analytics';
 import { readJsonObject, requireUuid, sendJson } from '../server/http';
 import { objectStore, r2Provider, UUID_PATTERN } from '../server/runtime';
 import { IncomingMessage, ServerResponse } from 'http';
 
 const REGISTER_PATH = /^\/api\/workspaces\/([^/]+)\/datasets$/;
+const DATASET_SNAPSHOTS_PATH = /^\/api\/workspaces\/([^/]+)\/datasets\/([^/]+)\/snapshots$/;
+const DATASET_COMPACT_PATH = /^\/api\/workspaces\/([^/]+)\/datasets\/([^/]+)\/compact$/;
 const SPECS_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/specs$/;
 const SCHEDULES_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/schedules$/;
 const SCHEDULE_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/schedules\/([^/]+)$/;
@@ -69,7 +84,8 @@ async function authorize(
   req: IncomingMessage,
   res: ServerResponse,
   workspaceId: string,
-  scope: 'read' | 'write'
+  scope: 'read' | 'write',
+  minimumRole: 'member' | 'operator' | 'admin' = 'member'
 ): Promise<Auth | null> {
   const auth = await authenticateRequest(req);
   if (!auth) {
@@ -86,8 +102,13 @@ async function authorize(
     return null;
   }
   const membership = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
-  if (!membership || !roleAllows(auth, membership.role, 'member')) {
-    sendJson(res, 403, { error: 'FORBIDDEN: Not a member of this workspace' });
+  if (!membership || !roleAllows(auth, membership.role, minimumRole)) {
+    sendJson(res, 403, {
+      error:
+        minimumRole === 'member'
+          ? 'FORBIDDEN: Not a member of this workspace'
+          : `FORBIDDEN: Operator role or higher required`,
+    });
     return null;
   }
   return auth;
@@ -133,6 +154,7 @@ export async function handleAnalyticsRoutes(
     }
     sendJson(res, outcome.created ? 201 : 200, {
       datasetVersion: outcome.version,
+      ...(outcome.snapshot ? { snapshot: outcome.snapshot } : {}),
       created: outcome.created,
     });
     return true;
@@ -143,6 +165,77 @@ export async function handleAnalyticsRoutes(
     const workspaceId = registerMatch[1]!;
     if (!(await authorize(req, res, workspaceId, 'read'))) return true;
     sendJson(res, 200, { datasets: await dbListDatasets(workspaceId) });
+    return true;
+  }
+
+  // List DuckLake snapshots for one dataset: GET /api/workspaces/:id/datasets/:slug/snapshots
+  const snapshotsMatch = pathname.match(DATASET_SNAPSHOTS_PATH);
+  if (snapshotsMatch && req.method === 'GET') {
+    const workspaceId = snapshotsMatch[1]!;
+    const slug = snapshotsMatch[2]!;
+    if (!(await authorize(req, res, workspaceId, 'read'))) return true;
+    if (!DATASET_SLUG_PATTERN.test(slug)) {
+      sendJson(res, 400, { error: 'BAD_REQUEST: dataset slug must match [a-z0-9-]' });
+      return true;
+    }
+    const orderParam = url.searchParams.get('order');
+    if (orderParam !== null && orderParam !== 'asc' && orderParam !== 'desc') {
+      sendJson(res, 400, { error: 'BAD_REQUEST: order must be asc or desc' });
+      return true;
+    }
+    const snapshots = await dbListDatasetSnapshots(workspaceId, slug, orderParam ?? 'asc');
+    if (snapshots === null) {
+      sendJson(res, 404, { error: 'DATASET_NOT_FOUND' });
+      return true;
+    }
+    sendJson(res, 200, {
+      dataset: slug,
+      snapshots: snapshots.map(toSnapshotSummary),
+    });
+    return true;
+  }
+
+  // Compact active Parquet parts into a single Zstd Parquet file: POST /api/workspaces/:id/datasets/:slug/compact
+  const compactMatch = pathname.match(DATASET_COMPACT_PATH);
+  if (compactMatch && req.method === 'POST') {
+    const workspaceId = compactMatch[1]!;
+    const slug = compactMatch[2]!;
+    const auth = await authorize(req, res, workspaceId, 'write', 'operator');
+    if (!auth) return true;
+    if (!DATASET_SLUG_PATTERN.test(slug)) {
+      sendJson(res, 400, { error: 'BAD_REQUEST: dataset slug must match [a-z0-9-]' });
+      return true;
+    }
+    if (!(await analyticsReady(res))) return true;
+
+    const body = await readJsonObject(req);
+    const parsedExpectation = parseSnapshotExpectation(body);
+    if (!parsedExpectation.ok) {
+      sendJson(res, 400, { error: `BAD_REQUEST: ${parsedExpectation.message}` });
+      return true;
+    }
+
+    const outcome = await compactDatasetSnapshot(
+      {
+        workspaceId,
+        datasetSlug: slug,
+        createdBy: auth.principal.id,
+        expectation: parsedExpectation.expectation,
+        store: objectStore!,
+      },
+      {
+        loadLatestSnapshot: dbGetOrBackfillLatestSnapshot,
+        commitCompaction: dbCommitCompactionSnapshot,
+      }
+    );
+    if (!outcome.ok) {
+      sendJson(res, outcome.http, { error: outcome.error, message: outcome.message });
+      return true;
+    }
+    sendJson(res, 200, {
+      compacted: outcome.compacted,
+      snapshot: outcome.snapshot,
+    });
     return true;
   }
 
@@ -318,18 +411,91 @@ export async function handleAnalyticsRoutes(
     if (!(await analyticsReady(res))) return true;
 
     const body = await readJsonObject(req);
-    // `dataset` (a slug) runs the query over that dataset's newest version, pinned
-    // at submission so the result still names one immutable version.
+    const rawSnapshotId = body['snapshotId'];
+    const rawSnapshotSeq = body['snapshotSeq'];
+    if (
+      rawSnapshotId !== undefined &&
+      (typeof rawSnapshotId !== 'string' || !UUID_PATTERN.test(rawSnapshotId))
+    ) {
+      sendJson(res, 400, { error: 'BAD_REQUEST: snapshotId must be a UUID when supplied' });
+      return true;
+    }
+    if (
+      rawSnapshotSeq !== undefined &&
+      (typeof rawSnapshotSeq !== 'number' ||
+        !Number.isSafeInteger(rawSnapshotSeq) ||
+        rawSnapshotSeq < 1)
+    ) {
+      sendJson(res, 400, { error: 'BAD_REQUEST: snapshotSeq must be a positive integer when supplied' });
+      return true;
+    }
+
+    // Resolve the target dataset version and optional DuckLake snapshot.
+    // Explicit `snapshotId` or `snapshotSeq` pins the query strictly to that
+    // historical snapshot's `part_keys`; omitting both uses the latest snapshot
+    // (or falls back to the immutable version's `objectKeys` for pre-M9 rows).
     let datasetVersionId = body['datasetVersionId'];
+    let resolvedSnapshot: AnalyticsSnapshotRecord | null = null;
     const querySpec = body['querySpec'];
-    if (datasetVersionId === undefined && typeof body['dataset'] === 'string') {
-      const latest = await dbGetLatestDatasetVersion(workspaceId, body['dataset']);
-      if (!latest) {
-        sendJson(res, 404, { error: 'DATASET_NOT_FOUND' });
+
+    if (typeof rawSnapshotId === 'string') {
+      const snap = await dbGetDatasetSnapshotById(workspaceId, rawSnapshotId);
+      if (!snap) {
+        sendJson(res, 404, { error: 'SNAPSHOT_NOT_FOUND' });
         return true;
       }
-      datasetVersionId = latest.id;
+      if (typeof body['dataset'] === 'string' && snap.dataset !== body['dataset']) {
+        sendJson(res, 404, { error: 'SNAPSHOT_NOT_FOUND' });
+        return true;
+      }
+      if (typeof datasetVersionId === 'string' && snap.datasetVersionId !== datasetVersionId) {
+        sendJson(res, 404, { error: 'SNAPSHOT_NOT_FOUND' });
+        return true;
+      }
+      if (typeof rawSnapshotSeq === 'number' && snap.snapshotSeq !== rawSnapshotSeq) {
+        sendJson(res, 404, { error: 'SNAPSHOT_NOT_FOUND' });
+        return true;
+      }
+      resolvedSnapshot = snap;
+      datasetVersionId = snap.datasetVersionId;
+    } else if (typeof rawSnapshotSeq === 'number') {
+      let targetSlug: string | null = typeof body['dataset'] === 'string' ? body['dataset'] : null;
+      if (!targetSlug && typeof datasetVersionId === 'string' && UUID_PATTERN.test(datasetVersionId)) {
+        const refVersion = await dbGetDatasetVersion(workspaceId, datasetVersionId);
+        if (!refVersion) {
+          sendJson(res, 404, { error: 'DATASET_VERSION_NOT_FOUND' });
+          return true;
+        }
+        targetSlug = refVersion.dataset;
+      }
+      if (!targetSlug) {
+        sendJson(res, 400, {
+          error: 'BAD_REQUEST: snapshotSeq requires dataset (slug) or datasetVersionId',
+        });
+        return true;
+      }
+      const snap = await dbGetDatasetSnapshotBySeq(workspaceId, targetSlug, rawSnapshotSeq);
+      if (!snap) {
+        sendJson(res, 404, { error: 'SNAPSHOT_NOT_FOUND' });
+        return true;
+      }
+      resolvedSnapshot = snap;
+      datasetVersionId = snap.datasetVersionId;
+    } else if (datasetVersionId === undefined && typeof body['dataset'] === 'string') {
+      const latestSnap = await dbGetLatestDatasetSnapshot(workspaceId, body['dataset']);
+      if (latestSnap) {
+        resolvedSnapshot = latestSnap;
+        datasetVersionId = latestSnap.datasetVersionId;
+      } else {
+        const latest = await dbGetLatestDatasetVersion(workspaceId, body['dataset']);
+        if (!latest) {
+          sendJson(res, 404, { error: 'DATASET_NOT_FOUND' });
+          return true;
+        }
+        datasetVersionId = latest.id;
+      }
     }
+
     if (typeof datasetVersionId !== 'string' || !UUID_PATTERN.test(datasetVersionId)) {
       sendJson(res, 400, { error: 'BAD_REQUEST: datasetVersionId must be a UUID (or pass dataset: <slug>)' });
       return true;
@@ -364,6 +530,10 @@ export async function handleAnalyticsRoutes(
       return true;
     }
 
+    if (!resolvedSnapshot) {
+      resolvedSnapshot = await dbGetLatestSnapshotForVersion(workspaceId, datasetVersionId);
+    }
+
     const suppliedKey = body['idempotencyKey'];
     if (
       suppliedKey !== undefined &&
@@ -375,19 +545,31 @@ export async function handleAnalyticsRoutes(
     const paramsDigest = Object.keys(queryParams).length
       ? ':' + createHash('sha256').update(JSON.stringify(queryParams, Object.keys(queryParams).sort())).digest('hex').slice(0, 16)
       : '';
+    const snapshotDigest = resolvedSnapshot ? `:snap=${resolvedSnapshot.id}` : '';
     const idempotencyKey =
-      typeof suppliedKey === 'string' ? suppliedKey : `analytics:${datasetVersionId}:${querySpec}${paramsDigest}`;
+      typeof suppliedKey === 'string'
+        ? suppliedKey
+        : `analytics:${datasetVersionId}${snapshotDigest}:${querySpec}${paramsDigest}`;
 
     const { job, created } = await dbEnqueueJob(
       randomUUID(),
       workspaceId,
       'analytics_query',
       idempotencyKey,
-      { datasetVersionId, querySpec, params: queryParams, resultId: randomUUID() },
+      {
+        datasetVersionId,
+        ...(resolvedSnapshot ? { snapshotId: resolvedSnapshot.id } : {}),
+        querySpec,
+        params: queryParams,
+        resultId: randomUUID(),
+      },
       auth.principal.id
     );
     sendJson(res, created ? 201 : 200, {
       job: { id: job.id, jobType: job.jobType, state: job.state, idempotencyKey: job.idempotencyKey },
+      ...(resolvedSnapshot
+        ? { snapshotId: resolvedSnapshot.id, snapshotSeq: resolvedSnapshot.snapshotSeq }
+        : {}),
       created,
     });
     return true;

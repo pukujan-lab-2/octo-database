@@ -93,6 +93,7 @@ const app = new pg.Client({ connectionString: appUrl });
 
 async function cleanup(): Promise<void> {
   await owner.query(`DELETE FROM octo.analytics_results WHERE workspace_id = ANY($1)`, [WORKSPACES]);
+  await owner.query(`DELETE FROM octo.analytics_snapshots WHERE workspace_id = ANY($1)`, [WORKSPACES]);
   await owner.query(`DELETE FROM octo.analytics_schedules WHERE workspace_id = ANY($1)`, [WORKSPACES]);
   await owner.query(`DELETE FROM octo.analytics_specs WHERE workspace_id = ANY($1)`, [WORKSPACES]);
   await owner.query(`DELETE FROM octo.dataset_versions WHERE workspace_id = ANY($1)`, [WORKSPACES]);
@@ -197,6 +198,12 @@ async function seed(): Promise<void> {
       [ws, dataset.rows[0]!.id, P]
     );
     await owner.query(
+      `INSERT INTO octo.analytics_snapshots
+         (workspace_id, dataset_id, dataset_version_id, snapshot_seq, operation, part_keys, row_count, file_count, total_bytes, created_by)
+       VALUES ($1, $2, $3, 1, 'register', '["fence.parquet"]'::jsonb, 1, 1, 128, $4)`,
+      [ws, dataset.rows[0]!.id, version.rows[0]!.id, P]
+    );
+    await owner.query(
       `INSERT INTO octo.analytics_specs (workspace_id, slug, version, sql, created_by) VALUES ($1, 'fence', 1, 'SELECT 1', $2)`,
       [ws, P]
     );
@@ -219,7 +226,7 @@ async function seed(): Promise<void> {
   }
 }
 
-const ANALYTICS_TABLES = ['datasets', 'dataset_versions', 'analytics_specs', 'analytics_schedules', 'analytics_results'];
+const ANALYTICS_TABLES = ['datasets', 'dataset_versions', 'analytics_snapshots', 'analytics_specs', 'analytics_schedules', 'analytics_results'];
 
 /** Runs `sql` as octo_app with a workspace scope bound, transaction-locally. */
 async function scoped<T extends pg.QueryResultRow>(

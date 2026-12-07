@@ -21,13 +21,21 @@ export type {
   GraphProjectionRow,
 } from '../types/graph';
 import type { RegisterVersionInput, RegisterVersionResult } from '../analytics/registration';
+import {
+  checkSnapshotExpectation,
+  nextSnapshotSeq,
+  type CompactionCommitInput,
+  type CompactionCommitResult,
+} from '../analytics/snapshots';
 import type {
   AnalyticsResultRecord,
   AnalyticsScheduleRecord,
   AnalyticsSink,
+  AnalyticsSnapshotRecord,
   AnalyticsRunSummary,
   DatasetSummary,
   DatasetVersionRecord,
+  SnapshotOperation,
   SpecParam,
   WorkspaceSpecRecord,
 } from '../types/analytics';
@@ -4703,8 +4711,125 @@ const ANALYTICS_RESULT_COLUMNS = `
   created_at AS "createdAt"
 `;
 
+const ANALYTICS_SNAPSHOT_COLUMNS = `
+  s.id, s.workspace_id AS "workspaceId", s.dataset_id AS "datasetId", d.slug AS dataset,
+  s.dataset_version_id AS "datasetVersionId", v.version AS version,
+  s.snapshot_seq AS "snapshotSeq", s.parent_snapshot_id AS "parentSnapshotId",
+  s.operation, s.part_keys AS "partKeys",
+  s.row_count::double precision AS "rowCount", s.file_count AS "fileCount",
+  s.total_bytes::double precision AS "totalBytes",
+  s.created_by AS "createdBy", s.created_at AS "createdAt"
+`;
+
 function isoInstant(value: unknown): string {
   return value instanceof Date ? value.toISOString() : String(value);
+}
+
+function toAnalyticsSnapshotRecord(row: Record<string, unknown>): AnalyticsSnapshotRecord {
+  const rawKeys = row['partKeys'];
+  const partKeys = Array.isArray(rawKeys) ? rawKeys.map(String) : [];
+  return {
+    id: String(row['id']),
+    workspaceId: String(row['workspaceId']),
+    datasetId: String(row['datasetId']),
+    dataset: String(row['dataset']),
+    datasetVersionId: String(row['datasetVersionId']),
+    version: Number(row['version']),
+    snapshotSeq: Number(row['snapshotSeq']),
+    parentSnapshotId:
+      row['parentSnapshotId'] === null || row['parentSnapshotId'] === undefined
+        ? null
+        : String(row['parentSnapshotId']),
+    operation: String(row['operation']) as SnapshotOperation,
+    partKeys,
+    rowCount: Number(row['rowCount'] ?? 0),
+    fileCount: Number(row['fileCount'] ?? partKeys.length),
+    totalBytes: Number(row['totalBytes'] ?? 0),
+    createdBy:
+      row['createdBy'] === null || row['createdBy'] === undefined ? null : String(row['createdBy']),
+    createdAt: isoInstant(row['createdAt']),
+  };
+}
+
+/**
+ * Inside a transaction holding `FOR UPDATE` on `octo.datasets`, returns the
+ * dataset's latest snapshot row. If the dataset has legacy pre-M9
+ * `dataset_versions` rows with no snapshots yet, backfills them in ascending
+ * version order so snapshot_seq remains monotonic and historical versions
+ * stay queryable.
+ */
+async function loadOrBackfillLatestSnapshotTx(
+  tx: { query: (text: string, params?: unknown[]) => Promise<{ rows: unknown[] }> },
+  workspaceId: string,
+  datasetId: string
+): Promise<AnalyticsSnapshotRecord | null> {
+  const existing = (
+    await tx.query(
+      `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+       FROM octo.analytics_snapshots s
+       JOIN octo.datasets d ON d.id = s.dataset_id
+       JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+       WHERE s.workspace_id = $1 AND s.dataset_id = $2
+       ORDER BY s.snapshot_seq DESC
+       LIMIT 1`,
+      [workspaceId, datasetId]
+    )
+  ).rows[0] as Record<string, unknown> | undefined;
+  if (existing) return toAnalyticsSnapshotRecord(existing);
+
+  const legacyVersions = (
+    await tx.query(
+      `SELECT id, version, object_keys AS "objectKeys",
+              row_count::double precision AS "rowCount",
+              created_by AS "createdBy", created_at AS "createdAt"
+       FROM octo.dataset_versions
+       WHERE workspace_id = $1 AND dataset_id = $2
+       ORDER BY version ASC`,
+      [workspaceId, datasetId]
+    )
+  ).rows as Array<Record<string, unknown>>;
+  if (legacyVersions.length === 0) return null;
+
+  let parentId: string | null = null;
+  let lastSnapshotId: string | null = null;
+  for (let index = 0; index < legacyVersions.length; index += 1) {
+    const v = legacyVersions[index]!;
+    const keys = Array.isArray(v['objectKeys']) ? (v['objectKeys'] as unknown[]).map(String) : [];
+    const inserted = await tx.query(
+      `INSERT INTO octo.analytics_snapshots
+         (workspace_id, dataset_id, dataset_version_id, snapshot_seq, parent_snapshot_id,
+          operation, part_keys, row_count, file_count, total_bytes, created_by, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, 0, $10, $11)
+       RETURNING id`,
+      [
+        workspaceId,
+        datasetId,
+        String(v['id']),
+        index + 1,
+        parentId,
+        index === 0 ? 'register' : 'append',
+        JSON.stringify(keys),
+        Number(v['rowCount'] ?? 0),
+        keys.length,
+        v['createdBy'] ?? null,
+        v['createdAt'],
+      ]
+    );
+    lastSnapshotId = String((inserted.rows[0] as { id: string }).id);
+    parentId = lastSnapshotId;
+  }
+
+  const latest = (
+    await tx.query(
+      `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+       FROM octo.analytics_snapshots s
+       JOIN octo.datasets d ON d.id = s.dataset_id
+       JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+       WHERE s.id = $1`,
+      [lastSnapshotId]
+    )
+  ).rows[0] as Record<string, unknown> | undefined;
+  return latest ? toAnalyticsSnapshotRecord(latest) : null;
 }
 
 function toDatasetVersionRecord(row: Record<string, unknown>): DatasetVersionRecord {
@@ -4784,11 +4909,34 @@ export async function dbRegisterDatasetVersion(
           [dataset.id, input.idempotencyKey]
         );
         if (existing.rows[0]) {
+          const existingVersion = toDatasetVersionRecord(existing.rows[0] as Record<string, unknown>);
+          const existingSnap = (
+            await tx.query(
+              `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+               FROM octo.analytics_snapshots s
+               JOIN octo.datasets d ON d.id = s.dataset_id
+               JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+               WHERE s.workspace_id = $1 AND s.dataset_version_id = $2
+               ORDER BY s.snapshot_seq ASC
+               LIMIT 1`,
+              [input.workspaceId, existingVersion.id]
+            )
+          ).rows[0] as Record<string, unknown> | undefined;
           return {
             status: 'existing' as const,
-            version: toDatasetVersionRecord(existing.rows[0] as Record<string, unknown>),
+            version: existingVersion,
+            snapshot: existingSnap ? toAnalyticsSnapshotRecord(existingSnap) : null,
           };
         }
+      }
+
+      const latestSnapshot = await loadOrBackfillLatestSnapshotTx(tx, input.workspaceId, dataset.id);
+      const expectation = checkSnapshotExpectation(latestSnapshot, {
+        expectedSnapshotId: input.expectedSnapshotId,
+        expectedSnapshotSeq: input.expectedSnapshotSeq,
+      });
+      if (!expectation.ok) {
+        return { status: 'snapshot_conflict' as const, message: expectation.reason };
       }
 
       const next = (
@@ -4805,7 +4953,12 @@ export async function dbRegisterDatasetVersion(
 
       const newKeys = input.buildObjectKeys(version);
       await input.writeObjects(newKeys);
-      const objectKeys = input.append ? [...input.append.carryKeys, ...newKeys] : newKeys;
+      const carryKeys = input.append
+        ? (latestSnapshot ? latestSnapshot.partKeys : input.append.carryKeys)
+        : [];
+      const objectKeys = input.append ? [...carryKeys, ...newKeys] : newKeys;
+      const totalBytes =
+        (input.append ? (latestSnapshot?.totalBytes ?? 0) : 0) + (input.newBytes ?? 0);
 
       const inserted = await tx.query(
         `INSERT INTO octo.dataset_versions
@@ -4827,6 +4980,30 @@ export async function dbRegisterDatasetVersion(
           input.createdBy,
         ]
       );
+      const datasetVersionId = String((inserted.rows[0] as { id: string }).id);
+
+      const snapshotSeq = nextSnapshotSeq(latestSnapshot);
+      const insertedSnap = await tx.query(
+        `INSERT INTO octo.analytics_snapshots
+           (workspace_id, dataset_id, dataset_version_id, snapshot_seq, parent_snapshot_id,
+            operation, part_keys, row_count, file_count, total_bytes, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
+         RETURNING id`,
+        [
+          input.workspaceId,
+          dataset.id,
+          datasetVersionId,
+          snapshotSeq,
+          latestSnapshot?.id ?? null,
+          input.append ? 'append' : 'register',
+          JSON.stringify(objectKeys),
+          input.rowCount,
+          objectKeys.length,
+          totalBytes,
+          input.createdBy,
+        ]
+      );
+      const snapshotId = String((insertedSnap.rows[0] as { id: string }).id);
 
       const row = (
         await tx.query(
@@ -4834,11 +5011,26 @@ export async function dbRegisterDatasetVersion(
            FROM octo.dataset_versions v
            JOIN octo.datasets d ON d.id = v.dataset_id
            WHERE v.id = $1`,
-          [(inserted.rows[0] as { id: string }).id]
+          [datasetVersionId]
         )
       ).rows[0] as Record<string, unknown>;
 
-      return { status: 'created' as const, version: toDatasetVersionRecord(row) };
+      const snapRow = (
+        await tx.query(
+          `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+           FROM octo.analytics_snapshots s
+           JOIN octo.datasets d ON d.id = s.dataset_id
+           JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+           WHERE s.id = $1`,
+          [snapshotId]
+        )
+      ).rows[0] as Record<string, unknown>;
+
+      return {
+        status: 'created' as const,
+        version: toDatasetVersionRecord(row),
+        snapshot: toAnalyticsSnapshotRecord(snapRow),
+      };
     });
   } catch (error) {
     if ((error as { code?: string }).code === '23505') return { status: 'conflict' };
@@ -4877,6 +5069,240 @@ export async function dbGetLatestDatasetVersion(
     [workspaceId, datasetSlug]
   );
   return rows[0] ? toDatasetVersionRecord(rows[0]) : null;
+}
+
+/**
+ * Lists snapshots for a workspace's dataset in ascending or descending
+ * `snapshot_seq` order. Returns `null` if the dataset slug does not exist in
+ * the workspace; gracefully synthesizes entries for legacy pre-M9 datasets.
+ */
+export async function dbListDatasetSnapshots(
+  workspaceId: string,
+  datasetSlug: string,
+  order: 'asc' | 'desc' = 'asc',
+  run: typeof query = query
+): Promise<AnalyticsSnapshotRecord[] | null> {
+  const dsRows = await run<{ id: string }>(
+    `SELECT id FROM octo.datasets WHERE workspace_id = $1 AND slug = $2`,
+    [workspaceId, datasetSlug]
+  );
+  const dataset = dsRows[0];
+  if (!dataset) return null;
+
+  const direction = order === 'desc' ? 'DESC' : 'ASC';
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+     FROM octo.analytics_snapshots s
+     JOIN octo.datasets d ON d.id = s.dataset_id
+     JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+     WHERE s.workspace_id = $1 AND s.dataset_id = $2
+     ORDER BY s.snapshot_seq ${direction}`,
+    [workspaceId, dataset.id]
+  );
+  if (rows.length > 0) return rows.map(toAnalyticsSnapshotRecord);
+
+  // Legacy pre-M9 fallback: synthesize snapshot views from immutable versions.
+  const versions = await run<Record<string, unknown>>(
+    `SELECT v.id, v.workspace_id AS "workspaceId", v.dataset_id AS "datasetId",
+            d.slug AS dataset, v.version, v.object_keys AS "objectKeys",
+            v.row_count::double precision AS "rowCount",
+            v.created_by AS "createdBy", v.created_at AS "createdAt"
+     FROM octo.dataset_versions v
+     JOIN octo.datasets d ON d.id = v.dataset_id
+     WHERE v.workspace_id = $1 AND v.dataset_id = $2
+     ORDER BY v.version ASC`,
+    [workspaceId, dataset.id]
+  );
+  const synthesized: AnalyticsSnapshotRecord[] = versions.map((v, index) => {
+    const keys = Array.isArray(v['objectKeys']) ? (v['objectKeys'] as unknown[]).map(String) : [];
+    return {
+      id: String(v['id']),
+      workspaceId: String(v['workspaceId']),
+      datasetId: String(v['datasetId']),
+      dataset: String(v['dataset']),
+      datasetVersionId: String(v['id']),
+      version: Number(v['version']),
+      snapshotSeq: index + 1,
+      parentSnapshotId: index === 0 ? null : String(versions[index - 1]!['id']),
+      operation: index === 0 ? 'register' : 'append',
+      partKeys: keys,
+      rowCount: Number(v['rowCount'] ?? 0),
+      fileCount: keys.length,
+      totalBytes: 0,
+      createdBy: v['createdBy'] ? String(v['createdBy']) : null,
+      createdAt: isoInstant(v['createdAt']),
+    };
+  });
+  return order === 'desc' ? synthesized.reverse() : synthesized;
+}
+
+export async function dbGetDatasetSnapshotById(
+  workspaceId: string,
+  snapshotId: string,
+  run: typeof query = query
+): Promise<AnalyticsSnapshotRecord | null> {
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+     FROM octo.analytics_snapshots s
+     JOIN octo.datasets d ON d.id = s.dataset_id
+     JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+     WHERE s.workspace_id = $1 AND s.id = $2`,
+    [workspaceId, snapshotId]
+  );
+  return rows[0] ? toAnalyticsSnapshotRecord(rows[0]) : null;
+}
+
+export async function dbGetDatasetSnapshotBySeq(
+  workspaceId: string,
+  datasetSlug: string,
+  snapshotSeq: number,
+  run: typeof query = query
+): Promise<AnalyticsSnapshotRecord | null> {
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+     FROM octo.analytics_snapshots s
+     JOIN octo.datasets d ON d.id = s.dataset_id
+     JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+     WHERE s.workspace_id = $1 AND d.slug = $2 AND s.snapshot_seq = $3`,
+    [workspaceId, datasetSlug, snapshotSeq]
+  );
+  return rows[0] ? toAnalyticsSnapshotRecord(rows[0]) : null;
+}
+
+export async function dbGetLatestDatasetSnapshot(
+  workspaceId: string,
+  datasetSlug: string,
+  run: typeof query = query
+): Promise<AnalyticsSnapshotRecord | null> {
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+     FROM octo.analytics_snapshots s
+     JOIN octo.datasets d ON d.id = s.dataset_id
+     JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+     WHERE s.workspace_id = $1 AND d.slug = $2
+     ORDER BY s.snapshot_seq DESC
+     LIMIT 1`,
+    [workspaceId, datasetSlug]
+  );
+  return rows[0] ? toAnalyticsSnapshotRecord(rows[0]) : null;
+}
+
+export async function dbGetLatestSnapshotForVersion(
+  workspaceId: string,
+  datasetVersionId: string,
+  run: typeof query = query
+): Promise<AnalyticsSnapshotRecord | null> {
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+     FROM octo.analytics_snapshots s
+     JOIN octo.datasets d ON d.id = s.dataset_id
+     JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+     WHERE s.workspace_id = $1 AND s.dataset_version_id = $2
+     ORDER BY s.snapshot_seq DESC
+     LIMIT 1`,
+    [workspaceId, datasetVersionId]
+  );
+  return rows[0] ? toAnalyticsSnapshotRecord(rows[0]) : null;
+}
+
+/**
+ * Loads the latest snapshot for a dataset, backfilling legacy pre-M9 versions
+ * inside a locked transaction if no snapshot rows exist yet.
+ */
+export async function dbGetOrBackfillLatestSnapshot(
+  workspaceId: string,
+  datasetSlug: string
+): Promise<AnalyticsSnapshotRecord | null> {
+  const existing = await dbGetLatestDatasetSnapshot(workspaceId, datasetSlug);
+  if (existing) return existing;
+
+  return withTransaction(async (tx) => {
+    const dataset = (
+      await tx.query(
+        'SELECT id FROM octo.datasets WHERE workspace_id = $1 AND slug = $2 FOR UPDATE',
+        [workspaceId, datasetSlug]
+      )
+    ).rows[0] as { id: string } | undefined;
+    if (!dataset) return null;
+    return loadOrBackfillLatestSnapshotTx(tx, workspaceId, dataset.id);
+  });
+}
+
+/**
+ * Atomically commits a compaction snapshot under `SELECT ... FOR UPDATE` on the
+ * owning dataset row. Rejects with `{ status: 'conflict' }` if another writer
+ * committed a snapshot while compaction was running.
+ */
+export async function dbCommitCompactionSnapshot(
+  input: CompactionCommitInput
+): Promise<CompactionCommitResult> {
+  try {
+    return await withTransaction(async (tx) => {
+      const dataset = (
+        await tx.query(
+          'SELECT id FROM octo.datasets WHERE id = $1 AND workspace_id = $2 FOR UPDATE',
+          [input.datasetId, input.workspaceId]
+        )
+      ).rows[0] as { id: string } | undefined;
+      if (!dataset) return { status: 'conflict' as const };
+
+      const current = (
+        await tx.query(
+          `SELECT id, snapshot_seq AS "snapshotSeq"
+           FROM octo.analytics_snapshots
+           WHERE workspace_id = $1 AND dataset_id = $2
+           ORDER BY snapshot_seq DESC
+           LIMIT 1`,
+          [input.workspaceId, input.datasetId]
+        )
+      ).rows[0] as { id: string; snapshotSeq: number } | undefined;
+
+      if (
+        !current ||
+        current.id !== input.expectedParentSnapshotId ||
+        Number(current.snapshotSeq) !== input.expectedParentSnapshotSeq
+      ) {
+        return { status: 'conflict' as const };
+      }
+
+      const nextSeq = Number(current.snapshotSeq) + 1;
+      const inserted = await tx.query(
+        `INSERT INTO octo.analytics_snapshots
+           (workspace_id, dataset_id, dataset_version_id, snapshot_seq, parent_snapshot_id,
+            operation, part_keys, row_count, file_count, total_bytes, created_by)
+         VALUES ($1, $2, $3, $4, $5, 'compact', $6::jsonb, $7, 1, $8, $9)
+         RETURNING id`,
+        [
+          input.workspaceId,
+          input.datasetId,
+          input.datasetVersionId,
+          nextSeq,
+          current.id,
+          JSON.stringify([input.partKey]),
+          input.rowCount,
+          input.totalBytes,
+          input.createdBy,
+        ]
+      );
+      const snapshotId = String((inserted.rows[0] as { id: string }).id);
+
+      const snapRow = (
+        await tx.query(
+          `SELECT ${ANALYTICS_SNAPSHOT_COLUMNS}
+           FROM octo.analytics_snapshots s
+           JOIN octo.datasets d ON d.id = s.dataset_id
+           JOIN octo.dataset_versions v ON v.id = s.dataset_version_id
+           WHERE s.id = $1`,
+          [snapshotId]
+        )
+      ).rows[0] as Record<string, unknown>;
+
+      return { status: 'created' as const, snapshot: toAnalyticsSnapshotRecord(snapRow) };
+    });
+  } catch (error) {
+    if ((error as { code?: string }).code === '23505') return { status: 'conflict' };
+    throw error;
+  }
 }
 
 const WORKSPACE_SPEC_COLUMNS = 'id, slug, version, sql, params, created_at AS "createdAt"';
@@ -5084,8 +5510,8 @@ export async function dbListDatasets(workspaceId: string): Promise<DatasetSummar
     `SELECT d.id AS "datasetId", d.slug AS dataset, d.name,
             v.id AS "latestVersionId", v.version AS "latestVersion",
             (SELECT count(*) FROM octo.dataset_versions x WHERE x.dataset_id = d.id)::int AS "versionCount",
-            v.row_count::double precision AS "rowCount",
-            cardinality(v.object_keys) AS "partCount",
+            COALESCE(s.row_count, v.row_count)::double precision AS "rowCount",
+            COALESCE(s.file_count, cardinality(v.object_keys)) AS "partCount",
             v.watermark,
             v.created_at AS "createdAt"
      FROM octo.datasets d
@@ -5095,6 +5521,12 @@ export async function dbListDatasets(workspaceId: string): Promise<DatasetSummar
        ORDER BY v.version DESC
        LIMIT 1
      ) v ON true
+     LEFT JOIN LATERAL (
+       SELECT row_count, file_count FROM octo.analytics_snapshots s
+       WHERE s.dataset_id = d.id
+       ORDER BY s.snapshot_seq DESC
+       LIMIT 1
+     ) s ON true
      WHERE d.workspace_id = $1
      ORDER BY d.slug`,
     [workspaceId]

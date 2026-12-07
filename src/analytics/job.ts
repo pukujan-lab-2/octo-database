@@ -21,11 +21,17 @@ import {
 import { assertWorkspaceKey, resultObjectKey } from './paths';
 import { carriesSpecInputs, coerceParams, getQuerySpec, parseWorkspaceSpecId } from './specs';
 import { SINK_SCHEMA as SINK_LABEL, validateSink } from './sink';
-import type { AnalyticsSink, DatasetVersionRecord, WorkspaceSpecRecord } from '../types/analytics';
+import type {
+  AnalyticsSink,
+  AnalyticsSnapshotRecord,
+  DatasetVersionRecord,
+  WorkspaceSpecRecord,
+} from '../types/analytics';
 
 export interface AnalyticsJobDeps {
   store: ObjectStore;
   loadVersion: (workspaceId: string, datasetVersionId: string) => Promise<DatasetVersionRecord | null>;
+  loadSnapshot?: (workspaceId: string, snapshotId: string) => Promise<AnalyticsSnapshotRecord | null>;
   loadWorkspaceSpec: (workspaceId: string, slug: string, version: number) => Promise<WorkspaceSpecRecord | null>;
   /** Lands a scheduled run's rows in the workspace database. Absent when none is wired. */
   writeSink?: (input: { workspaceId: string; sink: AnalyticsSink; resultBytes: Buffer }) => Promise<{ rowsWritten: number }>;
@@ -95,14 +101,30 @@ export async function runAnalyticsJob(
     return failure('SCHEMA_MISMATCH', `dataset version ${datasetVersionId} no longer carries the spec inputs`);
   }
 
+  let partKeys = version.objectKeys;
+  const snapshotId = job.payload['snapshotId'];
+  if (snapshotId !== undefined) {
+    if (typeof snapshotId !== 'string') {
+      return failure('INVALID_PAYLOAD', 'snapshotId must be a string when supplied');
+    }
+    if (!deps.loadSnapshot) {
+      return failure('SNAPSHOT_NOT_FOUND', 'snapshot lookup is not configured on this worker');
+    }
+    const snapshot = await deps.loadSnapshot(job.workspaceId, snapshotId);
+    if (!snapshot || snapshot.datasetId !== version.datasetId) {
+      return failure('SNAPSHOT_NOT_FOUND', `snapshot ${snapshotId} is not in this workspace`);
+    }
+    partKeys = snapshot.partKeys;
+  }
+
   const engine = await analyticsEngineStatus();
   if (!engine.configured) return failure('ANALYTICS_NOT_CONFIGURED', 'the analytics engine is not configured');
 
   const dir = prepareJobDirectory(job.jobId);
   try {
     const files: string[] = [];
-    for (let index = 0; index < version.objectKeys.length; index += 1) {
-      const key = version.objectKeys[index]!;
+    for (let index = 0; index < partKeys.length; index += 1) {
+      const key = partKeys[index]!;
       assertWorkspaceKey(key, job.workspaceId);
       const bytes = await deps.store.get(key);
       if (!bytes) return failure('PARQUET_MISSING', `dataset part ${key} is missing`);
@@ -154,7 +176,7 @@ export async function runAnalyticsJob(
 
     return {
       ok: true,
-      detail: `${querySpec} over ${version.objectKeys.length} part(s) -> ${run.rowCount} row(s)${sinkNote}`,
+      detail: `${querySpec} over ${partKeys.length} part(s) -> ${run.rowCount} row(s)${sinkNote}`,
     };
   } finally {
     removeJobDirectory(dir);

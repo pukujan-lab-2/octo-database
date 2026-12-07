@@ -199,7 +199,23 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     path: '/api/workspaces/<id>/datasets',
     requiredScope: 'write',
     description:
-      'Register an immutable Parquet dataset version: supply base64 parts, a declared schema, and provenance; the server validates the Parquet footers, assigns the next version, derives the object keys, and writes the bytes. A re-export is a new version, never a mutation. Pass append: true to extend the newest version with new date partitions without re-uploading earlier ones.',
+      'Register an immutable Parquet dataset version: supply base64 parts, a declared schema, and provenance; the server validates the Parquet footers, assigns the next version, derives the object keys, and writes the bytes. A re-export is a new version, never a mutation. Pass append: true to extend the newest version with new date partitions without re-uploading earlier ones, and optional expectedSnapshotId or expectedSnapshotSeq for optimistic concurrency.',
+  },
+  {
+    action: 'analytics.snapshots.list',
+    method: 'GET',
+    path: '/api/workspaces/<id>/datasets/<slug>/snapshots',
+    requiredScope: 'read',
+    description:
+      'List immutable DuckLake snapshots for a dataset in monotonic snapshotSeq order (?order=asc|desc), returning snapshot IDs, parent links, operations (register, append, compact), row counts, file counts, and byte totals.',
+  },
+  {
+    action: 'analytics.datasets.compact',
+    method: 'POST',
+    path: '/api/workspaces/<id>/datasets/<slug>/compact',
+    requiredScope: 'write',
+    description:
+      'Compact a multi-part dataset snapshot into a single Parquet+Zstd file and commit a new ACID compact snapshot without deleting prior historical part files. Idempotent no-op when fileCount <= 1; supports optional expectedSnapshotId or expectedSnapshotSeq optimistic locking. Requires operator role or higher.',
   },
   {
     action: 'analytics.register_spec',
@@ -244,7 +260,7 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     path: '/api/workspaces/<id>/analytics/queries',
     requiredScope: 'read',
     description:
-      'Submit one named analytical query over a registered dataset version. The caller names a built-in spec or a registered workspace spec (ws:<slug>@<n>) plus its params, never raw SQL; the server enqueues an analytics_query job. Poll the job with analytics.query_status.',
+      'Submit one named analytical query over a registered dataset version or historical DuckLake snapshot (optional snapshotId or snapshotSeq for time-travel queries, defaulting to the latest snapshot). The caller names a built-in spec or a registered workspace spec (ws:<slug>@<n>) plus its params, never raw SQL; the server enqueues an analytics_query job. Poll the job with analytics.query_status.',
   },
   {
     action: 'analytics.query_status',
@@ -562,7 +578,7 @@ export function capabilitiesForScopes(scopes: string[]): CapabilityDescriptor[] 
 export function minimumRoleForCapability(action: string): 'member' | 'operator' | 'admin' {
   if (['files.delete', 'rag.delete', 'ux_analytics.enable', 'workspaces.set_brief'].includes(action)) return 'admin';
   if (
-    ['files.upload', 'files.upload.init', 'files.upload.complete', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'files.transcode', 'files.tier', 'jobs.enqueue', 'jobs.run', 'epistemic.record', 'graph.project', 'graph.execute', 'graph.upsert', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
+    ['files.upload', 'files.upload.init', 'files.upload.complete', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'files.transcode', 'files.tier', 'jobs.enqueue', 'jobs.run', 'analytics.datasets.compact', 'epistemic.record', 'graph.project', 'graph.execute', 'graph.upsert', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
       action
     )
   ) {

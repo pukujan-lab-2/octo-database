@@ -452,5 +452,95 @@ test.describe('DuckLake ACID snapshots, time-travel & Parquet+Zstd compaction (S
       data: {},
     });
     expect(memberCompact.status()).toBe(403);
+
+    // Registering a brand-new slug with a stale expectedSnapshotId returns
+    // 409 SNAPSHOT_CONFLICT without leaving an empty octo.datasets row behind.
+    const ghostSlug = 'never-created-dataset';
+    const ghostReg = await request.post(`/api/workspaces/${workspaceId}/datasets`, {
+      headers: bearer(rwKey.rawSecret),
+      data: {
+        dataset: ghostSlug,
+        name: 'Ghost',
+        format: 'parquet',
+        schema: FIXTURE_SCHEMA,
+        provenance: { source: 'e2e-m9', exportedAt: '2026-12-07T00:00:00Z' },
+        expectedSnapshotId: randomUUID(),
+        parts: [await partPayload('2026-01-31', V1_ROWS)],
+      },
+    });
+    expect(ghostReg.status()).toBe(409);
+    expect(((await ghostReg.json()) as { error: string }).error).toBe('SNAPSHOT_CONFLICT');
+    const ghostSnaps = await request.get(`/api/workspaces/${workspaceId}/datasets/${ghostSlug}/snapshots`, {
+      headers: bearer(readKey.rawSecret),
+    });
+    expect(ghostSnaps.status()).toBe(404);
+  });
+
+  test('a workspace member with write scope can register and append datasets under octo_app RLS, while compact stays operator-only', async ({
+    request,
+  }) => {
+    const owner = await createGuest(request, 'member-rls-owner');
+    const member = await createGuest(request, 'member-rls-member');
+    const workspaceId = owner.workspace.id;
+    const slug = 'member-owned-events';
+
+    const addMember = await request.post(`/api/workspaces/${workspaceId}/members`, {
+      headers: bearer(owner.sessionToken),
+      data: { email: member.principal.email, role: 'member', confirmSecret: CONFIRM_SECRET },
+    });
+    expect(addMember.status()).toBe(201);
+
+    const memberWriteKey = await mintKey(request, member.sessionToken, workspaceId, ['read', 'write']);
+
+    // Member registers v1 cleanly under octo_app RLS (records analytics_snapshots seq 1).
+    const reg1 = await request.post(`/api/workspaces/${workspaceId}/datasets`, {
+      headers: bearer(memberWriteKey.rawSecret),
+      data: {
+        dataset: slug,
+        name: 'Member Events',
+        format: 'parquet',
+        schema: FIXTURE_SCHEMA,
+        provenance: { source: 'e2e-m9-member', exportedAt: '2026-12-07T00:00:00Z' },
+        parts: [await partPayload('2026-01-31', V1_ROWS)],
+      },
+    });
+    expect(reg1.status()).toBe(201);
+    const body1 = (await reg1.json()) as { snapshot: SnapshotSummary };
+    expect(body1.snapshot.snapshotSeq).toBe(1);
+    expect(body1.snapshot.operation).toBe('register');
+
+    // Member appends v2 cleanly under octo_app RLS (records analytics_snapshots seq 2).
+    const reg2 = await request.post(`/api/workspaces/${workspaceId}/datasets`, {
+      headers: bearer(memberWriteKey.rawSecret),
+      data: {
+        dataset: slug,
+        name: 'Member Events',
+        format: 'parquet',
+        schema: FIXTURE_SCHEMA,
+        provenance: { source: 'e2e-m9-member', exportedAt: '2026-12-07T00:00:00Z' },
+        append: true,
+        expectedSnapshotId: body1.snapshot.id,
+        parts: [await partPayload('2026-02-28', V2_ROWS)],
+      },
+    });
+    expect(reg2.status()).toBe(201);
+    const body2 = (await reg2.json()) as { snapshot: SnapshotSummary };
+    expect(body2.snapshot.snapshotSeq).toBe(2);
+    expect(body2.snapshot.operation).toBe('append');
+
+    // Member can list snapshots (200), but compaction remains operator+ only (403).
+    const snaps = await request.get(`/api/workspaces/${workspaceId}/datasets/${slug}/snapshots`, {
+      headers: bearer(memberWriteKey.rawSecret),
+    });
+    expect(snaps.status()).toBe(200);
+    expect(
+      ((await snaps.json()) as { snapshots: SnapshotSummary[] }).snapshots.map((s) => s.snapshotSeq)
+    ).toEqual([1, 2]);
+
+    const compactDenied = await request.post(`/api/workspaces/${workspaceId}/datasets/${slug}/compact`, {
+      headers: bearer(memberWriteKey.rawSecret),
+      data: {},
+    });
+    expect(compactDenied.status()).toBe(403);
   });
 });

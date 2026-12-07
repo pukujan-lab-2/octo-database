@@ -375,6 +375,52 @@ describe('DuckDB Parquet+Zstd small-file compaction', () => {
       expect(await STORE.head(key)).toBeGreaterThan(0);
     }
   });
+
+  it('cleans up only the newly uploaded compacted object when commitCompaction throws and preserves all prior parts', async () => {
+    const partKeys: string[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      const key = `workspaces/${WORKSPACE}/lake/throw-cleanup/v2/dt=2026-0${i + 1}-01/part-${randomUUID()}.parquet`;
+      await STORE.put(key, await parquetBytes(PART_ROWS[i]!), 'application/vnd.apache.parquet');
+      partKeys.push(key);
+    }
+
+    const latest = makeSnapshot({
+      dataset: 'throw-cleanup',
+      version: 2,
+      snapshotSeq: 2,
+      operation: 'append',
+      partKeys,
+      fileCount: 2,
+      rowCount: 4,
+    });
+
+    let uploadedKey: string | null = null;
+    await expect(
+      compactDatasetSnapshot(
+        {
+          workspaceId: WORKSPACE,
+          datasetSlug: 'throw-cleanup',
+          createdBy: randomUUID(),
+          expectation: {},
+          store: STORE,
+        },
+        {
+          loadLatestSnapshot: async () => latest,
+          commitCompaction: async (input) => {
+            uploadedKey = input.partKey;
+            expect(await STORE.head(input.partKey)).toBeGreaterThan(0);
+            throw new Error('simulated DB failure during compaction commit');
+          },
+        }
+      )
+    ).rejects.toThrow(/simulated DB failure/);
+
+    expect(uploadedKey).toBeTruthy();
+    expect(await STORE.get(uploadedKey!)).toBeNull();
+    for (const key of partKeys) {
+      expect(await STORE.head(key)).toBeGreaterThan(0);
+    }
+  });
 });
 
 describe('analytics_query job time-travel snapshot pinning', () => {

@@ -4881,6 +4881,17 @@ export async function dbRegisterDatasetVersion(
       ).rows[0] as { id: string } | undefined;
 
       if (!dataset) {
+        // Enforce optimistic-concurrency expectation before inserting a new
+        // octo.datasets row so a stale expectedSnapshotId/Seq never leaves an
+        // empty dataset row behind.
+        const preCheck = checkSnapshotExpectation(null, {
+          expectedSnapshotId: input.expectedSnapshotId,
+          expectedSnapshotSeq: input.expectedSnapshotSeq,
+        });
+        if (!preCheck.ok) {
+          return { status: 'snapshot_conflict' as const, message: preCheck.reason };
+        }
+
         const inserted = await tx.query(
           `INSERT INTO octo.datasets (workspace_id, slug, name, created_by)
            VALUES ($1, $2, $3, $4)

@@ -7,6 +7,7 @@ import {
   sha256Hex,
   ZSTD_MIN_BYTES,
 } from '../../src/storage/compression';
+import { getWorkspaceGallery } from '../../src/media/gallery-service';
 import { getWorkspaceFile } from '../../src/storage/file-service';
 import type { R2StorageProvider } from '../../src/storage/r2-client';
 
@@ -263,6 +264,82 @@ describe('storage compression policy (Slice M6)', () => {
       const result = await getWorkspaceFile(supabase, r2, testPrincipal, 'ws-1', 'file-zstd-1');
       expect(result.downloadUrl).toBe('/api/files/content?fileId=file-zstd-1&workspaceId=ws-1');
       expect(r2.generatePresignedDownloadUrl).not.toHaveBeenCalled();
+    });
+
+    it('routes zstd-compressed image/svg+xml in getWorkspaceGallery through /api/files/content instead of raw R2 URL', async () => {
+      const makeChain = (result: unknown) => {
+        const chain: Record<string, unknown> = {};
+        chain['select'] = () => chain;
+        chain['eq'] = () => chain;
+        chain['order'] = async () => ({ data: result, error: null });
+        chain['single'] = async () => ({ data: result, error: null });
+        chain['maybeSingle'] = async () => ({ data: result, error: null });
+        return chain;
+      };
+      const supabase = {
+        auth: {
+          getUser: async () => ({ data: { user: { id: 'auth-user-1' } }, error: null }),
+        },
+        schema: () => ({
+          from: (table: string) => {
+            if (table === 'workspaces') {
+              return makeChain({
+                id: 'ws-1',
+                slug: 'ws-1',
+                name: 'WS 1',
+                description: null,
+                created_by: 'user-1',
+                created_at: '2026-01-01T00:00:00Z',
+                updated_at: '2026-01-01T00:00:00Z',
+              });
+            }
+            if (table === 'principals') return makeChain({ id: 'user-1' });
+            if (table === 'workspace_members') return makeChain({ role: 'owner' });
+            return makeChain([
+              {
+                id: 'svg-zstd-1',
+                workspace_id: 'ws-1',
+                name: 'diagram.svg',
+                mime_type: 'image/svg+xml',
+                size_bytes: 4096,
+                storage_key: 'workspaces/ws-1/svg-zstd-1/diagram.svg',
+                archive_state: 'active_r2',
+                compression_algorithm: 'zstd',
+                upload_status: 'ready',
+                created_at: '2026-01-01T00:00:00Z',
+              },
+              {
+                id: 'png-raw-1',
+                workspace_id: 'ws-1',
+                name: 'photo.png',
+                mime_type: 'image/png',
+                size_bytes: 2048,
+                storage_key: 'workspaces/ws-1/png-raw-1/photo.png',
+                archive_state: 'active_r2',
+                compression_algorithm: 'none',
+                upload_status: 'ready',
+                created_at: '2026-01-01T00:00:00Z',
+              },
+            ]);
+          },
+        }),
+      } as unknown as Parameters<typeof getWorkspaceGallery>[0];
+
+      const r2 = {
+        generatePresignedDownloadUrl: vi.fn(async (key: string) => `https://r2.example/${key}`),
+      } as unknown as R2StorageProvider;
+
+      const items = await getWorkspaceGallery(supabase, r2, testPrincipal, 'ws-1');
+      expect(items).toHaveLength(2);
+      const svg = items.find((i) => i.id === 'svg-zstd-1')!;
+      const png = items.find((i) => i.id === 'png-raw-1')!;
+      expect(svg.fullUrl).toBe('/api/files/content?fileId=svg-zstd-1&workspaceId=ws-1');
+      expect(png.fullUrl).toBe('https://r2.example/workspaces/ws-1/png-raw-1/photo.png');
+      expect(r2.generatePresignedDownloadUrl).toHaveBeenCalledTimes(1);
+      expect(r2.generatePresignedDownloadUrl).toHaveBeenCalledWith(
+        'workspaces/ws-1/png-raw-1/photo.png',
+        3600
+      );
     });
   });
 });

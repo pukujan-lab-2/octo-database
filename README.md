@@ -36,16 +36,22 @@ workspace holds what the project and its agents need:
   `files`-scoped signed `mediaUrl` handles). Run isolated per-workspace,
   per-namespace **ArcadeDB (Apache 2.0)** property graphs (OpenCypher, SQL, and
   Gremlin) alongside the bitemporal epistemic ledger (`ledger` namespace).
-- **Analytics**: immutable Parquet dataset versions and named DuckDB queries.
+- **Analytics**: DuckLake ACID snapshots (`octo.analytics_snapshots`), time-travel
+  queries, Parquet+Zstd small-file compaction, immutable dataset versions, and
+  named DuckDB queries.
 - **Traces and evals**: agents send OpenTelemetry traces with their Octo key, and
   each workspace gets its own Phoenix project.
 - **A vault**: store vendor keys once; agents call vendor APIs through a relay
   without seeing the secret.
-- **Files**: upload, publish, share, and archive, on Cloudflare R2 with Google
-  Drive as the cold tier.
-- **One API for people and agents**: HTTP, MCP, and SQL go through the same
-  authorization, with Row-Level Security underneath. Master database and cloud
-  credentials stay on the server.
+- **Files**: upload (including direct presigned R2 uploads), selective Zstd L3
+  compression with real SHA-256 checksums, unified `file_variants` (opt-in media
+  optimization, off by default), publish, share, and R2 `STANDARD_IA` cold
+  tiering with cold-aware multimodal RAG rehydration (plus optional Google Drive
+  archival).
+- **One API for people and agents**: HTTP, MCP (`/mcp`, `/mcp?mode=thin`, and
+  `/mcp?surfaces=...`), and SQL go through the same authorization, with
+  Row-Level Security underneath. Master database and cloud credentials stay on
+  the server.
 
 Each piece runs on ordinary open-source or provider infrastructure, so it stays
 replaceable.
@@ -70,11 +76,11 @@ replaceable.
 | **Members** | The owner or an admin adds, changes, or removes a workspace member by Google email; an addition for someone who has not signed in yet waits for their first Google sign-in |
 | **Provisioned databases** | Each workspace gets its own PostgreSQL database and scoped role at creation; reach it by connection string (returned once) or the SQL surface |
 | **SQL surface** | `POST /api/workspaces/<id>/query` runs SQL with just an API key — no host, port, or connection string |
-| **Files** | Upload, list, download, delete, thumbnails, and short-lived signed URLs, backed by R2 |
+| **Files** | Upload (inline or direct presigned R2 `/api/files/uploads/init` + `/complete`), selective Node 22 Zstd L3 compression, real SHA-256 `content_hash`, unified `octo.file_variants` (opt-in OFF-by-default FFmpeg/Sharp/QPDF optimization + remote offload hook), list, download (`?variant=`), delete, thumbnails, and short-lived signed URLs, backed by R2 |
 | **Publishing** | Copy one file to the public bucket and get a stable HTTPS URL; unpublish reverses it |
-| **Archival** | Move files to Google Drive cold storage and restore them on demand |
-| **Gallery and shares** | Image and video gallery with thumbnails, plus scoped public share links |
-| **Analytics** | Register immutable Parquet dataset versions, run named query specs through DuckDB, fetch result artifacts |
+| **Cold tiering & archival** | Move infrequently accessed R2 objects to `STANDARD_IA` (`POST /api/files/:id/tier`, `128 KiB` min size) with transparent rehydration in cold-aware multimodal RAG (`storageTier` annotation + `last_accessed_at` tracking); optional Google Drive archival when configured (disabled by default) |
+| **Gallery and shares** | Image and video gallery with thumbnails (Zstd-aware routing via `/api/files/content`), plus scoped public share links |
+| **Analytics (DuckLake)** | Register immutable Zstd-compressed Parquet dataset versions, ACID snapshots (`octo.analytics_snapshots`) with time-travel queries (`snapshotId`/`snapshotSeq`), small-file compaction (`POST .../compact`), named query specs through DuckDB, and scheduled workspace DB sinks |
 | **Retrieval (RAG v2)** | Collection-scoped, metadata-filtered hybrid search (ParadeDB BM25 + VectorChord RaBitQ `halfvec(1024)`), batch ingest, `externalId` upsert, dual `text`/`multimodal` spaces (`Qwen3-VL-Embedding-2B` + visual rerank failover), and `files`-scoped signed `mediaUrl` handles |
 | **Epistemic ledger** | Bitemporal claims, beliefs, and evidence with as-of queries; a correction is a new row, never a rewrite |
 | **Graph (ArcadeDB)** | Isolated per-workspace, per-namespace Apache 2.0 ArcadeDB databases with per-DB `_ro`/`_rw` users, read/write OpenCypher/SQL/Gremlin, structured batch upsert, schema introspection, and a reserved rebuildable `ledger` projection namespace |
@@ -83,7 +89,8 @@ replaceable.
 | **Jobs and operations** | Background job queue plus classified operational failure events and summaries |
 | **Credential vault** | Store credentials, mint leases, and relay working keys to vendor APIs over HTTP or WebSocket without handing plaintext to an agent; the auth scheme (`bearer`, `token`, `x-api-key`, `basic`, `query`, `body_json`, `path`) is fixed when the lease is minted and shown as `proxy.authScheme` |
 | **API keys** | Account-wide or workspace-scoped keys over four real scopes, named key classes, MFA step-up, and a human confirmation gate on creation |
-| **MCP server** | 49 tools over Streamable HTTP at `/mcp`, with OAuth 2.1 authorization for hosted clients |
+| **MCP server** | 49 tools over Streamable HTTP at `/mcp` (plus `/mcp?mode=thin` 5-tool progressive discovery cutting `tools/list` by 94.24% with capability-filtered `search_tools` + `blockedMatches`, `/mcp?surfaces=...` surface scoping, `whoami` workspace-scoped `limitations`, OAuth 2.1, and on-demand Promptfoo cold-start evals in `evals/mcp-cold-start/`) |
+| **Multi-instance runtime** | Stateless Postgres-backed confirm challenges & 15-minute confirm windows (`octo.confirm_challenges`, `octo.confirm_windows`) and `OCTO_ROLE=api\|worker\|all` process role split |
 | **Control dashboard** | Overview, files, gallery, analytics, operations, access, vault, and services views, with switchable design systems |
 
 Capability discovery is live: `GET /api/capabilities` returns the actions,
@@ -97,7 +104,7 @@ anything its provider configuration cannot serve.
 | Surface | How to reach it |
 |---|---|
 | **HTTP API** | `https://<host>/api/...` with `Authorization: Bearer octo_live_...` |
-| **MCP** | `POST /mcp` (Streamable HTTP); bearer key or OAuth access token |
+| **MCP** | `POST /mcp` (Streamable HTTP; supports `?mode=thin` for 5-tool progressive discovery and `?surfaces=rag,graph,files` scoping); bearer key or OAuth access token |
 | **SQL** | `POST /api/workspaces/<id>/query`, or a direct Postgres connection from the provisioning call |
 | **Web UI** | The dashboard served at the site root |
 
@@ -167,6 +174,7 @@ npm run typecheck         # TypeScript
 npm run lint:imports      # dependency-cruiser layer rule
 npm run verify:quint      # Quint multi-component formal specs (safe + negative controls)
 npm test                  # Vitest unit and integration tests
+npm run eval:mcp          # On-demand Promptfoo cold-start MCP evals (see evals/mcp-cold-start/README.md)
 
 python scripts/check_json.py
 python -m unittest discover -s tests -v

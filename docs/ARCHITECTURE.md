@@ -86,7 +86,9 @@ What `octo_service` still does on a request: login and key lookup before an iden
 
 ### Files
 
-Upload (`src/routes/files.ts`) writes the bytes to R2 first, then the catalog row, and deletes the object if the row fails. Publishing copies the object to the public bucket and returns `<public base>/<fileId>` (`src/storage/publish-service.ts`). Archiving moves cold files to Google Drive: copy, verify by SHA-256, record the state, then delete the R2 copy. Restoring copies back and keeps the Drive copy (`src/storage/archive-service.ts`). Archive and restore run as queued jobs (`src/jobs/worker.ts`); the queue drains every minute and the retention sweep runs hourly (`src/server/queue.ts`). File states: `active_r2`, `archiving`, `archived_drive`, `restoring`, `reconciliation_required`.
+Upload (`src/routes/files.ts`) computes a real SHA-256 `content_hash`, applies selective native Node 22 `node:zlib` Zstd L3 compression (`src/storage/compression.ts`, skipping already-compressed formats and storing `content_encoding`), writes bytes to R2 first, then writes the catalog row (cleaning up the object if the row fails). Large files can stream directly to R2 via presigned uploads (`POST /api/files/uploads/init` → client `PUT` → `POST /api/files/uploads/complete`, pinning `expectedSha256`, with `409 UPLOAD_PENDING` until completed). Unified derived variants (`octo.file_variants`, RLS + `tenant_scope_fence`) store thumbnails and opt-in media optimizations (`src/media/video-transcode.ts`: `web_1080p`, `web_720p`, `web_opus`, `web_webp` with EXIF strip, `pdf_optimized`) — transcoding is **off by default** (`OCTO_VIDEO_TRANSCODE_ENABLED=false`), CPU-capped (`-threads` clamped `1..4`, concurrency `1`, shrink-only), and supports a remote offload hook (`OCTO_VIDEO_TRANSCODE_URL`). Gallery routes serve Zstd-stored assets through `/api/files/content` for transparent decompression (`?variant=` selects a derived variant).
+
+Publishing copies the object to the public bucket and returns `<public base>/<fileId>` (`src/storage/publish-service.ts`). **R2 Infrequent Access (`STANDARD_IA`) tiering** (`src/storage/tiering.ts`, `POST /api/files/:id/tier`) transitions eligible R2 objects (`>= 128 KiB`, idempotent on same-tier calls) between `standard` and `standard_ia` while tracking `last_accessed_at`; cold-aware multimodal RAG annotates results with `storageTier` and rehydrates IA objects transparently (`503 ARCHIVE_UNAVAILABLE` if archived to Drive while Drive is disabled). Optional Google Drive archival (`src/storage/archive-service.ts`, disabled unless Drive credentials are set) moves cold files to Drive (copy, verify SHA-256, record state, delete R2 copy) and restores on demand via queued jobs (`src/jobs/worker.ts`, 1-minute drain, hourly retention sweep). File states: `active_r2`, `archiving`, `archived_drive`, `restoring`, `reconciliation_required`.
 
 ### Document search (RAG v2 & multimodal)
 
@@ -109,7 +111,7 @@ Claims, evidence, beliefs and their links are recorded in Postgres with valid ti
 
 ### Analytics
 
-A workspace registers Parquet datasets stored at `workspaces/<ws>/lake/<slug>/v<n>/…` in R2 (`src/analytics/`). Queries are saved specs: one `SELECT` with typed parameters, validated against the dataset's schema. Each run starts a fresh in-process DuckDB that mounts the Parquet parts as a view. `append: true` adds a partition to the newest version. A schedule (checked every 60 s) runs a spec when a new dataset version lands and writes the result into `analytics.<table>` in the workspace's own database, as that workspace's role (`src/analytics/sink.ts`).
+A workspace registers Zstd-compressed Parquet datasets stored at `workspaces/<ws>/lake/<slug>/v<n>/…` in R2 (`src/analytics/`). Every dataset registration, append, and compaction commits an ACID **DuckLake snapshot** in `octo.analytics_snapshots` (`src/analytics/snapshots.ts`, RLS + `tenant_scope_fence`, `SELECT ... FOR UPDATE`, `UNIQUE (dataset_id, snapshot_seq)`), exposing `GET /api/workspaces/:id/datasets/:slug/snapshots`, time-travel queries (`snapshotId` or `snapshotSeq`), and small-file Parquet+Zstd compaction (`POST .../compact`, `409 SNAPSHOT_CONFLICT` on concurrent writes, preserving historical parts for time travel). Queries are saved specs: one `SELECT` with typed parameters, validated against the dataset's schema. Each run starts a fresh in-process DuckDB that mounts the snapshot's Parquet parts as a view and writes derived Parquet outputs with explicit `COMPRESSION ZSTD`. `append: true` adds a partition to the newest version. A schedule (checked every 60 s) runs a spec when a new dataset version lands and writes the result into `analytics.<table>` in the workspace's own database, as that workspace's role (`src/analytics/sink.ts`).
 
 ### Agent traces
 
@@ -130,11 +132,15 @@ The relay (`/api/vault/relay/<route>`, `src/routes/vault-relay.ts`) swaps the le
 
 ## MCP
 
-`src/mcp/server.ts` builds one MCP server with 49 tools: workspaces, keys, workspace SQL, files, documents and search (RAG v2 + multimodal), the ledger and ArcadeDB graph, ops, and analytics. It runs two ways: Streamable HTTP at `/mcp` (stateless, a fresh server per request) and stdio (`npm run mcp`).
+`src/mcp/server.ts` builds one MCP server with 49 tools across 11 allowlisted surfaces (`workspaces`, `keys`, `sql`, `files`, `rag`, `graph`, `ledger`, `analytics`, `ops`, `traces`, `ux`) plus `core` (`guide`, `whoami`, `room_brief`). It runs two ways: Streamable HTTP at `/mcp` (stateless, a fresh server per request) and stdio (`npm run mcp`).
 
 **The MCP adapter adds no policy of its own.** Each tool calls the HTTP API over loopback with the caller's own token (`src/mcp/client.ts`), so a tool is refused exactly when the matching route would be.
 
-**Keeping the tool list small.** At connect time the server asks `GET /api/capabilities` what the token may do and hides every tool it cannot use (`restrictToCapabilities`, #345). A read-only key never sees `delete_file`. Results are compact JSON. Instead of long tool descriptions, `guide(topic)` returns usage notes on demand (`workspaces`, `ledger`, `analytics`, `keys`). Four tools are always listed: `guide`, `whoami`, `mint_key` and `query_workspace`. Traces and UX analytics have no MCP tools; agents send spans over OTLP.
+**Keeping the tool list small and dumb-agent-safe:**
+- **Capability gating (`restrictToCapabilities`):** At connect time the server asks `GET /api/capabilities` what the token may do and hides every tool it cannot use. A read-only key never sees `delete_file`; a workspace-scoped key never sees `create_workspace` and receives an explicit `limitations` hint in `whoami` so multi-connector agents do not substitute another app's `*_create_workspace` tool.
+- **Thin progressive discovery (`/mcp?mode=thin`):** Exposes only 5 tools (`guide`, `whoami`, `room_brief`, `search_tools`, `call_tool`), cutting `tools/list` JSON payload by **94.24%** (`42,027 B → 2,419 B`). `search_tools` returns matching allowed tools with `exampleArgs` + JSON input schemas, plus `blockedMatches` (name, surface, and explicit refusal reason without schemas) for capability-disabled Octo tools so weak models stop immediately instead of looping or jumping connectors; `call_tool` validates arguments with Zod and fails closed on disallowed tools.
+- **Surface scoping (`/mcp?surfaces=rag,graph,files`):** Exposes only the requested allowlisted surfaces plus `core`; unknown surfaces or invalid `mode` values fail closed with HTTP `400` (`INVALID_MCP_SURFACE` / `INVALID_MCP_MODE`) before server creation.
+- **On-demand guides & cold-start evals:** `guide(topic)` returns concise usage notes and literal 1-line JSON examples (`brief`, `workspaces`, `files`, `rag`, `graph`, `ledger`, `analytics`, `traces`, `ux`, `recipes`, `vault`, `keys`). On-demand Promptfoo + OTLP/Phoenix cold-start evals live in `evals/mcp-cold-start/` (`npm run eval:mcp`).
 
 ## Code layout
 
@@ -216,4 +222,4 @@ These are true of `main` today. Each is a fact to plan around, not a decision. T
 - **Deleting a workspace leaves its files** in R2 and Drive and reports them as `orphanedObjects`. Deleting an archived file does not delete its Drive copy.
 - **Revoking a key needs the `delete` scope but no confirmation.**
 - **Google sign-in sends no OAuth `state` parameter**, and reads the `id_token` without checking its signature (it comes straight from Google's token endpoint).
-- **`files.content_hash` is not a hash**; it holds `stored-<bytes>`. The real SHA-256 is `archive_hash`.
+- **Pre-M6 legacy rows in `octo.files` may retain `stored-<bytes>` in `content_hash`**; all new uploads since Slice M6 compute and store real SHA-256 checksums in `content_hash`.

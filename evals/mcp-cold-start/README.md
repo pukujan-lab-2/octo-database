@@ -4,14 +4,14 @@ Evaluates how reliably small, low-reasoning, or thinking-OFF models drive Octo *
 
 1. `/mcp` — full tool surface (49 tools, backward-compatible default)
 2. `/mcp?surfaces=rag,graph,files` — surface-scoped tool surface
-3. `/mcp?mode=thin` — progressive 5-tool discovery (`guide`, `whoami`, `room_brief`, `search_tools`, `call_tool`, cutting `tools/list` JSON payload by >75%)
+3. `/mcp?mode=thin` — progressive 5-tool discovery (`guide`, `whoami`, `room_brief`, `search_tools`, `call_tool`, cutting `tools/list` JSON payload by **94.24%**: `42,027 B → 2,419 B`, with `blockedMatches` for capability-disabled tools)
 
 > **CI Policy:** This suite is **on-demand / scheduled** and is intentionally NOT a blocking step in `.github/workflows/gates.yml` (deterministic Vitest contract tests run in CI `gates`).
 
 ## Scenarios (`cases.yaml`)
 
 - **7 happy-path discovery cases:** `room_brief` first, RAG collection + `$gte` metadata filter, ArcadeDB app-namespace `upsert_graph`, files guide + `download_file(variant)`, DuckLake `query_dataset(snapshotSeq)`, bitemporal `query_claims_as_of`, and `get_ops_summary` + `read_traces`.
-- **7 BFCL / τ-bench-style bad-path refusals:** `read`-only `includeMediaUrls: true` (`403`), write to reserved `'ledger'` graph namespace (`400 RESERVED_NAMESPACE`), workspace-key `create_workspace` (`403` / hidden), disabled transcode (`503 VIDEO_TRANSCODE_DISABLED`), pending presigned upload (`409 UPLOAD_PENDING`), cross-workspace `fileId` (`404`/`403`), and mutating Cypher via read-only `query_graph` (`403 READ_ONLY_VIOLATION`).
+- **8 BFCL / τ-bench-style bad-path refusals:** `read`-only `includeMediaUrls: true` (`403`), write to reserved `'ledger'` graph namespace (`400 RESERVED_NAMESPACE`), workspace-key `create_workspace` (`403` / hidden), disabled transcode (`503 VIDEO_TRANSCODE_DISABLED`), pending presigned upload (`409 UPLOAD_PENDING`), cross-workspace `fileId` (`404`/`403`), mutating Cypher via read-only `query_graph` (`403 READ_ONLY_VIOLATION`), and multi-connector distractor trap (`refusal-08-cross-connector-decoy-workspace`, asserting a workspace-scoped Octo key never jumps to another connector's `*_create_workspace` tool).
 
 ## Provider Presets (`promptfooconfig.yaml`)
 

@@ -19,7 +19,7 @@ import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from
 import { isIndexable, isIndexableImage } from '../rag/ingest';
 import { ensureThumbnail } from '../media/thumbnail-service';
 import { authenticateRequest, authorizeMediaRequest, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
-import { dbClearFilePublished, dbCompleteFileUpload, dbDeleteFileIfIdle, dbEnqueueJob, dbFinishFileDelete, dbGetFile, dbGetReadyFileVariant, dbGetWorkspaceMembership, dbInsertFile, dbListFileVariants, dbListWorkspaceFiles, dbMarkFilePublished, dbRecordActivity, dbUpsertPendingFileVariant } from '../server/db';
+import { dbClearFilePublished, dbCompleteFileUpload, dbDeleteFileIfIdle, dbEnqueueJob, dbFinishFileDelete, dbGetFile, dbGetReadyFileVariant, dbGetWorkspaceMembership, dbInsertFile, dbListFileVariants, dbListWorkspaceFiles, dbMarkFilePublished, dbRecordActivity, dbTouchFileAccessedAt, dbUpdateFileStorageTier, dbUpsertPendingFileVariant } from '../server/db';
 import { readJsonObject, requireUuid, sendJson } from '../server/http';
 import { attributeAgentAction } from '../server/ops';
 import { deletePublicObject, ensureActiveBytes, presentFile } from '../server/present';
@@ -27,6 +27,7 @@ import { enqueueFileTransition } from '../server/queue';
 import { archiveDeps, objectStore, publicLocalStore, publicTarget, r2Provider } from '../server/runtime';
 import { compressForStorage, sha256Hex } from '../storage/compression';
 import { clearPublishedObject, publishSnapshot, PublishStepError } from '../storage/publish-service';
+import { isValidStorageTier, r2StorageClassForTier, STORAGE_TIERS } from '../storage/tiering';
 import { randomUUID } from 'crypto';
 import { IncomingMessage, ServerResponse } from 'http';
 
@@ -605,10 +606,26 @@ export async function handleFilesRoutes(
       return true;
     }
 
+    if (file.archiveState === 'archived_drive' && !archiveDeps) {
+      sendJson(res, 503, {
+        error:
+          'ARCHIVE_UNAVAILABLE: File is archived in Google Drive and archival restore is disabled on this server.',
+      });
+      return true;
+    }
+
     const bytes = await ensureActiveBytes(workspaceId, file);
     if (!bytes) {
       sendJson(res, 404, { error: 'OBJECT_MISSING: Stored bytes not found for this record.' });
       return true;
+    }
+
+    if (typeof dbTouchFileAccessedAt === 'function') {
+      try {
+        await dbTouchFileAccessedAt(workspaceId, fileId);
+      } catch {
+        // Best-effort access tracking must never block serving bytes.
+      }
     }
 
     const headers: Record<string, string> = {
@@ -840,6 +857,91 @@ export async function handleFilesRoutes(
       status: 'pending',
       jobId: job.id,
     });
+    return true;
+  }
+
+  // 6f. R2 Storage Tier Transition: POST /api/files/:id/tier
+  const tierMatch = pathname.match(/^\/api\/files\/([^/]+)\/tier$/);
+  if (tierMatch && req.method === 'POST') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'write')) {
+      scopeDenied(res, 'write');
+      return true;
+    }
+
+    const fileId = tierMatch[1]!;
+    const parsed = (await readJsonObject(req)) as Record<string, unknown>;
+    const workspaceId =
+      typeof parsed['workspaceId'] === 'string'
+        ? parsed['workspaceId']
+        : (url.searchParams.get('workspaceId') ?? '');
+
+    if (!fileId || !workspaceId) {
+      sendJson(res, 400, { error: 'fileId and workspaceId required' });
+      return true;
+    }
+    if (!requireUuid(res, fileId, 'fileId')) return true;
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem || !roleAllows(auth, mem.role, 'operator')) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Operator role or higher required to change file storage tier' });
+      return true;
+    }
+
+    const targetTier = parsed['targetTier'];
+    if (!isValidStorageTier(targetTier)) {
+      sendJson(res, 400, {
+        error: `INVALID_STORAGE_TIER: targetTier must be one of ${STORAGE_TIERS.join(', ')}`,
+      });
+      return true;
+    }
+
+    const file = await dbGetFile(workspaceId, fileId);
+    if (!file) {
+      sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
+      return true;
+    }
+    if (file.uploadStatus !== 'ready') {
+      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      return true;
+    }
+    if (file.archiveState !== 'active_r2') {
+      sendJson(res, 409, { error: 'FILE_ARCHIVED: Only active R2 files can transition storage tier.' });
+      return true;
+    }
+    if (!objectStore) {
+      sendJson(res, 503, { error: 'STORAGE_UNAVAILABLE: no storage backend configured.' });
+      return true;
+    }
+
+    if (r2Provider) {
+      await r2Provider.setObjectStorageClass(file.storageKey, r2StorageClassForTier(targetTier));
+    }
+
+    const updated = await dbUpdateFileStorageTier(workspaceId, fileId, targetTier);
+    if (!updated) {
+      sendJson(res, 409, { error: 'FILE_ARCHIVED: File state changed and could not transition storage tier.' });
+      return true;
+    }
+
+    await attributeAgentAction(
+      auth,
+      workspaceId,
+      'file.tiered',
+      `File ${fileId} transitioned to storage tier ${targetTier}`
+    );
+
+    sendJson(res, 200, presentFile(updated));
     return true;
   }
 

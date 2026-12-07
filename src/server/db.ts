@@ -567,6 +567,9 @@ export interface InsertedFileRecord {
   originalSha256: string | null;
   storedSha256: string | null;
   uploadStatus: 'pending' | 'ready' | 'failed';
+  storageTier: 'standard' | 'infrequent_access';
+  tieredAt: string | null;
+  lastAccessedAt: string | null;
   mimeType: string;
   storageKey: string;
 }
@@ -609,6 +612,9 @@ export async function dbInsertFile(
       original_sha256 AS "originalSha256",
       stored_sha256 AS "storedSha256",
       upload_status AS "uploadStatus",
+      storage_tier AS "storageTier",
+      tiered_at AS "tieredAt",
+      last_accessed_at AS "lastAccessedAt",
       mime_type AS "mimeType",
       storage_key AS "storageKey";
   `;
@@ -669,6 +675,9 @@ export async function dbCompleteFileUpload(
       original_sha256 AS "originalSha256",
       stored_sha256 AS "storedSha256",
       upload_status AS "uploadStatus",
+      storage_tier AS "storageTier",
+      tiered_at AS "tieredAt",
+      last_accessed_at AS "lastAccessedAt",
       mime_type AS "mimeType",
       storage_key AS "storageKey";
   `;
@@ -696,6 +705,9 @@ export async function dbListWorkspaceFiles(workspaceId: string): Promise<
     originalSha256: string | null;
     storedSha256: string | null;
     uploadStatus: 'pending' | 'ready' | 'failed';
+    storageTier: 'standard' | 'infrequent_access';
+    tieredAt: string | null;
+    lastAccessedAt: string | null;
     mimeType: string;
     storageKey: string;
     createdAt: string;
@@ -711,6 +723,9 @@ export async function dbListWorkspaceFiles(workspaceId: string): Promise<
            original_sha256 AS "originalSha256",
            stored_sha256 AS "storedSha256",
            upload_status AS "uploadStatus",
+           storage_tier AS "storageTier",
+           tiered_at AS "tieredAt",
+           last_accessed_at AS "lastAccessedAt",
            mime_type AS "mimeType",
            storage_key AS "storageKey", created_at AS "createdAt",
            archive_state AS "archiveState", published_at AS "publishedAt"
@@ -735,6 +750,9 @@ export async function dbGetFile(
   originalSha256: string | null;
   storedSha256: string | null;
   uploadStatus: 'pending' | 'ready' | 'failed';
+  storageTier: 'standard' | 'infrequent_access';
+  tieredAt: string | null;
+  lastAccessedAt: string | null;
   mimeType: string;
   archiveState: string;
   archiveLocator: string | null;
@@ -751,6 +769,9 @@ export async function dbGetFile(
            original_sha256 AS "originalSha256",
            stored_sha256 AS "storedSha256",
            upload_status AS "uploadStatus",
+           storage_tier AS "storageTier",
+           tiered_at AS "tieredAt",
+           last_accessed_at AS "lastAccessedAt",
            mime_type AS "mimeType", archive_state AS "archiveState",
            archive_locator AS "archiveLocator", archive_hash AS "archiveHash",
            published_at AS "publishedAt", public_key AS "publicKey",
@@ -770,6 +791,9 @@ export async function dbGetFile(
     originalSha256: string | null;
     storedSha256: string | null;
     uploadStatus: 'pending' | 'ready' | 'failed';
+    storageTier: 'standard' | 'infrequent_access';
+    tieredAt: string | null;
+    lastAccessedAt: string | null;
     mimeType: string;
     archiveState: string;
     archiveLocator: string | null;
@@ -779,6 +803,123 @@ export async function dbGetFile(
     metadata: Record<string, unknown>;
   }>(sql, [fileId, workspaceId]);
   return rows[0] ?? null;
+}
+
+/**
+ * Updates an active, ready R2 file's storage tier ('standard' | 'infrequent_access')
+ * and stamps `tiered_at = now()`, preserving `original_sha256`, `compression_algorithm`,
+ * and all other file metadata.
+ */
+export async function dbUpdateFileStorageTier(
+  workspaceId: string,
+  fileId: string,
+  targetTier: 'standard' | 'infrequent_access'
+): Promise<{
+  id: string;
+  name: string;
+  storageKey: string;
+  sizeBytes: number;
+  originalSizeBytes: number;
+  storedSizeBytes: number;
+  compressionAlgorithm: 'none' | 'zstd';
+  originalSha256: string | null;
+  storedSha256: string | null;
+  uploadStatus: 'pending' | 'ready' | 'failed';
+  storageTier: 'standard' | 'infrequent_access';
+  tieredAt: string | null;
+  lastAccessedAt: string | null;
+  mimeType: string;
+  archiveState: string;
+  publishedAt: string | null;
+  publicKey: string | null;
+} | null> {
+  const sql = `
+    UPDATE octo.files
+    SET
+      storage_tier = $3,
+      tiered_at = now(),
+      updated_at = now()
+    WHERE id = $1
+      AND workspace_id = $2
+      AND status = 'active'
+      AND upload_status = 'ready'
+      AND archive_state = 'active_r2'
+    RETURNING
+      id,
+      name,
+      storage_key AS "storageKey",
+      size_bytes::double precision AS "sizeBytes",
+      COALESCE(original_size_bytes, size_bytes)::double precision AS "originalSizeBytes",
+      COALESCE(stored_size_bytes, size_bytes)::double precision AS "storedSizeBytes",
+      compression_algorithm AS "compressionAlgorithm",
+      original_sha256 AS "originalSha256",
+      stored_sha256 AS "storedSha256",
+      upload_status AS "uploadStatus",
+      storage_tier AS "storageTier",
+      tiered_at AS "tieredAt",
+      last_accessed_at AS "lastAccessedAt",
+      mime_type AS "mimeType",
+      archive_state AS "archiveState",
+      published_at AS "publishedAt",
+      public_key AS "publicKey";
+  `;
+  const rows = await query<{
+    id: string;
+    name: string;
+    storageKey: string;
+    sizeBytes: number;
+    originalSizeBytes: number;
+    storedSizeBytes: number;
+    compressionAlgorithm: 'none' | 'zstd';
+    originalSha256: string | null;
+    storedSha256: string | null;
+    uploadStatus: 'pending' | 'ready' | 'failed';
+    storageTier: 'standard' | 'infrequent_access';
+    tieredAt: string | null;
+    lastAccessedAt: string | null;
+    mimeType: string;
+    archiveState: string;
+    publishedAt: string | null;
+    publicKey: string | null;
+  }>(sql, [fileId, workspaceId, targetTier]);
+  return rows[0] ?? null;
+}
+
+/**
+ * Stamps `last_accessed_at = now()` on an authorized file read via `/api/files/content`.
+ * Runs on the trusted service pool pinned explicitly to `(id, workspace_id)` because
+ * read-only workspace members and share tokens are authorized to read content but
+ * do not hold RLS UPDATE privileges on `octo.files`.
+ */
+export async function dbTouchFileAccessedAt(workspaceId: string, fileId: string): Promise<void> {
+  await queryService(
+    `UPDATE octo.files
+        SET last_accessed_at = now()
+      WHERE id = $1 AND workspace_id = $2 AND status = 'active'`,
+    [fileId, workspaceId]
+  );
+}
+
+/**
+ * Batch-reads live `storage_tier` and `archive_state` for a set of file IDs in one
+ * workspace (RLS-fenced). Used to annotate multimodal RAG hits when `includeMediaUrls: true`.
+ */
+export async function dbGetFileStorageStates(
+  workspaceId: string,
+  fileIds: string[]
+): Promise<Map<string, { storageTier: string; archiveState: string }>> {
+  const result = new Map<string, { storageTier: string; archiveState: string }>();
+  if (fileIds.length === 0) return result;
+  const rows = await query<{ id: string; storageTier: string; archiveState: string }>(
+    `SELECT id, storage_tier AS "storageTier", archive_state AS "archiveState"
+       FROM octo.files
+      WHERE workspace_id = $1 AND id = ANY($2::uuid[]) AND status != 'deleted'`,
+    [workspaceId, fileIds]
+  );
+  for (const row of rows) {
+    result.set(row.id, { storageTier: row.storageTier, archiveState: row.archiveState });
+  }
+  return result;
 }
 
 /**

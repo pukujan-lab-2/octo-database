@@ -160,12 +160,14 @@ describe('Multimodal embedding failover & bounded timeouts', () => {
 
   it('fails over to the second URL when the first returns 503 or rejects, MRL-truncating to 1024d', async () => {
     const called: string[] = [];
+    const bodies: Array<{ model?: string; input?: unknown }> = [];
     const wideVector = Array.from({ length: 2048 }, (_, i) => (i === 0 ? 3 : i === 1 ? 4 : 0));
 
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string, init?: RequestInit) => {
         called.push(url);
+        if (init?.body) bodies.push(JSON.parse(String(init.body)));
         expect(init?.signal).toBeDefined();
         if (url.startsWith('http://asleep-gpu.test')) {
           return new Response('service unavailable', { status: 503 });
@@ -190,6 +192,11 @@ describe('Multimodal embedding failover & bounded timeouts', () => {
 
     const res = await embedMultimodalInputs(cfg, [{ imageBase64: 'iVBORw0KGgo=', mimeType: 'image/png' }]);
     expect(called).toEqual(['http://asleep-gpu.test/v1/embeddings', 'http://fallback-gpu.test/v1/embeddings']);
+    expect(bodies[0]?.input).toEqual([
+      {
+        content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }],
+      },
+    ]);
     expect(res.vectors).toHaveLength(1);
     expect(res.vectors[0]).toHaveLength(1024);
     // MRL truncation + L2 normalization of (3, 4, 0, ...) -> (0.6, 0.8, 0, ...)
@@ -277,10 +284,12 @@ describe('Multimodal file/image/PDF-page ingest (runRagIngestJob)', () => {
     expect(writtenCalls[0]!.chunks[0]!.locator).toEqual({ bbox: [0, 0, 800, 600] });
     expect(writtenCalls[0]!.chunks[0]!.content).toContain('System architecture diagram');
     expect(writtenCalls[0]!.vectors[0]).toHaveLength(1024);
-    expect(capturedBody[0].input[0]).toEqual([
-      { type: 'text', text: 'System architecture diagram showing API and database layers' },
-      { type: 'image_url', image_url: { url: `data:image/png;base64,${pngBytes.toString('base64')}` } },
-    ]);
+    expect(capturedBody[0].input[0]).toEqual({
+      content: [
+        { type: 'text', text: 'System architecture diagram showing API and database layers' },
+        { type: 'image_url', image_url: { url: `data:image/png;base64,${pngBytes.toString('base64')}` } },
+      ],
+    });
   });
 
   it('gracefully degrades image ingest when all multimodal endpoints return 503 or are unset', async () => {

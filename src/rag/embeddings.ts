@@ -180,7 +180,7 @@ function serializeMultimodalItem(item: MultimodalInput): unknown {
         : `data:${mime};base64,${item.imageBase64}`;
       parts.push({ type: 'image_url', image_url: { url } });
     }
-    return parts;
+    return { content: parts };
   }
   return item.text ?? '';
 }

@@ -73,12 +73,17 @@ the whole job.
 The same rule covers files and media. Do not create a project bucket in R2, S3,
 or any other object store for an Octo-served project — no "media bucket", no
 "uploads bucket", no bucket with its own scoped key and custom domain. Octo's
-Files capability already stores bytes in R2 per workspace: upload, list,
-download, thumbnails, short-lived signed URLs, publish/unpublish to a public
-HTTPS URL, scoped share links, a gallery, and cold archival to Google Drive.
-Use it with the `files` scope on your workspace key: MCP `upload_file`,
-`list_files`, `download_file`; HTTP under `/api/files` (publish and unpublish
-at `/api/files/<id>/publish|unpublish`, shares at `/api/workspaces/shares`).
+Files capability already stores bytes in R2 per workspace: inline and direct
+presigned R2 uploads (`/api/files/uploads/init` + `/complete`), selective Zstd
+L3 compression with real SHA-256 checksums, unified `file_variants` (thumbnails
+plus opt-in media optimization, fetched via `download_file(variant)` or
+`?variant=`), list, download, short-lived signed URLs, publish/unpublish to a
+public HTTPS URL, scoped share links, a gallery, R2 `STANDARD_IA` cold tiering
+(`POST /api/files/<id>/tier`) with transparent rehydration, and optional Google
+Drive archival (disabled by default). Use it with the `files` scope on your
+workspace key: MCP `upload_file`, `list_files`, `download_file`; HTTP under
+`/api/files` (publish and unpublish at `/api/files/<id>/publish|unpublish`,
+shares at `/api/workspaces/shares`).
 A bucket of your own fragments the data layer exactly like a database of your
 own, and it puts raw cloud storage credentials in the project — credentials
 Octo's design keeps on the server. Study OS planned exactly this bucket before
@@ -246,11 +251,14 @@ Four rules define the surface:
   URLs or extensions, and cannot change its own settings.
 - **A registration is immutable.** A re-export is a new version (`v1`, `v2`, …); nothing
   is mutated or overwritten.
-- **Datasets grow by appending.** `POST /api/workspaces/<id>/datasets` with `"append": true`
-  and the same schema adds new `YYYY-MM-DD` partitions as the next version without
-  re-uploading the earlier ones (a partition already present answers `409
-  PARTITION_EXISTS`). Query the newest version with `"dataset": "<slug>"` instead of a
-  `datasetVersionId`; it is pinned at submission.
+- **Datasets grow by appending and support DuckLake ACID snapshots.** `POST
+  /api/workspaces/<id>/datasets` with `"append": true` and the same schema adds
+  new `YYYY-MM-DD` partitions as the next version without re-uploading the
+  earlier ones (a partition already present answers `409 PARTITION_EXISTS`).
+  Every registration, append, and compaction (`POST .../compact`, Parquet+Zstd)
+  commits an ACID snapshot (`GET /api/workspaces/<id>/datasets/<slug>/snapshots`);
+  query the newest version with `"dataset": "<slug>"`, or time-travel by passing
+  `snapshotId` or `snapshotSeq` to `query_dataset` / `POST .../analytics/queries`.
 - **Schedules write results into your database.** `POST
   /api/workspaces/<id>/analytics/schedules` takes `{ spec, dataset, params, everyMinutes,
   sink: { table, mode, keys } }` (write scope). Every `everyMinutes` (5 to 10080), once a
@@ -485,13 +493,23 @@ Each workspace gets isolated **ArcadeDB (Apache 2.0)** databases per namespace (
 - **App-owned namespaces (`default`, `code`, `editorial`, ...):** Use MCP `upsert_graph` (`POST /api/graph/upsert`) for idempotent batch nodes + direct typed edges, `execute_graph` (`POST /api/graph/execute`) for write OpenCypher / ArcadeDB SQL / Gremlin / DDL, `graph_schema` (`GET /api/graph/schema`), `list_graph_namespaces` (`GET /api/graph/namespaces`), and `query_graph` (`POST /api/graph/query`, read-only `_ro` user).
 - **Reserved `ledger` namespace:** `project_graph` (`POST /api/graph/project`) rebuilds only the reserved `ledger` namespace from canonical epistemic rows and never touches app-owned namespaces; direct writes to `namespace: 'ledger'` are refused (`400 RESERVED_NAMESPACE`).
 
-## Which MCP tool fits a need
+## Which MCP tool fits a need (and thin / surface-scoped MCP modes)
 
 The MCP `guide` tool has a `recipes` topic that maps a need to its tools (store rows,
 search documents & media, app-owned or ledger graphs, beliefs over time, totals, a failed run,
-traces and evals, UX analytics, files) and one topic per surface (`workspaces`, `rag`, `graph`,
-`ledger`, `analytics`, `traces`, `ux`, `vault`, `keys`, `brief`) for the details. The connect-time
-instructions name the topics, so an agent reads only the ones it needs.
+traces and evals, UX analytics, files) and one topic per surface (`workspaces`, `files`, `rag`,
+`graph`, `ledger`, `analytics`, `traces`, `ux`, `vault`, `keys`, `brief`) with literal 1-line
+JSON examples. The connect-time instructions name the topics, so an agent reads only the ones
+it needs.
+
+For smaller, lower-reasoning, or multi-connector agents, connect to a narrower MCP endpoint
+instead of loading all 49 tool schemas upfront:
+- **Thin mode (`/mcp?mode=thin`):** exposes only 5 tools (`guide`, `whoami`, `room_brief`,
+  `search_tools`, `call_tool`), cutting `tools/list` payload by 94.24%. `search_tools` returns
+  only allowed tools plus explicit `blockedMatches` for capability-disabled Octo tools so
+  agents never substitute another connector's tool.
+- **Surface-scoped (`/mcp?surfaces=rag,graph,files`):** exposes only the named surfaces plus
+  `core` (`guide`, `whoami`, `room_brief`); invalid surface names fail closed with `400`.
 
 ## The vault: three token families, and what each one can see
 

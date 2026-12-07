@@ -547,9 +547,15 @@ describe('Octo MCP tool surface', () => {
   it('answers guide with a topic list, then with a topic', async () => {
     const client = await connect(apiWith(200, '{}'));
     const list = JSON.parse(textOf(await client.callTool({ name: 'guide', arguments: {} })));
-    expect(list.topics).toEqual(expect.arrayContaining(['analytics', 'ledger']));
+    expect(list.topics).toEqual(expect.arrayContaining(['analytics', 'ledger', 'rag', 'graph']));
     const one = JSON.parse(textOf(await client.callTool({ name: 'guide', arguments: { topic: 'analytics' } })));
     expect(one.guide).toContain('ws:<slug>@<n>');
+    const ragGuide = JSON.parse(textOf(await client.callTool({ name: 'guide', arguments: { topic: 'rag' } })));
+    expect(ragGuide.guide).toContain('includeMediaUrls');
+    expect(ragGuide.guide).toContain('files');
+    const graphGuide = JSON.parse(textOf(await client.callTool({ name: 'guide', arguments: { topic: 'graph' } })));
+    expect(graphGuide.guide).toContain('ArcadeDB');
+    expect(graphGuide.guide).toContain('upsert_graph');
   });
 
   it('advertises every topic guide serves, and explains the vault proxy to Octo', async () => {

@@ -9,6 +9,7 @@ import { analyticsEngineStatus } from '../analytics/engine';
 import { testDbConnection } from '../server/db';
 import { getGoogleClientCredentials, getTurnstileSiteKey } from '../server/google-auth';
 import { sendJson } from '../server/http';
+import { parseOctoRole } from '../server/role';
 import { r2Provider } from '../server/runtime';
 import { IncomingMessage, ServerResponse } from 'http';
 
@@ -24,8 +25,10 @@ export async function handleHealthRoutes(
     const dbStatus = await testDbConnection();
     const r2Status = r2Provider ? await r2Provider.testConnection() : { connected: false, bucket: 'none' };
     const { clientId } = getGoogleClientCredentials();
+    const role = parseOctoRole(process.env['OCTO_ROLE']);
     sendJson(res, 200, {
       status: 'ok',
+      role,
       version: '0.1.0',
       database: dbStatus,
       r2: r2Status,

@@ -378,9 +378,21 @@ export async function handleFilesRoutes(
       return true;
     }
 
-    if (!expectedSha256 && typeof file.metadata?.['expectedSha256'] === 'string') {
-      expectedSha256 = String(file.metadata['expectedSha256']).toLowerCase();
+    const initExpectedSha256 =
+      typeof file.metadata?.['expectedSha256'] === 'string' &&
+      file.metadata['expectedSha256'].trim()
+        ? file.metadata['expectedSha256'].trim().toLowerCase()
+        : null;
+    if (initExpectedSha256 && expectedSha256 && expectedSha256 !== initExpectedSha256) {
+      sendJson(res, 422, {
+        error:
+          'CHECKSUM_MISMATCH: Complete expectedSha256 does not match the expectedSha256 pinned at upload init.',
+        expectedSha256: initExpectedSha256,
+        providedSha256: expectedSha256,
+      });
+      return true;
     }
+    expectedSha256 = expectedSha256 ?? initExpectedSha256;
 
     const headSize = await objectStore.head(file.storageKey);
     if (headSize === null) {

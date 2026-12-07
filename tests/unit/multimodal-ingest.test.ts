@@ -55,6 +55,7 @@ const dbMock = vi.hoisted(() => ({
   dbEnsureEmbeddingConfig: vi.fn(),
   dbGetArchiveRecord: vi.fn(),
   dbGetDocument: vi.fn(),
+  dbGetFileStorageStates: vi.fn(async () => new Map()),
   dbGetWorkspaceMembership: vi.fn(),
   dbListDocumentLinks: vi.fn(),
   dbListDocuments: vi.fn(),

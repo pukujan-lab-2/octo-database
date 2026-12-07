@@ -142,6 +142,7 @@ export const ROUTE_TABLE: RouteSpec[] = [
   { method: 'POST', path: '/api/files/:id/restore', tenancy: 'workspace', scope: 'write', ws: 'query', source: 'src/routes/files.ts' },
   { method: 'GET', path: '/api/files/:id/variants', tenancy: 'workspace', scope: 'read', ws: 'query', source: 'src/routes/files.ts' },
   { method: 'POST', path: '/api/files/:id/transcode', tenancy: 'workspace', scope: 'write', ws: 'body', body: { profile: 'web_1080p' }, source: 'src/routes/files.ts' },
+  { method: 'POST', path: '/api/files/:id/tier', tenancy: 'workspace', scope: 'write', ws: 'body', body: { targetTier: 'infrequent_access' }, source: 'src/routes/files.ts' },
   { method: 'GET', path: '/api/gallery', tenancy: 'workspace', scope: 'files', ws: 'query', source: 'src/routes/gallery.ts' },
 
   // Shares

@@ -39,6 +39,8 @@ vi.mock('../../src/server/db', () => ({
   dbInsertFile: vi.fn(),
   dbMarkFilePublished: vi.fn(),
   dbRecordActivity: vi.fn(),
+  dbTouchFileAccessedAt: vi.fn(),
+  dbUpdateFileStorageTier: vi.fn(),
 }));
 
 vi.mock('../../src/server/runtime', () => ({

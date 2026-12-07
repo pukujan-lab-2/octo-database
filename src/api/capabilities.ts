@@ -158,6 +158,14 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     description: 'List derived media variants and their status for a file in an authorized workspace.',
   },
   {
+    action: 'files.tier',
+    method: 'POST',
+    path: '/api/files/<fileId>/tier',
+    requiredScope: 'write',
+    description:
+      "Transition an active ready file's Cloudflare R2 storage class between 'standard' (STANDARD) and 'infrequent_access' (STANDARD_IA), preserving original bytes, SHA-256, and compression metadata. Operator role or higher.",
+  },
+  {
     action: 'jobs.list',
     method: 'GET',
     path: '/api/jobs?workspaceId=<id>',
@@ -554,7 +562,7 @@ export function capabilitiesForScopes(scopes: string[]): CapabilityDescriptor[] 
 export function minimumRoleForCapability(action: string): 'member' | 'operator' | 'admin' {
   if (['files.delete', 'rag.delete', 'ux_analytics.enable', 'workspaces.set_brief'].includes(action)) return 'admin';
   if (
-    ['files.upload', 'files.upload.init', 'files.upload.complete', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'files.transcode', 'jobs.enqueue', 'jobs.run', 'epistemic.record', 'graph.project', 'graph.execute', 'graph.upsert', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
+    ['files.upload', 'files.upload.init', 'files.upload.complete', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'files.transcode', 'files.tier', 'jobs.enqueue', 'jobs.run', 'epistemic.record', 'graph.project', 'graph.execute', 'graph.upsert', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
       action
     )
   ) {

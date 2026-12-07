@@ -51,6 +51,35 @@ export interface PublicCopyInput {
   MetadataDirective: 'REPLACE';
 }
 
+export type R2StorageClass = 'STANDARD' | 'STANDARD_IA';
+
+export interface StorageClassCopyInput {
+  Bucket: string;
+  Key: string;
+  CopySource: string;
+  StorageClass: R2StorageClass;
+  MetadataDirective: 'COPY';
+}
+
+/**
+ * Builds the in-place S3 CopyObject input to transition an object's R2 storage
+ * class between STANDARD and STANDARD_IA while preserving stored bytes,
+ * ContentType, and metadata without re-downloading.
+ */
+export function buildStorageClassCopyInput(
+  bucket: string,
+  key: string,
+  storageClass: R2StorageClass
+): StorageClassCopyInput {
+  return {
+    Bucket: bucket,
+    Key: key,
+    CopySource: encodeCopySource(bucket, key),
+    StorageClass: storageClass,
+    MetadataDirective: 'COPY',
+  };
+}
+
 /** Each path segment is encoded. Slashes between segments stay slashes. */
 export function encodeCopySource(bucket: string, key: string): string {
   const encodedKey = key
@@ -223,6 +252,22 @@ export class R2StorageProvider {
         destKey,
         contentType,
       })
+    );
+    await this.client.send(command);
+  }
+
+  /**
+   * Transitions an existing object's Cloudflare R2 storage class in-place
+   * between STANDARD and STANDARD_IA via S3 CopyObjectCommand with
+   * MetadataDirective: 'COPY', preserving exact stored bytes, ContentType,
+   * and Zstd-compressed payloads without re-downloading.
+   */
+  async setObjectStorageClass(
+    key: string,
+    storageClass: R2StorageClass
+  ): Promise<void> {
+    const command = new CopyObjectCommand(
+      buildStorageClassCopyInput(this.bucket, key, storageClass)
     );
     await this.client.send(command);
   }

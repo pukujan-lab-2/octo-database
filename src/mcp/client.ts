@@ -155,9 +155,14 @@ export class OctoApi {
     return buffer.toString('base64');
   }
 
-  downloadFile(input: { workspaceId: string; fileId: string }): Promise<string> {
+  downloadFile(input: {
+    workspaceId: string;
+    fileId: string;
+    variant?: 'web_1080p' | 'web_720p' | 'web_opus' | 'web_webp' | 'pdf_optimized';
+  }): Promise<string> {
+    const variantPart = input.variant !== undefined ? `&variant=${encodeURIComponent(input.variant)}` : '';
     return this.getBytes(
-      `/api/files/content?workspaceId=${encodeURIComponent(input.workspaceId)}&fileId=${encodeURIComponent(input.fileId)}`
+      `/api/files/content?workspaceId=${encodeURIComponent(input.workspaceId)}&fileId=${encodeURIComponent(input.fileId)}${variantPart}`
     );
   }
 
@@ -479,6 +484,8 @@ export class OctoApi {
     workspaceId: string;
     datasetVersionId?: string;
     dataset?: string;
+    snapshotId?: string;
+    snapshotSeq?: number;
     querySpec: string;
     params?: Record<string, unknown>;
     idempotencyKey?: string;
@@ -489,6 +496,8 @@ export class OctoApi {
       {
         ...(input.datasetVersionId === undefined ? {} : { datasetVersionId: input.datasetVersionId }),
         ...(input.dataset === undefined ? {} : { dataset: input.dataset }),
+        ...(input.snapshotId === undefined ? {} : { snapshotId: input.snapshotId }),
+        ...(input.snapshotSeq === undefined ? {} : { snapshotSeq: input.snapshotSeq }),
         querySpec: input.querySpec,
         ...(input.params === undefined ? {} : { params: input.params }),
         ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }),

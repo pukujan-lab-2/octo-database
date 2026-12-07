@@ -13,9 +13,8 @@
 
 import { OctoScope } from '../api/capabilities';
 import { WorkspaceRole } from '../types/auth';
-import { issueConfirmChallenge } from '../auth/confirm-challenge';
 import { authenticateRequest, effectiveWorkspaceRole, isOAuthToken, keyWorkspaceMatches, requireScope, roleMeetsMinimum, scopeDenied } from '../server/auth-context';
-import { confirmGate, oauthMemberChallengeKey, oauthMemberConfirmGate } from '../server/confirm';
+import { confirmGate, issueOAuthMemberConfirmChallenge, oauthMemberConfirmGate } from '../server/confirm';
 import { dbFindPrincipalByEmail, dbGetMfa, dbGetWorkspaceMembership, dbInsertMembership, dbListWorkspaceMembers, dbRecordActivity, dbRemoveWorkspaceMember, dbUpsertWorkspaceInvite } from '../server/db';
 import { readJsonObject, sendJson } from '../server/http';
 import { UUID_PATTERN } from '../server/runtime';
@@ -78,7 +77,7 @@ export async function handleMembersRoutes(
       });
       return true;
     }
-    const issued = issueConfirmChallenge(oauthMemberChallengeKey(auth.principal.id, workspaceId));
+    const issued = await issueOAuthMemberConfirmChallenge(auth.principal.id, workspaceId);
     const mfa = await dbGetMfa(auth.principal.id);
     sendJson(res, 200, { ...issued, mfaRequired: Boolean(mfa?.confirmedAt) });
     return true;

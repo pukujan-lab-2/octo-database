@@ -9,7 +9,7 @@ Say an agent working on another project needs to store files, search documents a
 | Container | What it does |
 |---|---|
 | `octo-web` | Caddy serving the built Vite single-page app (`frontend/`) |
-| `octo-api` | Node running `src/server/index.ts`: the HTTP API, the MCP endpoint, the job queue and schedulers |
+| `octo-api` | Node running `src/server/index.ts`: the HTTP API, the MCP endpoint, the job queue and schedulers (`OCTO_ROLE=all` by default; `api` serves HTTP/MCP only; `worker` runs background workers/schedulers plus `/health`) |
 | `octo-db` | Postgres 16 with ParadeDB (`pg_search` BM25), VectorChord (`vchord` RaBitQ), and `pgvector` (`halfvec(1024)`). Holds the control database and every workspace database |
 | `octo-graph` | ArcadeDB (`arcadedata/arcadedb:26.11.1`, Apache 2.0), per-workspace + per-namespace isolated databases (`octo_ws_<uuid_hex>__<namespace>`) with per-DB `_ro`/`_rw` credentials, on the `octo-graph-data` volume |
 | `octo-embed` | The embedding model (an OpenAI-compatible `/embeddings` endpoint) |
@@ -55,7 +55,7 @@ A person's own session is never limited by scopes. A workspace key works only on
 
 Nobody becomes `owner` this way, the owner cannot be changed or removed, and a caller cannot grant a role above their own or touch a member ranked above them. Adding and removing are confirm-gated (`confirmSecret`, `mfaCode` in the body). A person's session gets its code from `POST /api/me/confirm-challenge` as usual. An owner's or admin's OAuth token, such as a web app signed in through Octo, asks `POST /api/workspaces/:id/members/confirm-challenge` instead, which answers `{ code, expiresAt, mfaRequired }`. The app shows the code, the person types it back, and the app sends it as `confirmSecret`, plus `mfaCode` when `mfaRequired` is true. That code is good once, only for that workspace, only on the member routes, and opens no fifteen-minute window. The token needs the `write` scope to add and `delete` to remove. Each change goes to the workspace's activity log as `member.added`, `member.updated`, `member.invited` or `member.removed`. Removal takes effect on the member's next request, because every route reads membership live; it also deletes the workspace keys they minted there and revokes their OAuth refresh tokens for it.
 
-**The confirm gate** (`src/server/confirm.ts`) stands in front of risky changes: creating or deleting a workspace, adding or removing a member, minting or re-scoping a key, and every vault change. The person asks for a 6-character code (`POST /api/me/confirm-challenge`, valid 10 minutes, single use), plus a TOTP code if they enrolled MFA. After a full pass, further changes within **fifteen minutes** need no code. API keys can never confirm, with one exception: an owner's or admin's OAuth token on the member routes (above). Owner agent keys always pass. Codes and the fifteen-minute window live in process memory.
+**The confirm gate** (`src/server/confirm.ts`) stands in front of risky changes: creating or deleting a workspace, adding or removing a member, minting or re-scoping a key, and every vault change. The person asks for a 6-character code (`POST /api/me/confirm-challenge`, valid 10 minutes, single use), plus a TOTP code if they enrolled MFA. After a full pass, further changes within **fifteen minutes** need no code. API keys can never confirm, with one exception: an owner's or admin's OAuth token on the member routes (above). Owner agent keys always pass. Challenges (stored as SHA-256 hashes in `octo.confirm_challenges` and consumed atomically) and the fifteen-minute account window (`octo.confirm_windows`) are persisted in Postgres via `octo_service` so multiple `octo-api` replicas share confirm state and survive restarts.
 
 **Signing people in from a web app.** Octo's OAuth server (`src/server/oauth.ts`) is not only for MCP clients. A web app registers with `POST /oauth/register` (its own `redirect_uris`), sends the person to `/oauth/authorize` with PKCE S256 and `resource=<origin>/mcp` (the value in `/.well-known/oauth-protected-resource`), and exchanges the code at `/oauth/token`. The person signs in with Google on Octo and picks one workspace on the consent page. The access token works on the `/api/*` routes as well as `/mcp`. `GET /api/me` with it returns `principal` (who they are), `apiKey.workspaceId`, and `workspace: { id, role }`, their live role in the bound workspace, which is `null` once they are no longer a member.
 
@@ -195,6 +195,14 @@ These break silently; the tests can stay green.
 
 No web framework, no DI container, no ORM, no event bus. The raw-`http` ordered dispatch loop is the intended shape. Do not add machinery to "improve" it unless the owner asks.
 
+## Product vs. Fleet Ownership Boundary
+
+`octo-database` is strictly the open-source product repository; private fleet operations live separately:
+
+- **`octo-database` owns the open-source product:** application code, database migrations, generic Dockerfiles/compose templates, stateless multi-instance plumbing (Postgres-backed confirm state and `OCTO_ROLE=api|worker|all`), HTTP/MCP/SQL surfaces, and Quint/TLA+ verification models.
+- **`server-management` owns private fleet & ops:** Ansible host provisioning, VPS relays, NATS JetStream hub/leaf topology, Tailscale, Komodo Periphery/actions, Cloudflare Tunnels, domains, OpenBao secrets, and backup schedules.
+- **Hard boundary:** Agents working in `octo-database` MUST NEVER commit Ansible inventories, NATS server topologies, personal hostnames/IPs, or fleet-specific deployment wiring here.
+
 ## Known gaps
 
 These are true of `main` today. Each is a fact to plan around, not a decision. The race and failure ones are pinned as expected failures in `verification/tla/` (single-component TLC models) and `verification/quint/` (multi-component Quint models, see `verification/quint/README.md` and `docs/research/2026-12-05-machinery-upgrade-decisions-and-metrics.md`).
@@ -206,6 +214,6 @@ These are true of `main` today. Each is a fact to plan around, not a decision. T
 - **A request already past authentication finishes after its key is revoked.** Revocation stops new requests only.
 - **A Phoenix request already past the cookie check is still forwarded** if the owner is demoted or the cookie expires just after the check. The next request is refused.
 - **Deleting a workspace leaves its files** in R2 and Drive and reports them as `orphanedObjects`. Deleting an archived file does not delete its Drive copy.
-- **Confirm codes and the fifteen-minute window are in memory**, lost on restart and not shared between processes. Revoking a key needs the `delete` scope but no confirmation.
+- **Revoking a key needs the `delete` scope but no confirmation.**
 - **Google sign-in sends no OAuth `state` parameter**, and reads the `id_token` without checking its signature (it comes straight from Google's token endpoint).
 - **`files.content_hash` is not a hash**; it holds `stored-<bytes>`. The real SHA-256 is `archive_hash`.

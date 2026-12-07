@@ -10,6 +10,7 @@ import { Principal, WorkspaceRole } from '../types/auth';
 import { evaluateWorkspaceAccess } from '../auth/authorization';
 import { CompressionAlgorithm, compressForStorage } from './compression';
 import { R2StorageProvider } from './r2-client';
+import { StorageTier } from './tiering';
 
 export type UploadStatus = 'pending' | 'ready' | 'failed';
 
@@ -31,6 +32,9 @@ export interface FileRecord {
   status: 'pending' | 'active' | 'deleted';
   contentHash: string | null;
   archiveState?: 'active_r2' | 'archiving' | 'archived_drive' | 'restoring' | 'reconciliation_required' | string;
+  storageTier?: StorageTier;
+  tieredAt?: string | null;
+  lastAccessedAt?: string | null;
   metadata: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
@@ -166,7 +170,9 @@ export async function getWorkspaceFile(
 
   const file = mapFileRowToRecord(data);
   if ((file.uploadStatus ?? 'ready') !== 'ready') {
-    throw new Error(`UPLOAD_PENDING: File ${fileId} upload has not completed`);
+    throw new Error(
+      `UPLOAD_PENDING: File ${fileId} upload has not completed. Call POST /api/files/uploads/${fileId}/complete before reading or downloading.`
+    );
   }
   // An archived file has no R2 object to presign, and a zstd-compressed file
   // must be transparently decompressed so callers always receive original bytes.
@@ -271,6 +277,9 @@ interface RawFileRow {
   storage_key: string;
   status: 'pending' | 'active' | 'deleted';
   content_hash: string | null;
+  storage_tier?: StorageTier | null;
+  tiered_at?: string | null;
+  last_accessed_at?: string | null;
   metadata: Record<string, unknown> | null;
   created_at: string;
   updated_at: string;
@@ -301,6 +310,9 @@ function mapFileRowToRecord(row: unknown): FileRecord {
     storageKey: r.storage_key,
     status: r.status,
     contentHash: r.content_hash,
+    storageTier: r.storage_tier ?? 'standard',
+    tieredAt: r.tiered_at ?? null,
+    lastAccessedAt: r.last_accessed_at ?? null,
     metadata: r.metadata ?? {},
     createdAt: r.created_at,
     updatedAt: r.updated_at,

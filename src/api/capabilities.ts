@@ -143,6 +143,21 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     description: 'Pull an archived file back into active storage.',
   },
   {
+    action: 'files.transcode',
+    method: 'POST',
+    path: '/api/files/<fileId>/transcode',
+    requiredScope: 'write',
+    description:
+      'Queue an opt-in media transcode/optimization variant (web_1080p, web_720p, web_opus, web_webp, pdf_optimized) for a ready file. Originals are preserved. Operator role or higher.',
+  },
+  {
+    action: 'files.variants',
+    method: 'GET',
+    path: '/api/files/<fileId>/variants?workspaceId=<id>',
+    requiredScope: 'read',
+    description: 'List derived media variants and their status for a file in an authorized workspace.',
+  },
+  {
     action: 'jobs.list',
     method: 'GET',
     path: '/api/jobs?workspaceId=<id>',
@@ -539,7 +554,7 @@ export function capabilitiesForScopes(scopes: string[]): CapabilityDescriptor[] 
 export function minimumRoleForCapability(action: string): 'member' | 'operator' | 'admin' {
   if (['files.delete', 'rag.delete', 'ux_analytics.enable', 'workspaces.set_brief'].includes(action)) return 'admin';
   if (
-    ['files.upload', 'files.upload.init', 'files.upload.complete', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'jobs.enqueue', 'jobs.run', 'epistemic.record', 'graph.project', 'graph.execute', 'graph.upsert', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
+    ['files.upload', 'files.upload.init', 'files.upload.complete', 'files.publish', 'files.unpublish', 'files.archive', 'files.restore', 'files.transcode', 'jobs.enqueue', 'jobs.run', 'epistemic.record', 'graph.project', 'graph.execute', 'graph.upsert', 'rag.ingest', 'rag.rename', 'rag.link', 'rag.unlink'].includes(
       action
     )
   ) {

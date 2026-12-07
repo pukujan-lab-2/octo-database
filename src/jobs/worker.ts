@@ -13,6 +13,7 @@
 
 import { ObjectStore } from '../storage/object-store';
 import { ensureThumbnail } from '../media/thumbnail-service';
+import { MediaTranscodeJobDeps, runMediaTranscodeJob } from '../media/video-transcode';
 import { ArchiveDeps, ArchiveFileRecord, archiveFile, restoreFile } from '../storage/archive-service';
 import { ClaimedJob, completeJob, failJob, recordActivity } from './job-service';
 import { AnalyticsJobDeps, runAnalyticsJob } from '../analytics/job';
@@ -64,6 +65,8 @@ export interface WorkerDeps {
   analytics?: Omit<AnalyticsJobDeps, 'store'>;
   /** Document indexing wiring for `rag_ingest_file` jobs. The store comes from `store`. */
   ragIngest?: Omit<RagIngestDeps, 'store'>;
+  /** Opt-in media transcoding wiring for `media_transcode` jobs. The store comes from `store`. */
+  mediaTranscode?: Omit<MediaTranscodeJobDeps, 'store'>;
   /** Loads the file record an archive/restore job targets. */
   loadArchiveTarget?: (workspaceId: string, fileId: string) => Promise<ArchiveFileRecord | null>;
   /**
@@ -306,6 +309,15 @@ export async function processJob(job: ClaimedJob, deps: WorkerDeps): Promise<Job
             ...deps.ragIngest,
           })
         : { ok: false, code: 'RAG_NOT_CONFIGURED', summary: 'document indexing is not configured on this worker', retryable: false };
+    } else if (job.jobType === 'media_transcode') {
+      outcome = deps.mediaTranscode
+        ? await runMediaTranscodeJob(job, { store: deps.store, ...deps.mediaTranscode })
+        : {
+            ok: false,
+            code: 'VIDEO_TRANSCODE_DISABLED',
+            summary: 'media transcoding is not configured on this worker',
+            retryable: false,
+          };
     } else {
       outcome = { ok: false, code: 'UNKNOWN_JOB_TYPE', summary: `No handler for job type ${job.jobType}`, retryable: false };
     }

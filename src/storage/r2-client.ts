@@ -123,9 +123,11 @@ export class R2StorageProvider {
   }
 
   /**
-   * Uploads raw bytes to the R2 bucket.
+   * Uploads raw bytes to a named bucket (e.g., publishing a decompressed copy
+   * into the public bucket).
    */
-  async putObject(
+  async putObjectInBucket(
+    bucket: string,
     key: string,
     body: Uint8Array | Buffer | string,
     contentType = 'application/octet-stream'
@@ -134,7 +136,7 @@ export class R2StorageProvider {
     const sizeBytes = data.byteLength;
 
     const command = new PutObjectCommand({
-      Bucket: this.bucket,
+      Bucket: bucket,
       Key: key,
       Body: data,
       ContentType: contentType,
@@ -147,6 +149,17 @@ export class R2StorageProvider {
       sizeBytes,
       etag: response.ETag,
     };
+  }
+
+  /**
+   * Uploads raw bytes to the R2 bucket.
+   */
+  async putObject(
+    key: string,
+    body: Uint8Array | Buffer | string,
+    contentType = 'application/octet-stream'
+  ): Promise<PutObjectResult> {
+    return this.putObjectInBucket(this.bucket, key, body, contentType);
   }
 
   /**
@@ -265,6 +278,15 @@ export class R2StorageProvider {
     });
 
     return getSignedUrl(this.client, command, { expiresIn: expiresInSeconds });
+  }
+
+  /** Alias for `generatePresignedUploadUrl`. */
+  async getPresignedUploadUrl(
+    key: string,
+    contentType: string,
+    expiresInSeconds = 3600
+  ): Promise<string> {
+    return this.generatePresignedUploadUrl(key, contentType, expiresInSeconds);
   }
 
   /**

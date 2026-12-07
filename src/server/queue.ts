@@ -76,7 +76,14 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
         reader: loadReaderConfigFromEnv(),
         loadFile: async (workspaceId, fileId) => {
           const file = await dbGetArchiveRecord(workspaceId, fileId);
-          return file ? { name: file.name, mimeType: file.mimeType, storageKey: file.storageKey } : null;
+          return file
+            ? {
+                name: file.name,
+                mimeType: file.mimeType,
+                storageKey: file.storageKey,
+                compressionAlgorithm: file.compressionAlgorithm,
+              }
+            : null;
         },
         ensureConfig: (workspaceId, c, embeddingSpace) =>
           dbEnsureEmbeddingConfig(

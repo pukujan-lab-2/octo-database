@@ -471,11 +471,26 @@ one website per workspace.
 and `unit`, `type` and `limit` pass through to Umami. The website is always the
 workspace's own.
 
+## Document search and multimodal retrieval (RAG v2)
+
+Octo runs hybrid search inside Postgres 16 with **ParadeDB BM25 (`pg_search`)** and **VectorChord RaBitQ (`vchord`, `halfvec(1024)`)**. Do not stand up a separate vector database or search engine for an adopter project.
+
+- **Ingest:** MCP `ingest_document` | HTTP `POST /api/rag/documents` (single or batch 1–100) accepts `collection` (default `'default'`), `externalId` (idempotent upsert per `(workspace, collection)`), JSONB `metadata`, and either raw `text` or `fileId` (background PDF/image indexing into `text` and optional `multimodal` spaces).
+- **Query:** MCP `query_workspace` | HTTP `POST /api/rag/query` supports `filter` (`collection`, `collections`, `metadata` operators `$in/$ne/$gt/$gte/$lt/$lte/$exists`, `modality`, `documentIds`, `titlePrefix`, `latestVersionOnly`), `minSimilarity`/`minRerankScore`, `space` (`'text' | 'multimodal' | 'both'`), and `includeMediaUrls: true` (returns short-lived HMAC-signed `/api/files/content` URLs bound to your API key; requires **both** `read` and `files` scopes).
+
+## Isolated property graphs (ArcadeDB)
+
+Each workspace gets isolated **ArcadeDB (Apache 2.0)** databases per namespace (`octo_ws_<uuid_hex>__<namespace>`), with encrypted per-DB `_ro`/`_rw` engine users. Do not stand up Neo4j, FalkorDB, or a separate graph container.
+
+- **App-owned namespaces (`default`, `code`, `editorial`, ...):** Use MCP `upsert_graph` (`POST /api/graph/upsert`) for idempotent batch nodes + direct typed edges, `execute_graph` (`POST /api/graph/execute`) for write OpenCypher / ArcadeDB SQL / Gremlin / DDL, `graph_schema` (`GET /api/graph/schema`), `list_graph_namespaces` (`GET /api/graph/namespaces`), and `query_graph` (`POST /api/graph/query`, read-only `_ro` user).
+- **Reserved `ledger` namespace:** `project_graph` (`POST /api/graph/project`) rebuilds only the reserved `ledger` namespace from canonical epistemic rows and never touches app-owned namespaces; direct writes to `namespace: 'ledger'` are refused (`400 RESERVED_NAMESPACE`).
+
 ## Which MCP tool fits a need
 
 The MCP `guide` tool has a `recipes` topic that maps a need to its tools (store rows,
-search documents, relationships, beliefs over time, totals, a failed run, traces and
-evals, UX analytics, files) and one topic per surface for the details. The connect-time
+search documents & media, app-owned or ledger graphs, beliefs over time, totals, a failed run,
+traces and evals, UX analytics, files) and one topic per surface (`workspaces`, `rag`, `graph`,
+`ledger`, `analytics`, `traces`, `ux`, `vault`, `keys`, `brief`) for the details. The connect-time
 instructions name the topics, so an agent reads only the ones it needs.
 
 ## The vault: three token families, and what each one can see
@@ -739,8 +754,11 @@ mint a key; both need a person's session and the confirmation gate. If you have 
 `.env`, stop and ask the human to create the workspace and mint a workspace-scoped
 key in the Octo dashboard — do not stand up your own database to work around it.
 
-Octo provides a real, independently connectable PostgreSQL database per workspace
-with its own scoped role (pgvector-ready). Reach it either way:
+Octo provides a real, independently connectable PostgreSQL 16 database per workspace
+with its own scoped role (`pgvector`, VectorChord `vchord`, and ParadeDB `pg_search`
+enabled), plus collection-filtered hybrid/multimodal RAG (`ingest_document` /
+`query_workspace`) and isolated per-namespace **ArcadeDB** property graphs
+(`upsert_graph` / `execute_graph` / `query_graph`). Reach your workspace database either way:
 
 - **Through Octo (no connection string):** run SQL with your Octo API key —
   MCP `query_workspace_database` | HTTP `POST /api/workspaces/<id>/query`.

@@ -8,7 +8,10 @@ import { randomUUID } from 'crypto';
 import { SupabaseClient } from '@supabase/supabase-js';
 import { Principal, WorkspaceRole } from '../types/auth';
 import { evaluateWorkspaceAccess } from '../auth/authorization';
+import { CompressionAlgorithm, compressForStorage } from './compression';
 import { R2StorageProvider } from './r2-client';
+
+export type UploadStatus = 'pending' | 'ready' | 'failed';
 
 export interface FileRecord {
   id: string;
@@ -17,6 +20,12 @@ export interface FileRecord {
   name: string;
   mimeType: string;
   sizeBytes: number;
+  originalSizeBytes?: number;
+  storedSizeBytes?: number;
+  compressionAlgorithm?: CompressionAlgorithm;
+  originalSha256?: string | null;
+  storedSha256?: string | null;
+  uploadStatus?: UploadStatus;
   provider: string;
   storageKey: string;
   status: 'pending' | 'active' | 'deleted';
@@ -69,8 +78,18 @@ export async function uploadWorkspaceFile(
   const sanitizedName = input.name.replace(/[^a-zA-Z0-9._-]/g, '_');
   const storageKey = `workspaces/${workspaceId}/${fileId}/${sanitizedName}`;
 
-  // 1. Upload bytes to R2
-  const putResult = await r2.putObject(storageKey, input.data, input.mimeType);
+  const rawBytes =
+    typeof input.data === 'string'
+      ? Buffer.from(input.data, 'utf-8')
+      : Buffer.isBuffer(input.data)
+        ? input.data
+        : Buffer.from(input.data);
+  const prepared = compressForStorage(rawBytes, input.mimeType, input.name);
+
+  // 1. Upload bytes to R2 (compressed when selective Zstd shrank the payload)
+  const storedContentType =
+    prepared.compressionAlgorithm === 'zstd' ? 'application/zstd' : input.mimeType;
+  await r2.putObject(storageKey, prepared.storedBytes, storedContentType);
 
   // 2. Commit record to octo.files
   const now = new Date().toISOString();
@@ -80,11 +99,17 @@ export async function uploadWorkspaceFile(
     created_by: principal.id,
     name: input.name,
     mime_type: input.mimeType,
-    size_bytes: putResult.sizeBytes,
+    size_bytes: prepared.originalSizeBytes,
+    original_size_bytes: prepared.originalSizeBytes,
+    stored_size_bytes: prepared.storedSizeBytes,
+    compression_algorithm: prepared.compressionAlgorithm,
+    original_sha256: prepared.originalSha256,
+    stored_sha256: prepared.storedSha256,
+    upload_status: 'ready',
     provider: 'r2',
     storage_key: storageKey,
     status: 'active',
-    content_hash: putResult.etag?.replace(/"/g, '') ?? null,
+    content_hash: prepared.originalSha256,
     metadata: input.metadata ?? {},
     created_at: now,
     updated_at: now,
@@ -140,10 +165,14 @@ export async function getWorkspaceFile(
   }
 
   const file = mapFileRowToRecord(data);
-  // An archived file has no R2 object to presign; the content endpoint restores
-  // it from the cold tier on demand instead.
+  if ((file.uploadStatus ?? 'ready') !== 'ready') {
+    throw new Error(`UPLOAD_PENDING: File ${fileId} upload has not completed`);
+  }
+  // An archived file has no R2 object to presign, and a zstd-compressed file
+  // must be transparently decompressed so callers always receive original bytes.
   const downloadUrl =
-    (data as { archive_state?: string }).archive_state === 'archived_drive'
+    (data as { archive_state?: string }).archive_state === 'archived_drive' ||
+    file.compressionAlgorithm === 'zstd'
       ? `/api/files/content?fileId=${fileId}&workspaceId=${workspaceId}`
       : await r2.generatePresignedDownloadUrl(file.storageKey, 3600);
 
@@ -232,6 +261,12 @@ interface RawFileRow {
   name: string;
   mime_type: string;
   size_bytes: number | string;
+  original_size_bytes?: number | string | null;
+  stored_size_bytes?: number | string | null;
+  compression_algorithm?: CompressionAlgorithm | null;
+  original_sha256?: string | null;
+  stored_sha256?: string | null;
+  upload_status?: UploadStatus | null;
   provider: string;
   storage_key: string;
   status: 'pending' | 'active' | 'deleted';
@@ -241,15 +276,27 @@ interface RawFileRow {
   updated_at: string;
 }
 
+function parseOptionalInt(value: number | string | null | undefined): number | undefined {
+  if (value === null || value === undefined) return undefined;
+  return typeof value === 'string' ? parseInt(value, 10) : value;
+}
+
 function mapFileRowToRecord(row: unknown): FileRecord {
   const r = row as RawFileRow;
+  const sizeBytes = typeof r.size_bytes === 'string' ? parseInt(r.size_bytes, 10) : r.size_bytes;
   return {
     id: r.id,
     workspaceId: r.workspace_id,
     createdBy: r.created_by,
     name: r.name,
     mimeType: r.mime_type,
-    sizeBytes: typeof r.size_bytes === 'string' ? parseInt(r.size_bytes, 10) : r.size_bytes,
+    sizeBytes,
+    originalSizeBytes: parseOptionalInt(r.original_size_bytes) ?? sizeBytes,
+    storedSizeBytes: parseOptionalInt(r.stored_size_bytes) ?? sizeBytes,
+    compressionAlgorithm: r.compression_algorithm ?? 'none',
+    originalSha256: r.original_sha256 ?? null,
+    storedSha256: r.stored_sha256 ?? null,
+    uploadStatus: r.upload_status ?? 'ready',
     provider: r.provider,
     storageKey: r.storage_key,
     status: r.status,

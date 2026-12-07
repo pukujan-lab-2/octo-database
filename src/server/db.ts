@@ -546,6 +546,31 @@ export async function dbRemoveWorkspaceMember(
 }
 
 // 2. File Catalog Operations
+export interface InsertFileOptions {
+  originalSizeBytes?: number;
+  storedSizeBytes?: number;
+  compressionAlgorithm?: 'none' | 'zstd';
+  originalSha256?: string | null;
+  storedSha256?: string | null;
+  uploadStatus?: 'pending' | 'ready' | 'failed';
+  status?: 'pending' | 'active';
+  metadata?: Record<string, unknown>;
+}
+
+export interface InsertedFileRecord {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  originalSizeBytes: number;
+  storedSizeBytes: number;
+  compressionAlgorithm: 'none' | 'zstd';
+  originalSha256: string | null;
+  storedSha256: string | null;
+  uploadStatus: 'pending' | 'ready' | 'failed';
+  mimeType: string;
+  storageKey: string;
+}
+
 export async function dbInsertFile(
   id: string,
   workspaceId: string,
@@ -554,18 +579,110 @@ export async function dbInsertFile(
   mimeType: string,
   sizeBytes: number,
   storageKey: string,
-  contentHash: string | null = null
-): Promise<{ id: string; name: string; sizeBytes: number; mimeType: string; storageKey: string }> {
+  contentHash: string | null = null,
+  options: InsertFileOptions = {}
+): Promise<InsertedFileRecord> {
+  const originalSizeBytes = options.originalSizeBytes ?? sizeBytes;
+  const storedSizeBytes = options.storedSizeBytes ?? sizeBytes;
+  const compressionAlgorithm = options.compressionAlgorithm ?? 'none';
+  const originalSha256 = options.originalSha256 ?? null;
+  const storedSha256 = options.storedSha256 ?? null;
+  const uploadStatus = options.uploadStatus ?? 'ready';
+  const status = options.status ?? (uploadStatus === 'pending' ? 'pending' : 'active');
+  const metadata = options.metadata ?? {};
+
   const sql = `
-    INSERT INTO octo.files (id, workspace_id, created_by, name, mime_type, size_bytes, provider, storage_key, status, content_hash)
-    VALUES ($1, $2, $3, $4, $5, $6, 'r2', $7, 'active', $8)
-    RETURNING id, name, size_bytes::double precision AS "sizeBytes", mime_type AS "mimeType", storage_key AS "storageKey";
+    INSERT INTO octo.files (
+      id, workspace_id, created_by, name, mime_type, size_bytes,
+      original_size_bytes, stored_size_bytes, compression_algorithm,
+      original_sha256, stored_sha256, upload_status,
+      provider, storage_key, status, content_hash, metadata
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'r2', $13, $14, $15, $16::jsonb)
+    RETURNING
+      id,
+      name,
+      size_bytes::double precision AS "sizeBytes",
+      COALESCE(original_size_bytes, size_bytes)::double precision AS "originalSizeBytes",
+      COALESCE(stored_size_bytes, size_bytes)::double precision AS "storedSizeBytes",
+      compression_algorithm AS "compressionAlgorithm",
+      original_sha256 AS "originalSha256",
+      stored_sha256 AS "storedSha256",
+      upload_status AS "uploadStatus",
+      mime_type AS "mimeType",
+      storage_key AS "storageKey";
   `;
-  const rows = await query<{ id: string; name: string; sizeBytes: number; mimeType: string; storageKey: string }>(
-    sql,
-    [id, workspaceId, createdBy, name, mimeType, sizeBytes, storageKey, contentHash]
-  );
+  const rows = await query<InsertedFileRecord>(sql, [
+    id,
+    workspaceId,
+    createdBy,
+    name,
+    mimeType,
+    sizeBytes,
+    originalSizeBytes,
+    storedSizeBytes,
+    compressionAlgorithm,
+    originalSha256,
+    storedSha256,
+    uploadStatus,
+    storageKey,
+    status,
+    contentHash,
+    JSON.stringify(metadata),
+  ]);
   return rows[0]!;
+}
+
+export async function dbCompleteFileUpload(
+  workspaceId: string,
+  fileId: string,
+  patch: {
+    sizeBytes: number;
+    originalSizeBytes: number;
+    storedSizeBytes: number;
+    compressionAlgorithm: 'none' | 'zstd';
+    originalSha256: string;
+    storedSha256: string;
+  }
+): Promise<InsertedFileRecord | null> {
+  const sql = `
+    UPDATE octo.files
+    SET
+      size_bytes = $3,
+      original_size_bytes = $4,
+      stored_size_bytes = $5,
+      compression_algorithm = $6,
+      original_sha256 = $7,
+      stored_sha256 = $8,
+      content_hash = $7,
+      upload_status = 'ready',
+      status = 'active',
+      updated_at = now()
+    WHERE id = $1 AND workspace_id = $2 AND upload_status = 'pending'
+    RETURNING
+      id,
+      name,
+      size_bytes::double precision AS "sizeBytes",
+      COALESCE(original_size_bytes, size_bytes)::double precision AS "originalSizeBytes",
+      COALESCE(stored_size_bytes, size_bytes)::double precision AS "storedSizeBytes",
+      compression_algorithm AS "compressionAlgorithm",
+      original_sha256 AS "originalSha256",
+      stored_sha256 AS "storedSha256",
+      upload_status AS "uploadStatus",
+      mime_type AS "mimeType",
+      storage_key AS "storageKey";
+  `;
+  const rows = await query<InsertedFileRecord>(sql, [
+    fileId,
+    workspaceId,
+    patch.sizeBytes,
+    patch.originalSizeBytes,
+    patch.storedSizeBytes,
+    patch.compressionAlgorithm,
+    patch.originalSha256,
+    patch.storedSha256,
+  ]);
+  return rows[0] ?? null;
 }
 
 export async function dbListWorkspaceFiles(workspaceId: string): Promise<
@@ -573,6 +690,12 @@ export async function dbListWorkspaceFiles(workspaceId: string): Promise<
     id: string;
     name: string;
     sizeBytes: number;
+    originalSizeBytes: number;
+    storedSizeBytes: number;
+    compressionAlgorithm: 'none' | 'zstd';
+    originalSha256: string | null;
+    storedSha256: string | null;
+    uploadStatus: 'pending' | 'ready' | 'failed';
     mimeType: string;
     storageKey: string;
     createdAt: string;
@@ -581,11 +704,18 @@ export async function dbListWorkspaceFiles(workspaceId: string): Promise<
   }[]
 > {
   const sql = `
-    SELECT id, name, size_bytes::double precision AS "sizeBytes", mime_type AS "mimeType",
+    SELECT id, name, size_bytes::double precision AS "sizeBytes",
+           COALESCE(original_size_bytes, size_bytes)::double precision AS "originalSizeBytes",
+           COALESCE(stored_size_bytes, size_bytes)::double precision AS "storedSizeBytes",
+           compression_algorithm AS "compressionAlgorithm",
+           original_sha256 AS "originalSha256",
+           stored_sha256 AS "storedSha256",
+           upload_status AS "uploadStatus",
+           mime_type AS "mimeType",
            storage_key AS "storageKey", created_at AS "createdAt",
            archive_state AS "archiveState", published_at AS "publishedAt"
     FROM octo.files
-    WHERE workspace_id = $1 AND status = 'active'
+    WHERE workspace_id = $1 AND status = 'active' AND upload_status = 'ready'
     ORDER BY created_at DESC;
   `;
   return query(sql, [workspaceId]);
@@ -599,20 +729,34 @@ export async function dbGetFile(
   name: string;
   storageKey: string;
   sizeBytes: number;
+  originalSizeBytes: number;
+  storedSizeBytes: number;
+  compressionAlgorithm: 'none' | 'zstd';
+  originalSha256: string | null;
+  storedSha256: string | null;
+  uploadStatus: 'pending' | 'ready' | 'failed';
   mimeType: string;
   archiveState: string;
   archiveLocator: string | null;
   archiveHash: string | null;
   publishedAt: string | null;
   publicKey: string | null;
+  metadata: Record<string, unknown>;
 } | null> {
   const sql = `
     SELECT id, name, storage_key AS "storageKey", size_bytes::double precision AS "sizeBytes",
+           COALESCE(original_size_bytes, size_bytes)::double precision AS "originalSizeBytes",
+           COALESCE(stored_size_bytes, size_bytes)::double precision AS "storedSizeBytes",
+           compression_algorithm AS "compressionAlgorithm",
+           original_sha256 AS "originalSha256",
+           stored_sha256 AS "storedSha256",
+           upload_status AS "uploadStatus",
            mime_type AS "mimeType", archive_state AS "archiveState",
            archive_locator AS "archiveLocator", archive_hash AS "archiveHash",
-           published_at AS "publishedAt", public_key AS "publicKey"
+           published_at AS "publishedAt", public_key AS "publicKey",
+           metadata
     FROM octo.files
-    WHERE id = $1 AND workspace_id = $2 AND status = 'active'
+    WHERE id = $1 AND workspace_id = $2 AND status != 'deleted'
     LIMIT 1;
   `;
   const rows = await query<{
@@ -620,12 +764,19 @@ export async function dbGetFile(
     name: string;
     storageKey: string;
     sizeBytes: number;
+    originalSizeBytes: number;
+    storedSizeBytes: number;
+    compressionAlgorithm: 'none' | 'zstd';
+    originalSha256: string | null;
+    storedSha256: string | null;
+    uploadStatus: 'pending' | 'ready' | 'failed';
     mimeType: string;
     archiveState: string;
     archiveLocator: string | null;
     archiveHash: string | null;
     publishedAt: string | null;
     publicKey: string | null;
+    metadata: Record<string, unknown>;
   }>(sql, [fileId, workspaceId]);
   return rows[0] ?? null;
 }
@@ -643,6 +794,7 @@ export async function dbGetArchiveRecord(
   name: string;
   mimeType: string;
   storageKey: string;
+  compressionAlgorithm: 'none' | 'zstd';
   archiveState: string;
   archiveLocator: string | null;
   archiveHash: string | null;
@@ -650,10 +802,11 @@ export async function dbGetArchiveRecord(
   const sql = `
     SELECT id AS "fileId", workspace_id AS "workspaceId", name,
            mime_type AS "mimeType", storage_key AS "storageKey",
+           compression_algorithm AS "compressionAlgorithm",
            archive_state AS "archiveState", archive_locator AS "archiveLocator",
            archive_hash AS "archiveHash"
     FROM octo.files
-    WHERE id = $1 AND workspace_id = $2 AND status = 'active'
+    WHERE id = $1 AND workspace_id = $2 AND status = 'active' AND upload_status = 'ready'
     LIMIT 1;
   `;
   const rows = await queryService<{
@@ -662,6 +815,7 @@ export async function dbGetArchiveRecord(
     name: string;
     mimeType: string;
     storageKey: string;
+    compressionAlgorithm: 'none' | 'zstd';
     archiveState: string;
     archiveLocator: string | null;
     archiveHash: string | null;

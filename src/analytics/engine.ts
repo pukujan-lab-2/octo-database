@@ -234,7 +234,7 @@ export async function runSpecOverParquetFiles(input: {
 
     const sql = input.spec.buildSql(input.files);
     await connection.run(
-      `COPY (${sql}) TO ${sqlLiteral(input.outFile)} (FORMAT PARQUET)`
+      `COPY (${sql}) TO ${sqlLiteral(input.outFile)} (FORMAT PARQUET, COMPRESSION ZSTD)`
     );
 
     const counted = await (
@@ -422,7 +422,7 @@ export async function runWorkspaceSql(input: {
     }, timeoutMs);
 
     await connection.run(`CREATE TABLE result AS\n${input.sql}`, input.values, paramTypes(module, input.params));
-    await connection.run(`COPY result TO ${sqlLiteral(input.outFile)} (FORMAT PARQUET)`);
+    await connection.run(`COPY result TO ${sqlLiteral(input.outFile)} (FORMAT PARQUET, COMPRESSION ZSTD)`);
 
     const counted = await (await connection.run('SELECT count(*)::BIGINT AS n FROM result')).getRowObjects();
     const versionRows = await (await connection.run('SELECT version() AS version')).getRowObjects();

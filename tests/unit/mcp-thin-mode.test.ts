@@ -535,4 +535,74 @@ describe('Cold-start eval submitter (evals/mcp-cold-start/submit-to-octo.ts)', (
       'POST http://octo.test/api/files/upload',
     ]);
   });
+
+  it('surfaces explicit blockedMatches in search_tools, limitations in whoami, and edge examples in upsert_graph', async () => {
+    const wsScopedCaps = OCTO_CAPABILITIES.filter((c) => c.action !== 'workspaces.create').map((c) => ({
+      action: c.action,
+    }));
+    const { api } = makeMockApi({
+      capabilities: wsScopedCaps,
+      onCall: (url) => {
+        if (url.endsWith('/api/me')) {
+          return new Response(
+            JSON.stringify({
+              principal: { id: 'p-1' },
+              apiKey: { workspaceId: 'ws-1', isAccountWide: false, scopes: ['read', 'write'] },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+    });
+    const { client } = await connectServer(api, { mode: 'thin' }, true);
+
+    // 1. whoami includes explicit workspace-scoped limitation note
+    const who = JSON.parse(textOf(await client.callTool({ name: 'whoami', arguments: {} }))) as {
+      limitations?: string[];
+    };
+    expect(who.limitations?.join(' ')).toContain('create_workspace is disabled');
+    expect(who.limitations?.join(' ')).toContain('another connector');
+
+    // 2. search_tools("create workspace") omits create_workspace from matches, but reports it in blockedMatches without schema
+    const wsSearch = JSON.parse(
+      textOf(await client.callTool({ name: 'search_tools', arguments: { query: 'create workspace', limit: 10 } }))
+    ) as {
+      matches: Array<{ name: string }>;
+      blockedMatches?: Array<{ name: string; surface: string; reason: string; inputSchema?: unknown }>;
+    };
+    expect(wsSearch.matches.map((m) => m.name)).not.toContain('create_workspace');
+    const blockedCreate = wsSearch.blockedMatches?.find((m) => m.name === 'create_workspace');
+    expect(blockedCreate).toBeDefined();
+    expect(blockedCreate?.reason).toContain('account-wide');
+    expect(blockedCreate?.inputSchema).toBeUndefined();
+
+    // 3. upsert_graph exampleArgs includes explicit fromType/fromKey/toType/toKey edge shape
+    const graphSearch = JSON.parse(
+      textOf(await client.callTool({ name: 'search_tools', arguments: { query: 'upsert graph', limit: 10 } }))
+    ) as {
+      matches: Array<{ name: string; exampleArgs?: { edges?: Array<Record<string, unknown>> } }>;
+    };
+    const upsert = graphSearch.matches.find((m) => m.name === 'upsert_graph');
+    expect(upsert?.exampleArgs?.edges?.[0]).toMatchObject({
+      type: 'WORKS_AT',
+      fromType: 'Person',
+      fromKey: 'p1',
+      toType: 'Company',
+      toKey: 'c1',
+    });
+  });
+
+  it('does not leak surface-excluded tools into blockedMatches', async () => {
+    const { api } = makeMockApi();
+    const { client } = await connectServer(api, { mode: 'thin', surfaces: ['files'] });
+    const res = JSON.parse(
+      textOf(await client.callTool({ name: 'search_tools', arguments: { query: 'create workspace', limit: 10 } }))
+    ) as {
+      matches: Array<{ name: string }>;
+      blockedMatches?: Array<{ name: string }>;
+    };
+    expect(res.matches.map((m) => m.name)).not.toContain('create_workspace');
+    expect(res.blockedMatches).toBeUndefined();
+  });
 });

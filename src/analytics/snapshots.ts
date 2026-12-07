@@ -234,17 +234,24 @@ export async function compactDatasetSnapshot(
     assertWorkspaceKey(partKey, input.workspaceId);
     await input.store.put(partKey, merged.bytes, 'application/vnd.apache.parquet');
 
-    const committed = await deps.commitCompaction({
-      workspaceId: input.workspaceId,
-      datasetId: latest.datasetId,
-      datasetVersionId: latest.datasetVersionId,
-      expectedParentSnapshotId: latest.id,
-      expectedParentSnapshotSeq: latest.snapshotSeq,
-      partKey,
-      rowCount: merged.rowCount,
-      totalBytes: merged.bytes.byteLength,
-      createdBy: input.createdBy,
-    });
+    let committed: CompactionCommitResult;
+    try {
+      committed = await deps.commitCompaction({
+        workspaceId: input.workspaceId,
+        datasetId: latest.datasetId,
+        datasetVersionId: latest.datasetVersionId,
+        expectedParentSnapshotId: latest.id,
+        expectedParentSnapshotSeq: latest.snapshotSeq,
+        partKey,
+        rowCount: merged.rowCount,
+        totalBytes: merged.bytes.byteLength,
+        createdBy: input.createdBy,
+      });
+    } catch (err) {
+      // Remove only the newly uploaded unreferenced file; never touch prior parts.
+      await input.store.delete(partKey).catch(() => undefined);
+      throw err;
+    }
 
     if (committed.status === 'conflict') {
       // Remove only the newly uploaded unreferenced file; never touch prior parts.

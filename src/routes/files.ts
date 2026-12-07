@@ -11,15 +11,21 @@ import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from
 import { isIndexable, isIndexableImage } from '../rag/ingest';
 import { ensureThumbnail } from '../media/thumbnail-service';
 import { authenticateRequest, authorizeMediaRequest, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
-import { dbClearFilePublished, dbDeleteFileIfIdle, dbEnqueueJob, dbFinishFileDelete, dbGetFile, dbGetWorkspaceMembership, dbInsertFile, dbListWorkspaceFiles, dbMarkFilePublished, dbRecordActivity } from '../server/db';
+import { dbClearFilePublished, dbCompleteFileUpload, dbDeleteFileIfIdle, dbEnqueueJob, dbFinishFileDelete, dbGetFile, dbGetWorkspaceMembership, dbInsertFile, dbListWorkspaceFiles, dbMarkFilePublished, dbRecordActivity } from '../server/db';
 import { readJsonObject, requireUuid, sendJson } from '../server/http';
 import { attributeAgentAction } from '../server/ops';
 import { deletePublicObject, ensureActiveBytes, presentFile } from '../server/present';
 import { enqueueFileTransition } from '../server/queue';
 import { archiveDeps, objectStore, publicLocalStore, publicTarget, r2Provider } from '../server/runtime';
+import { compressForStorage, sha256Hex } from '../storage/compression';
 import { clearPublishedObject, publishSnapshot, PublishStepError } from '../storage/publish-service';
 import { randomUUID } from 'crypto';
 import { IncomingMessage, ServerResponse } from 'http';
+
+const MAX_DIRECT_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024; // 5 GiB
+const INLINE_COMPLETE_MAX_BYTES = 16 * 1024 * 1024; // 16 MiB
+const DIRECT_UPLOAD_EXPIRES_SECONDS = 900;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
 
 export async function handleFilesRoutes(
   req: IncomingMessage,
@@ -130,9 +136,11 @@ export async function handleFilesRoutes(
     }
 
     const contentType = mimeType ?? 'application/octet-stream';
-    await objectStore.put(storageKey, payload, contentType);
-    const sizeBytes = payload.byteLength;
-    const etag: string | null = `stored-${payload.byteLength}`;
+    const prepared = compressForStorage(payload, contentType, name);
+    const storedContentType =
+      prepared.compressionAlgorithm === 'zstd' ? 'application/zstd' : contentType;
+    await objectStore.put(storageKey, prepared.storedBytes, storedContentType);
+
     // Commit record into PostgreSQL octo.files
     let fileRecord;
     try {
@@ -141,10 +149,19 @@ export async function handleFilesRoutes(
         workspaceId,
         auth.principal.id,
         name,
-        mimeType ?? 'application/octet-stream',
-        sizeBytes,
+        contentType,
+        prepared.originalSizeBytes,
         storageKey,
-        etag?.replace(/"/g, '') ?? null
+        prepared.originalSha256,
+        {
+          originalSizeBytes: prepared.originalSizeBytes,
+          storedSizeBytes: prepared.storedSizeBytes,
+          compressionAlgorithm: prepared.compressionAlgorithm,
+          originalSha256: prepared.originalSha256,
+          storedSha256: prepared.storedSha256,
+          uploadStatus: 'ready',
+          status: 'active',
+        }
       );
     } catch (err) {
       try {
@@ -175,6 +192,287 @@ export async function handleFilesRoutes(
       }
     }
     sendJson(res, 201, fileRecord);
+    return true;
+  }
+
+  // 5b. Direct Presigned Upload Init: POST /api/files/uploads/init
+  if (pathname === '/api/files/uploads/init' && req.method === 'POST') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'write')) {
+      scopeDenied(res, 'write');
+      return true;
+    }
+
+    const parsed = (await readJsonObject(req)) as Record<string, unknown>;
+    const workspaceId = typeof parsed['workspaceId'] === 'string' ? parsed['workspaceId'] : '';
+    if (!workspaceId) {
+      sendJson(res, 400, { error: 'workspaceId is required' });
+      return true;
+    }
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem || !roleAllows(auth, mem.role, 'operator')) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Operator role or higher required to upload' });
+      return true;
+    }
+
+    const filenameRaw = parsed['filename'] ?? parsed['name'];
+    const filename = typeof filenameRaw === 'string' ? filenameRaw.trim() : '';
+    const mimeType =
+      typeof parsed['mimeType'] === 'string' && parsed['mimeType'].trim()
+        ? parsed['mimeType'].trim()
+        : 'application/octet-stream';
+    const sizeBytes = parsed['sizeBytes'];
+    const expectedSha256Raw = parsed['expectedSha256'];
+
+    if (!filename) {
+      sendJson(res, 400, { error: 'BAD_REQUEST: filename is required' });
+      return true;
+    }
+    if (
+      typeof sizeBytes !== 'number' ||
+      !Number.isFinite(sizeBytes) ||
+      !Number.isInteger(sizeBytes) ||
+      sizeBytes <= 0 ||
+      sizeBytes > MAX_DIRECT_UPLOAD_BYTES
+    ) {
+      sendJson(res, 400, {
+        error: `BAD_REQUEST: sizeBytes must be a positive integer <= ${MAX_DIRECT_UPLOAD_BYTES}`,
+      });
+      return true;
+    }
+
+    let expectedSha256: string | undefined;
+    if (expectedSha256Raw !== undefined && expectedSha256Raw !== null) {
+      if (typeof expectedSha256Raw !== 'string' || !SHA256_HEX_PATTERN.test(expectedSha256Raw)) {
+        sendJson(res, 400, { error: 'BAD_REQUEST: expectedSha256 must be a 64-character hex string' });
+        return true;
+      }
+      expectedSha256 = expectedSha256Raw.toLowerCase();
+    }
+
+    if (!r2Provider) {
+      sendJson(res, 501, {
+        error:
+          'DIRECT_UPLOAD_UNSUPPORTED: Direct presigned uploads require Cloudflare R2 storage backend.',
+      });
+      return true;
+    }
+
+    const fileId = randomUUID();
+    const safeFilename = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const storageKey = `workspaces/${workspaceId}/${fileId}/${safeFilename}`;
+
+    await dbInsertFile(
+      fileId,
+      workspaceId,
+      auth.principal.id,
+      filename,
+      mimeType,
+      sizeBytes,
+      storageKey,
+      null,
+      {
+        originalSizeBytes: sizeBytes,
+        storedSizeBytes: sizeBytes,
+        compressionAlgorithm: 'none',
+        originalSha256: null,
+        storedSha256: null,
+        uploadStatus: 'pending',
+        status: 'pending',
+        metadata: expectedSha256 ? { expectedSha256 } : {},
+      }
+    );
+
+    const uploadUrl = await r2Provider.getPresignedUploadUrl(
+      storageKey,
+      mimeType,
+      DIRECT_UPLOAD_EXPIRES_SECONDS
+    );
+
+    sendJson(res, 201, {
+      fileId,
+      uploadUrl,
+      expiresInSeconds: DIRECT_UPLOAD_EXPIRES_SECONDS,
+      method: 'PUT',
+      requiredHeaders: { 'Content-Type': mimeType },
+      storageKey,
+    });
+    return true;
+  }
+
+  // 5c. Direct Presigned Upload Complete: POST /api/files/uploads/:id/complete
+  const uploadCompleteMatch = pathname.match(/^\/api\/files\/uploads\/([^/]+)\/complete$/);
+  if (uploadCompleteMatch && req.method === 'POST') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'write')) {
+      scopeDenied(res, 'write');
+      return true;
+    }
+
+    const fileId = uploadCompleteMatch[1]!;
+    const parsed = (await readJsonObject(req)) as Record<string, unknown>;
+    const workspaceId =
+      typeof parsed['workspaceId'] === 'string'
+        ? parsed['workspaceId']
+        : (url.searchParams.get('workspaceId') ?? '');
+
+    if (!workspaceId) {
+      sendJson(res, 400, { error: 'workspaceId is required' });
+      return true;
+    }
+    if (!requireUuid(res, fileId, 'fileId')) return true;
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem || !roleAllows(auth, mem.role, 'operator')) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Operator role or higher required to complete upload' });
+      return true;
+    }
+
+    if (!objectStore) {
+      sendJson(res, 503, { error: 'STORAGE_UNAVAILABLE: no storage backend configured.' });
+      return true;
+    }
+
+    const expectedSha256Body = parsed['expectedSha256'];
+    let expectedSha256: string | null = null;
+    if (expectedSha256Body !== undefined && expectedSha256Body !== null) {
+      if (typeof expectedSha256Body !== 'string' || !SHA256_HEX_PATTERN.test(expectedSha256Body)) {
+        sendJson(res, 400, { error: 'BAD_REQUEST: expectedSha256 must be a 64-character hex string' });
+        return true;
+      }
+      expectedSha256 = expectedSha256Body.toLowerCase();
+    }
+
+    const file = await dbGetFile(workspaceId, fileId);
+    if (!file) {
+      sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
+      return true;
+    }
+    if (file.uploadStatus === 'ready') {
+      sendJson(res, 200, presentFile(file));
+      return true;
+    }
+    if (file.uploadStatus !== 'pending') {
+      sendJson(res, 409, { error: 'UPLOAD_FAILED: Upload cannot be completed in its current state.' });
+      return true;
+    }
+
+    const initExpectedSha256 =
+      typeof file.metadata?.['expectedSha256'] === 'string' &&
+      file.metadata['expectedSha256'].trim()
+        ? file.metadata['expectedSha256'].trim().toLowerCase()
+        : null;
+    if (initExpectedSha256 && expectedSha256 && expectedSha256 !== initExpectedSha256) {
+      sendJson(res, 422, {
+        error:
+          'CHECKSUM_MISMATCH: Complete expectedSha256 does not match the expectedSha256 pinned at upload init.',
+        expectedSha256: initExpectedSha256,
+        providedSha256: expectedSha256,
+      });
+      return true;
+    }
+    expectedSha256 = expectedSha256 ?? initExpectedSha256;
+
+    const headSize = await objectStore.head(file.storageKey);
+    if (headSize === null) {
+      sendJson(res, 404, { error: 'OBJECT_MISSING: Uploaded object not found in storage.' });
+      return true;
+    }
+    if (headSize <= 0) {
+      sendJson(res, 400, { error: 'BAD_REQUEST: Uploaded object is empty.' });
+      return true;
+    }
+
+    let originalSizeBytes = headSize;
+    let storedSizeBytes = headSize;
+    let compressionAlgorithm: 'none' | 'zstd' = 'none';
+    let originalSha256: string;
+    let storedSha256: string;
+
+    if (headSize <= INLINE_COMPLETE_MAX_BYTES) {
+      const rawBytes = await objectStore.get(file.storageKey);
+      if (!rawBytes) {
+        sendJson(res, 404, { error: 'OBJECT_MISSING: Uploaded object not found in storage.' });
+        return true;
+      }
+      const actualSha256 = sha256Hex(rawBytes);
+      if (expectedSha256 && actualSha256 !== expectedSha256) {
+        sendJson(res, 422, {
+          error: 'CHECKSUM_MISMATCH: Uploaded object SHA-256 does not match expectedSha256.',
+          expectedSha256,
+          actualSha256,
+        });
+        return true;
+      }
+
+      const prepared = compressForStorage(rawBytes, file.mimeType, file.name);
+      if (prepared.compressionAlgorithm === 'zstd') {
+        await objectStore.put(file.storageKey, prepared.storedBytes, 'application/zstd');
+      }
+      originalSizeBytes = prepared.originalSizeBytes;
+      storedSizeBytes = prepared.storedSizeBytes;
+      compressionAlgorithm = prepared.compressionAlgorithm;
+      originalSha256 = prepared.originalSha256;
+      storedSha256 = prepared.storedSha256;
+    } else {
+      // Large objects (> 16 MiB) stay uncompressed inline to avoid buffering in
+      // octo-api RAM; persist verified size and caller-supplied SHA-256 if any.
+      originalSha256 = expectedSha256 ?? '';
+      storedSha256 = originalSha256;
+    }
+
+    const completed = await dbCompleteFileUpload(workspaceId, fileId, {
+      sizeBytes: originalSizeBytes,
+      originalSizeBytes,
+      storedSizeBytes,
+      compressionAlgorithm,
+      originalSha256,
+      storedSha256,
+    });
+    if (!completed) {
+      sendJson(res, 409, { error: 'UPLOAD_STATE_CHANGED: Upload is no longer pending.' });
+      return true;
+    }
+
+    await attributeAgentAction(
+      auth,
+      workspaceId,
+      'file.uploaded',
+      `File ${file.name} uploaded via direct presigned upload`
+    );
+
+    const canIndexText = isIndexable(file.mimeType) && Boolean(loadEmbeddingConfigFromEnv());
+    const canIndexImage = isIndexableImage(file.mimeType) && Boolean(loadMultimodalEmbeddingConfigFromEnv());
+    if (canIndexText || canIndexImage) {
+      try {
+        await dbEnqueueJob(randomUUID(), workspaceId, 'rag_ingest_file', `rag:${fileId}`, { fileId }, auth.principal.id);
+      } catch (err) {
+        console.error(`Queueing search indexing failed for ${fileId}:`, err);
+      }
+    }
+
+    sendJson(res, 200, completed);
     return true;
   }
 
@@ -218,11 +516,18 @@ export async function handleFilesRoutes(
       sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
       return true;
     }
+    if (file.uploadStatus !== 'ready') {
+      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      return true;
+    }
 
-    // An archived file has no R2 object to presign, so send the caller to the
-    // content endpoint, which restores the bytes on demand.
+    // An archived file has no R2 object to presign, and a zstd-compressed file
+    // must be transparently decompressed on /api/files/content so callers never
+    // receive raw .zst bytes unexpectedly.
     const downloadUrl =
-      r2Provider && file.archiveState !== 'archived_drive'
+      r2Provider &&
+      file.archiveState !== 'archived_drive' &&
+      file.compressionAlgorithm !== 'zstd'
         ? await r2Provider.generatePresignedDownloadUrl(file.storageKey, 3600)
         : `/api/files/content?fileId=${fileId}&workspaceId=${workspaceId}`;
     sendJson(res, 200, { file: presentFile(file), downloadUrl });
@@ -249,6 +554,10 @@ export async function handleFilesRoutes(
       sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
       return true;
     }
+    if (file.uploadStatus !== 'ready') {
+      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      return true;
+    }
 
     if (!objectStore) {
       sendJson(res, 503, { error: 'STORAGE_UNAVAILABLE: no storage backend configured.' });
@@ -261,12 +570,16 @@ export async function handleFilesRoutes(
       return true;
     }
 
-    res.writeHead(200, {
+    const headers: Record<string, string> = {
       'Content-Type': file.mimeType || 'application/octet-stream',
       'Content-Length': String(bytes.byteLength),
       'Cache-Control': 'private, no-store',
       'Access-Control-Allow-Origin': '*',
-    });
+    };
+    if (file.originalSha256) {
+      headers['ETag'] = `"${file.originalSha256}"`;
+    }
+    res.writeHead(200, headers);
     res.end(bytes);
     return true;
   }
@@ -289,6 +602,10 @@ export async function handleFilesRoutes(
     const file = await dbGetFile(workspaceId, fileId);
     if (!file) {
       sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
+      return true;
+    }
+    if (file.uploadStatus !== 'ready') {
+      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
       return true;
     }
 
@@ -389,6 +706,10 @@ export async function handleFilesRoutes(
       sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
       return true;
     }
+    if (file.uploadStatus !== 'ready') {
+      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
+      return true;
+    }
 
     if (!publishing) {
       if (file.publishedAt == null && file.publicKey == null) {
@@ -441,8 +762,9 @@ export async function handleFilesRoutes(
     const publishProvider = r2Provider;
     let copied: { url: string; publicKey: string };
     try {
-      const activeBytes =
-        publicTarget.mode === 'local' ? await objectStore.get(file.storageKey) : null;
+      const needsDecompressedCopy =
+        publicTarget.mode === 'local' || file.compressionAlgorithm === 'zstd';
+      const activeBytes = needsDecompressedCopy ? await ensureActiveBytes(workspaceId, file) : null;
       const result = await publishSnapshot({
         fileId,
         mimeType: file.mimeType,
@@ -450,6 +772,15 @@ export async function handleFilesRoutes(
         baseUrl: publicTarget.baseUrl,
         activeBytes,
         writePublic: async (key, bytes, contentType) => {
+          if (publishTarget.mode === 'r2' && publishProvider && publishTarget.publicBucket) {
+            await publishProvider.putObjectInBucket(
+              publishTarget.publicBucket,
+              key,
+              bytes,
+              contentType
+            );
+            return;
+          }
           if (!publicLocalStore) {
             throw new PublishStepError(
               'PUBLIC_COPY_FAILED',
@@ -459,7 +790,10 @@ export async function handleFilesRoutes(
           await publicLocalStore.put(key, bytes, contentType);
         },
         copyDirect:
-          publishTarget.mode === 'r2' && publishProvider && publishTarget.publicBucket
+          publishTarget.mode === 'r2' &&
+          publishProvider &&
+          publishTarget.publicBucket &&
+          file.compressionAlgorithm !== 'zstd'
             ? async () => {
                 await publishProvider.copyToBucket(
                   publishTarget.publicBucket!,
@@ -652,6 +986,10 @@ export async function handleFilesRoutes(
     const file = await dbGetFile(workspaceId, fileId);
     if (!file) {
       sendJson(res, 404, { error: 'FILE_NOT_FOUND' });
+      return true;
+    }
+    if (file.uploadStatus !== 'ready') {
+      sendJson(res, 409, { error: 'UPLOAD_PENDING: File upload has not been completed.' });
       return true;
     }
 

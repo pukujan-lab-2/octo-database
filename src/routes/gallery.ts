@@ -68,10 +68,13 @@ export async function handleGalleryRoutes(
 
       // The full view uses the original (presigned R2 URL when available, else the
       // signed content route). The grid always uses the small cached derivative.
-      // An archived file has no R2 object to presign, so it goes through the
-      // content route, which restores the bytes on demand.
+      // An archived file has no R2 object to presign, and a zstd-compressed file
+      // (such as image/svg+xml) must be transparently decompressed on the content
+      // route so callers never receive raw .zst bytes.
       const fullUrl =
-        r2Provider && f.archiveState !== 'archived_drive'
+        r2Provider &&
+        f.archiveState !== 'archived_drive' &&
+        f.compressionAlgorithm !== 'zstd'
           ? await r2Provider.generatePresignedDownloadUrl(f.storageKey, 3600)
           : signMediaUrl('/api/files/content', claims);
 

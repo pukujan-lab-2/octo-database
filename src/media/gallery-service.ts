@@ -52,17 +52,21 @@ export async function getWorkspaceGallery(
   }
 
   const mediaFiles = files.filter(
-    (f: { mime_type: string }) => isImage(f.mime_type) || isVideo(f.mime_type)
+    (f: { mime_type: string; upload_status?: string | null }) =>
+      (f.upload_status ?? 'ready') === 'ready' && (isImage(f.mime_type) || isVideo(f.mime_type))
   );
 
   const items: GalleryItem[] = [];
 
   for (const f of mediaFiles) {
     const kind = getMediaKind(f.mime_type);
-    // An archived file has no bytes in R2, so a presigned URL would 404. Route it
-    // through the content endpoint, which restores from the cold tier on demand.
+    // An archived file has no bytes in R2, and a zstd-compressed file (such as
+    // image/svg+xml) must be transparently decompressed so callers never receive
+    // raw .zst bytes. Route both through the content endpoint.
     const fullUrl =
-      r2 && f.archive_state !== 'archived_drive'
+      r2 &&
+      f.archive_state !== 'archived_drive' &&
+      f.compression_algorithm !== 'zstd'
         ? await r2.generatePresignedDownloadUrl(f.storage_key, 3600)
         : `/api/files/content?fileId=${f.id}&workspaceId=${workspaceId}`;
 

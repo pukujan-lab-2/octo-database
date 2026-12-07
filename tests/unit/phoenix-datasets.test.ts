@@ -345,8 +345,12 @@ describe('phoenix dataset routes (#47)', () => {
     it("answers 404 for any project but the workspace's own", async () => {
       expect((await call(`${base(WS_A)}/v1/projects/ws-b`)).status).toBe(404);
       expect(fetchMock).not.toHaveBeenCalled();
-      fetchMock.mockResolvedValue(reply({ data: { id: 'p1', name: 'ws-a' } }));
+      const ownId = Buffer.from('Project:23').toString('base64');
+      const foreignId = Buffer.from('Project:99').toString('base64');
+      fetchMock.mockImplementation(async () => reply({ data: { id: ownId, name: 'ws-a' } }));
       expect((await call(`${base(WS_A)}/v1/projects/ws-a`)).status).toBe(200);
+      expect((await call(`${base(WS_A)}/v1/projects/${encodeURIComponent(ownId)}`)).status).toBe(200);
+      expect((await call(`${base(WS_A)}/v1/projects/${encodeURIComponent(foreignId)}`)).status).toBe(404);
     });
   });
 

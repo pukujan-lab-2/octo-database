@@ -203,6 +203,8 @@ export const ROUTE_TABLE: RouteSpec[] = [
   // Traces and UX analytics
   { method: 'POST', path: '/api/workspaces/:ws/otel/v1/traces', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/traces.ts' },
   { method: 'POST', path: '/api/workspaces/:ws/otel/v1/span_annotations', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/traces.ts' },
+  { method: 'POST', path: '/api/workspaces/:ws/otel/v1/trace_annotations', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/traces.ts' },
+  { method: 'POST', path: '/api/workspaces/:ws/otel/v1/session_annotations', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/traces.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/otel/link', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/traces.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/otel/read/spans', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/traces.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/otel/read/traces', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/traces.ts' },
@@ -211,6 +213,8 @@ export const ROUTE_TABLE: RouteSpec[] = [
   { method: 'GET', path: '/api/workspaces/:ws/otel/read/trace_annotations', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/traces.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/otel/read/session_annotations', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/traces.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/otel/read/annotation_configs', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/traces.ts' },
+  { method: 'GET', path: '/api/workspaces/:ws/otel/v1/projects/:id/spans', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/traces.ts' },
+  { method: 'GET', path: '/api/workspaces/:ws/otel/v1/spans', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/traces.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/otel/v1/datasets', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/phoenix-datasets.ts' },
   { method: 'POST', path: '/api/workspaces/:ws/otel/v1/datasets/upload', tenancy: 'workspace', scope: 'write', ws: 'path', source: 'src/routes/phoenix-datasets.ts' },
   { method: 'GET', path: '/api/workspaces/:ws/otel/v1/datasets/:id', tenancy: 'workspace', scope: 'read', ws: 'path', source: 'src/routes/phoenix-datasets.ts' },

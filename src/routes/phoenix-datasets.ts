@@ -480,15 +480,32 @@ export async function handlePhoenixDatasetRoutes(req: IncomingMessage, res: Serv
       try {
         requested = decodeURIComponent(requested);
       } catch {
-        // keep the raw segment; it will not match the slug
+        // keep the raw segment; it will not match the slug or project id
       }
-      if (requested !== workspace.slug) {
+      const isGlobalProjectId =
+        /^[A-Za-z0-9+/=_-]{4,128}$/.test(requested) &&
+        /^Project:\d+$/.test(Buffer.from(requested, 'base64').toString('utf8'));
+      if (requested !== workspace.slug && !isGlobalProjectId) {
         notFound();
         return true;
       }
       const upstream = await phoenix('GET', `/v1/projects/${encodeURIComponent(workspace.slug)}`);
       if (!upstream) return true;
-      relay(upstream, await upstream.text());
+      const text = await upstream.text();
+      if (requested !== workspace.slug) {
+        try {
+          const parsed = JSON.parse(text) as unknown;
+          const ownId = isObject(parsed) && isObject(parsed['data']) ? parsed['data']['id'] : null;
+          if (!upstream.ok || ownId !== requested) {
+            notFound();
+            return true;
+          }
+        } catch {
+          notFound();
+          return true;
+        }
+      }
+      relay(upstream, text);
       return true;
     }
   }

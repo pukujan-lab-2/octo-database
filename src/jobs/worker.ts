@@ -63,6 +63,15 @@ export interface WorkerDeps {
    * absent wiring means the surface is not configured on this worker.
    */
   analytics?: Omit<AnalyticsJobDeps, 'store'>;
+  /** Scheduled Postgres -> Parquet export wiring for `analytics_export` jobs. */
+  analyticsExport?: {
+    runExport: (input: {
+      jobId: string;
+      workspaceId: string;
+      payload: Record<string, unknown>;
+      store: ObjectStore;
+    }) => Promise<HandlerResult>;
+  };
   /** Document indexing wiring for `rag_ingest_file` jobs. The store comes from `store`. */
   ragIngest?: Omit<RagIngestDeps, 'store'>;
   /** Opt-in media transcoding wiring for `media_transcode` jobs. The store comes from `store`. */
@@ -288,6 +297,20 @@ export async function processJob(job: ClaimedJob, deps: WorkerDeps): Promise<Job
       outcome = await handleGraphProjectionJob(job, deps);
     } else if (job.jobType === 'analytics_query') {
       outcome = await handleAnalyticsQueryJob(job, deps);
+    } else if (job.jobType === 'analytics_export') {
+      outcome = deps.analyticsExport
+        ? await deps.analyticsExport.runExport({
+            jobId: job.jobId,
+            workspaceId: job.workspaceId,
+            payload: job.payload,
+            store: deps.store,
+          })
+        : {
+            ok: false,
+            code: 'ANALYTICS_NOT_CONFIGURED',
+            summary: 'analytics export is not configured on this worker',
+            retryable: false,
+          };
     } else if (job.jobType === 'rag_ingest_file') {
       outcome = deps.ragIngest
         ? await runRagIngestJob(job, {

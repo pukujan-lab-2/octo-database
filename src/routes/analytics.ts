@@ -25,14 +25,18 @@ import {
   validateParamDecls
 } from '../analytics/specs';
 import { assertWorkspaceKey, DATASET_SLUG_PATTERN } from '../analytics/paths';
+import { validateExportConfig } from '../analytics/export';
 import { validateSink } from '../analytics/sink';
 import { authenticateRequest, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
 import {
   dbCommitCompactionSnapshot,
+  dbCreateAnalyticsExport,
   dbCreateAnalyticsSchedule,
   dbCreateWorkspaceSpec,
+  dbDeleteAnalyticsExport,
   dbDeleteAnalyticsSchedule,
   dbEnqueueJob,
+  dbGetAnalyticsExport,
   dbGetAnalyticsJob,
   dbGetAnalyticsResult,
   dbGetAnalyticsResultByJob,
@@ -43,8 +47,10 @@ import {
   dbGetLatestDatasetVersion,
   dbGetLatestSnapshotForVersion,
   dbGetOrBackfillLatestSnapshot,
+  dbGetWorkspaceDatabase,
   dbGetWorkspaceSpec,
   dbGetWorkspaceMembership,
+  dbListAnalyticsExports,
   dbListAnalyticsRuns,
   dbListAnalyticsSchedules,
   dbListDatasetSnapshots,
@@ -63,6 +69,9 @@ const DATASET_COMPACT_PATH = /^\/api\/workspaces\/([^/]+)\/datasets\/([^/]+)\/co
 const SPECS_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/specs$/;
 const SCHEDULES_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/schedules$/;
 const SCHEDULE_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/schedules\/([^/]+)$/;
+const EXPORTS_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/exports$/;
+const EXPORT_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/exports\/([^/]+)$/;
+const EXPORT_RUN_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/exports\/([^/]+)\/run$/;
 const RUNS_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/runs$/;
 const QUERIES_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/queries$/;
 const QUERY_STATUS_PATH = /^\/api\/workspaces\/([^/]+)\/analytics\/queries\/([^/]+)$/;
@@ -390,6 +399,102 @@ export async function handleAnalyticsRoutes(
       return true;
     }
     sendJson(res, 200, { deleted: scheduleId });
+    return true;
+  }
+
+  // Scheduled Postgres -> Parquet exports: POST/GET /api/workspaces/:id/analytics/exports
+  const exportsMatch = pathname.match(EXPORTS_PATH);
+  if (exportsMatch && req.method === 'POST') {
+    const workspaceId = exportsMatch[1]!;
+    const auth = await authorize(req, res, workspaceId, 'write');
+    if (!auth) return true;
+    if (!(await analyticsReady(res))) return true;
+
+    const body = await readJsonObject(req);
+    const validated = validateExportConfig(body);
+    if (!validated.ok) {
+      sendJson(res, 400, { error: `BAD_REQUEST: ${validated.message}` });
+      return true;
+    }
+    const workspaceDb = await dbGetWorkspaceDatabase(workspaceId);
+    if (!workspaceDb) {
+      sendJson(res, 400, {
+        error: 'DATABASE_NOT_PROVISIONED: provision a database for this workspace before scheduling Postgres exports',
+      });
+      return true;
+    }
+    const created = await dbCreateAnalyticsExport({
+      workspaceId,
+      createdBy: auth.principal.id,
+      ...validated.config,
+    });
+    sendJson(res, 201, { export: created });
+    return true;
+  }
+
+  if (exportsMatch && req.method === 'GET') {
+    const workspaceId = exportsMatch[1]!;
+    if (!(await authorize(req, res, workspaceId, 'read'))) return true;
+    sendJson(res, 200, { exports: await dbListAnalyticsExports(workspaceId) });
+    return true;
+  }
+
+  // Trigger an immediate Postgres -> Parquet export: POST /api/workspaces/:id/analytics/exports/:exportId/run
+  const exportRunMatch = pathname.match(EXPORT_RUN_PATH);
+  if (exportRunMatch && req.method === 'POST') {
+    const workspaceId = exportRunMatch[1]!;
+    const exportId = exportRunMatch[2]!;
+    const auth = await authorize(req, res, workspaceId, 'write');
+    if (!auth) return true;
+    if (!requireUuid(res, exportId, 'exportId')) return true;
+    if (!(await analyticsReady(res))) return true;
+
+    const existing = await dbGetAnalyticsExport(workspaceId, exportId);
+    if (!existing) {
+      sendJson(res, 404, { error: 'EXPORT_NOT_FOUND' });
+      return true;
+    }
+    const body = await readJsonObject(req);
+    const suppliedKey = body['idempotencyKey'];
+    if (
+      suppliedKey !== undefined &&
+      (typeof suppliedKey !== 'string' || !suppliedKey.trim() || suppliedKey.length > 200)
+    ) {
+      sendJson(res, 400, { error: 'BAD_REQUEST: idempotencyKey must be a non-empty string' });
+      return true;
+    }
+    const idempotencyKey =
+      typeof suppliedKey === 'string'
+        ? suppliedKey
+        : `pg-export-manual:${exportId}:${randomUUID()}`;
+
+    const { job, created } = await dbEnqueueJob(
+      randomUUID(),
+      workspaceId,
+      'analytics_export',
+      idempotencyKey,
+      { exportId },
+      auth.principal.id
+    );
+    sendJson(res, created ? 201 : 200, {
+      job: { id: job.id, jobType: job.jobType, state: job.state, idempotencyKey: job.idempotencyKey },
+      created,
+    });
+    return true;
+  }
+
+  // Delete a Postgres -> Parquet export schedule: DELETE /api/workspaces/:id/analytics/exports/:exportId
+  const exportMatch = pathname.match(EXPORT_PATH);
+  if (exportMatch && req.method === 'DELETE') {
+    const workspaceId = exportMatch[1]!;
+    const exportId = exportMatch[2]!;
+    if (!(await authorize(req, res, workspaceId, 'write'))) return true;
+    if (!requireUuid(res, exportId, 'exportId')) return true;
+    if (!(await dbDeleteAnalyticsExport(workspaceId, exportId))) {
+      sendJson(res, 404, { error: 'EXPORT_NOT_FOUND' });
+      return true;
+    }
+    sendJson(res, 200, { deleted: exportId });
     return true;
   }
 

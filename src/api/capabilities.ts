@@ -255,6 +255,35 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     description: 'Delete an analytics schedule. Rows it already wrote stay in the workspace database.',
   },
   {
+    action: 'analytics.create_export',
+    method: 'POST',
+    path: '/api/workspaces/<id>/analytics/exports',
+    requiredScope: 'write',
+    description:
+      'Schedule a read-only Postgres -> Parquet export from a table in the workspace database into a versioned Zstd-compressed DuckLake dataset in R2. Supports snapshot mode (full table snapshot each run) or incremental append mode (requires watermarkColumn; appends only rows with watermarkColumn > lastWatermark).',
+  },
+  {
+    action: 'analytics.exports',
+    method: 'GET',
+    path: '/api/workspaces/<id>/analytics/exports',
+    requiredScope: 'read',
+    description: 'List the workspace\'s scheduled Postgres -> Parquet exports with their last run time, watermark, row count, and status.',
+  },
+  {
+    action: 'analytics.run_export',
+    method: 'POST',
+    path: '/api/workspaces/<id>/analytics/exports/<exportId>/run',
+    requiredScope: 'write',
+    description: 'Enqueue an immediate Postgres -> Parquet export run for an existing export schedule.',
+  },
+  {
+    action: 'analytics.delete_export',
+    method: 'DELETE',
+    path: '/api/workspaces/<id>/analytics/exports/<exportId>',
+    requiredScope: 'write',
+    description: 'Delete a scheduled Postgres -> Parquet export. Already-exported Parquet datasets remain intact.',
+  },
+  {
     action: 'analytics.query',
     method: 'POST',
     path: '/api/workspaces/<id>/analytics/queries',

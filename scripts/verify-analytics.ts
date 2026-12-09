@@ -36,20 +36,33 @@ if (!databaseUrl) {
 // Both pool URLs are read at import time; point the trusted pool at the same
 // database when a dedicated service role is not configured.
 process.env['OCTO_SERVICE_URL'] = process.env['OCTO_SERVICE_URL'] || databaseUrl;
+process.env['OCTO_ADMIN_URL'] = process.env['OCTO_ADMIN_URL'] || databaseUrl;
+process.env['OCTO_MFA_SECRET'] = process.env['OCTO_MFA_SECRET'] || 'verify-analytics-mfa-secret';
 
 const { registerDatasetVersion } = await import('../src/analytics/registration');
 const { runAnalyticsJob } = await import('../src/analytics/job');
-const { analyticsEngineStatus, readParquetRows } = await import('../src/analytics/engine');
+const { analyticsEngineStatus, inspectParquetCompression, readParquetRows } = await import('../src/analytics/engine');
 const { resultObjectKey } = await import('../src/analytics/paths');
+const { encryptSecret } = await import('../src/lib/mfa');
 const {
+  dbCreateAnalyticsExport,
   dbEnqueueJob,
-  dbRegisterDatasetVersion,
-  dbGetDatasetVersion,
-  dbRegisterAnalyticsResult,
+  dbGetAnalyticsExport,
   dbGetAnalyticsResult,
+  dbGetDatasetVersion,
+  dbInsertWorkspaceDatabase,
+  dbListAgedActiveFiles,
   dbListAnalyticsRuns,
+  dbListDatasetSnapshots,
   dbListDatasets,
+  dbRegisterAnalyticsResult,
+  dbRegisterDatasetVersion,
+  dbSetWorkspaceDatabaseCredential,
+  queryService,
 } = await import('../src/server/db');
+const { runPgToParquetExportJob } = await import('../src/server/analytics-export');
+const { dropProvisionedDatabase, provisionDatabase } = await import('../src/server/provisioning');
+const { runWorkspaceQuery } = await import('../src/server/query');
 const { LocalObjectStore } = await import('../src/storage/object-store');
 const {
   EXPECTED_AGGREGATE,
@@ -148,6 +161,7 @@ async function runQuery(datasetVersionId: string): Promise<{
     {
       store,
       loadVersion: dbGetDatasetVersion,
+      loadWorkspaceSpec: async () => null,
       registerResult: async (input) => {
         await dbRegisterAnalyticsResult(input);
       },
@@ -292,6 +306,124 @@ async function main(): Promise<void> {
     console.log('isolation: another workspace cannot see the version');
     const stranger = await dbGetDatasetVersion(randomUUID(), outcome.version.id);
     check('the version is invisible outside its workspace', stranger === null);
+
+    console.log('scheduled Postgres -> Parquet incremental export + DuckLake snapshots');
+    const provisioned = await provisionDatabase('verify-pg-export');
+    try {
+      await dbInsertWorkspaceDatabase(
+        randomUUID(),
+        workspaceId!,
+        provisioned.dbName,
+        provisioned.roleName,
+        principalId!
+      );
+      await dbSetWorkspaceDatabaseCredential(workspaceId!, encryptSecret(provisioned.password));
+
+      const wsSqlBase = {
+        dbName: provisioned.dbName,
+        roleName: provisioned.roleName,
+        password: provisioned.password,
+        rowLimit: 1000,
+        timeoutMs: 30000,
+      };
+      await runWorkspaceQuery({
+        ...wsSqlBase,
+        sql: `CREATE TABLE orders (id serial PRIMARY KEY, item text NOT NULL, amount double precision NOT NULL, created_at timestamptz NOT NULL DEFAULT now())`,
+        readOnly: false,
+      });
+      await runWorkspaceQuery({
+        ...wsSqlBase,
+        sql: `INSERT INTO orders (item, amount) VALUES ('latte', 5.5), ('croissant', 4.25)`,
+        readOnly: false,
+      });
+
+      const expRule = await dbCreateAnalyticsExport({
+        workspaceId: workspaceId!,
+        createdBy: principalId!,
+        dataset: 'verify-orders-export',
+        sourceSchema: 'public',
+        sourceTable: 'orders',
+        watermarkColumn: 'id',
+        mode: 'append',
+        everyMinutes: 60,
+      });
+      check('export schedule created', expRule.dataset === 'verify-orders-export' && expRule.mode === 'append');
+
+      // Run 1: initial 2 rows
+      const run1 = await runPgToParquetExportJob({
+        jobId: randomUUID(),
+        workspaceId: workspaceId!,
+        payload: { exportId: expRule.id },
+        store,
+      });
+      check('first Postgres -> Parquet export succeeds', run1.ok, run1.ok ? run1.detail : run1.summary);
+
+      const afterRun1 = await dbGetAnalyticsExport(workspaceId!, expRule.id, queryService);
+      check('watermark advanced to 2 after run 1', afterRun1?.lastWatermark === '2', String(afterRun1?.lastWatermark));
+      check('row count recorded as 2 after run 1', afterRun1?.lastRowCount === 2, String(afterRun1?.lastRowCount));
+      check('dataset version recorded after run 1', Boolean(afterRun1?.lastDatasetVersionId));
+
+      if (afterRun1?.lastDatasetVersionId) {
+        const v1 = await dbGetDatasetVersion(workspaceId!, afterRun1.lastDatasetVersionId, queryService);
+        check('exported version has 1 Parquet object', v1?.objectKeys.length === 1);
+        const bytes1 = v1?.objectKeys[0] ? await store.get(v1.objectKeys[0]) : null;
+        check('exported Parquet file exists in store', bytes1 !== null);
+        if (bytes1) {
+          const codecs = await inspectParquetCompression(bytes1);
+          check('exported Parquet uses ZSTD compression', JSON.stringify(codecs) === JSON.stringify(['ZSTD']), JSON.stringify(codecs));
+          const rows1 = await readParquetRows(bytes1);
+          check('exported Parquet reads back 2 rows', rows1.rowCount === 2, `rowCount=${rows1.rowCount}`);
+        }
+      }
+
+      // Run 2: zero new rows -> benign no-op, no extra version
+      const run2 = await runPgToParquetExportJob({
+        jobId: randomUUID(),
+        workspaceId: workspaceId!,
+        payload: { exportId: expRule.id },
+        store,
+      });
+      check('incremental export with 0 new rows is a clean no-op', run2.ok && run2.detail.includes('no new rows'), run2.ok ? run2.detail : run2.summary);
+
+      // Run 3: insert 1 more row -> incremental append creates v2 + snapshot #2
+      await runWorkspaceQuery({
+        ...wsSqlBase,
+        sql: `INSERT INTO orders (item, amount) VALUES ('espresso', 3.75)`,
+        readOnly: false,
+      });
+      const run3 = await runPgToParquetExportJob({
+        jobId: randomUUID(),
+        workspaceId: workspaceId!,
+        payload: { exportId: expRule.id },
+        store,
+      });
+      check('incremental append export succeeds on same day', run3.ok, run3.ok ? run3.detail : run3.summary);
+
+      const afterRun3 = await dbGetAnalyticsExport(workspaceId!, expRule.id, queryService);
+      check('watermark advanced to 3 after run 3', afterRun3?.lastWatermark === '3', String(afterRun3?.lastWatermark));
+      const snaps = await dbListDatasetSnapshots(workspaceId!, 'verify-orders-export', 'asc');
+      check('DuckLake recorded register + append snapshots', snaps?.length === 2 && snaps[0]?.operation === 'register' && snaps[1]?.operation === 'append', JSON.stringify(snaps?.map((s) => s.operation)));
+      check('append snapshot reports 3 cumulative rows across 2 files', snaps?.[1]?.rowCount === 3 && snaps?.[1]?.fileCount === 2, JSON.stringify(snaps?.[1]));
+    } finally {
+      await dropProvisionedDatabase(provisioned.dbName, provisioned.roleName).catch(() => undefined);
+    }
+
+    console.log('retention sweep respects recent access and restore timestamps');
+    const oldFileId = randomUUID();
+    const restoredFileId = randomUUID();
+    const accessedFileId = randomUUID();
+    await db.query(
+      `INSERT INTO octo.files (id, workspace_id, created_by, name, mime_type, size_bytes, storage_key, status, archive_state, created_at, last_accessed_at, last_verified_at)
+       VALUES
+         ($1, $4::uuid, $5::uuid, 'old.txt', 'text/plain', 10, 'workspaces/' || $4::text || '/old.txt', 'active', 'active_r2', now() - interval '60 days', NULL, NULL),
+         ($2, $4::uuid, $5::uuid, 'restored.txt', 'text/plain', 10, 'workspaces/' || $4::text || '/restored.txt', 'active', 'active_r2', now() - interval '60 days', NULL, now() - interval '1 day'),
+         ($3, $4::uuid, $5::uuid, 'accessed.txt', 'text/plain', 10, 'workspaces/' || $4::text || '/accessed.txt', 'active', 'active_r2', now() - interval '60 days', now() - interval '2 days', NULL)`,
+      [oldFileId, restoredFileId, accessedFileId, workspaceId, principalId]
+    );
+    const agedIds = await dbListAgedActiveFiles(workspaceId!, 30);
+    check('old unaccessed file is selected for archival', agedIds.includes(oldFileId));
+    check('recently restored file is NOT re-archived early', !agedIds.includes(restoredFileId));
+    check('recently accessed file is NOT archived early', !agedIds.includes(accessedFileId));
   } finally {
     if (workspaceId) {
       await db.query('DELETE FROM octo.workspaces WHERE id = $1', [workspaceId]).catch(() => undefined);

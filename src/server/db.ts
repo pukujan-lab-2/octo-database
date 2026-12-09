@@ -28,6 +28,8 @@ import {
   type CompactionCommitResult,
 } from '../analytics/snapshots';
 import type {
+  AnalyticsExportMode,
+  AnalyticsExportRecord,
   AnalyticsResultRecord,
   AnalyticsScheduleRecord,
   AnalyticsSink,
@@ -3691,8 +3693,11 @@ const WORKSPACE_DATABASE_COLUMNS = `
 `;
 
 /** The workspace's provisioned database, or null when it has none. */
-export async function dbGetWorkspaceDatabase(workspaceId: string): Promise<DbWorkspaceDatabaseRow | null> {
-  const rows = await query<DbWorkspaceDatabaseRow>(
+export async function dbGetWorkspaceDatabase(
+  workspaceId: string,
+  run: typeof query = query
+): Promise<DbWorkspaceDatabaseRow | null> {
+  const rows = await run<DbWorkspaceDatabaseRow>(
     `SELECT ${WORKSPACE_DATABASE_COLUMNS} FROM octo.workspace_databases WHERE workspace_id = $1`,
     [workspaceId]
   );
@@ -3996,12 +4001,21 @@ export async function dbListRetentionWorkspaces(): Promise<{ id: string; retenti
   );
 }
 
-/** Active R2 files older than the retention window, candidates for archiving. */
+/**
+ * Active R2 files whose most recent activity (upload, download, or restore
+ * verification) is older than the workspace's retention window. Using GREATEST
+ * across created_at, last_accessed_at, and last_verified_at keeps recently
+ * accessed or freshly restored files hot in R2 for a fresh retention window.
+ */
 export async function dbListAgedActiveFiles(workspaceId: string, retentionDays: number): Promise<string[]> {
   const rows = await queryService<{ id: string }>(
     `SELECT id FROM octo.files
      WHERE workspace_id = $1 AND status = 'active' AND archive_state = 'active_r2'
-       AND created_at < now() - ($2 || ' days')::interval`,
+       AND GREATEST(
+             created_at,
+             COALESCE(last_accessed_at, created_at),
+             COALESCE(last_verified_at, created_at)
+           ) < now() - ($2 || ' days')::interval`,
     [workspaceId, retentionDays]
   );
   return rows.map((r) => r.id);
@@ -4982,7 +4996,8 @@ function toAnalyticsResultRecord(row: Record<string, unknown>): AnalyticsResultR
  * colliding on the version number.
  */
 export async function dbRegisterDatasetVersion(
-  input: RegisterVersionInput
+  input: RegisterVersionInput,
+  pool: pg.Pool = dbPool
 ): Promise<RegisterVersionResult> {
   try {
     return await withTransaction(async (tx) => {
@@ -5155,11 +5170,22 @@ export async function dbRegisterDatasetVersion(
         version: toDatasetVersionRecord(row),
         snapshot: toAnalyticsSnapshotRecord(snapRow),
       };
-    });
+    }, pool);
   } catch (error) {
     if ((error as { code?: string }).code === '23505') return { status: 'conflict' };
     throw error;
   }
+}
+
+/**
+ * Trusted service-pool variant of `dbRegisterDatasetVersion` for background
+ * worker jobs (e.g. scheduled Postgres -> Parquet exports) that run without a
+ * request identity, strictly pinned to the job's workspace.
+ */
+export async function dbRegisterDatasetVersionService(
+  input: RegisterVersionInput
+): Promise<RegisterVersionResult> {
+  return dbRegisterDatasetVersion(input, servicePool);
 }
 
 export async function dbGetDatasetVersion(
@@ -5580,6 +5606,170 @@ export async function dbMarkAnalyticsScheduleRan(
          last_dataset_version_id = COALESCE($3::uuid, last_dataset_version_id)
      WHERE id = $1`,
     [id, everyMinutes, datasetVersionId]
+  );
+}
+
+// 10b. Scheduled Postgres -> Parquet exports (`octo.analytics_exports`)
+
+const EXPORT_COLUMNS = `
+  id,
+  workspace_id AS "workspaceId",
+  dataset,
+  source_schema AS "sourceSchema",
+  source_table AS "sourceTable",
+  watermark_column AS "watermarkColumn",
+  last_watermark AS "lastWatermark",
+  mode,
+  every_minutes AS "everyMinutes",
+  enabled,
+  next_run_at AS "nextRunAt",
+  last_run_at AS "lastRunAt",
+  last_dataset_version_id AS "lastDatasetVersionId",
+  last_row_count AS "lastRowCount",
+  last_error AS "lastError",
+  created_by AS "createdBy",
+  created_at AS "createdAt",
+  updated_at AS "updatedAt"
+`;
+
+function toAnalyticsExportRecord(row: Record<string, unknown>): AnalyticsExportRecord {
+  return {
+    id: String(row['id']),
+    workspaceId: String(row['workspaceId']),
+    dataset: String(row['dataset']),
+    sourceSchema: String(row['sourceSchema']),
+    sourceTable: String(row['sourceTable']),
+    watermarkColumn: row['watermarkColumn'] ? String(row['watermarkColumn']) : null,
+    lastWatermark: row['lastWatermark'] !== null && row['lastWatermark'] !== undefined ? String(row['lastWatermark']) : null,
+    mode: String(row['mode']) as AnalyticsExportMode,
+    everyMinutes: Number(row['everyMinutes']),
+    enabled: Boolean(row['enabled']),
+    nextRunAt: isoInstant(row['nextRunAt']),
+    lastRunAt: row['lastRunAt'] ? isoInstant(row['lastRunAt']) : null,
+    lastDatasetVersionId: row['lastDatasetVersionId'] ? String(row['lastDatasetVersionId']) : null,
+    lastRowCount:
+      row['lastRowCount'] !== null && row['lastRowCount'] !== undefined
+        ? Number(row['lastRowCount'])
+        : null,
+    lastError: row['lastError'] ? String(row['lastError']) : null,
+    createdBy: row['createdBy'] ? String(row['createdBy']) : null,
+    createdAt: isoInstant(row['createdAt']),
+    updatedAt: isoInstant(row['updatedAt']),
+  };
+}
+
+export async function dbCreateAnalyticsExport(input: {
+  workspaceId: string;
+  createdBy: string;
+  dataset: string;
+  sourceSchema: string;
+  sourceTable: string;
+  watermarkColumn: string | null;
+  mode: AnalyticsExportMode;
+  everyMinutes: number;
+}): Promise<AnalyticsExportRecord> {
+  const rows = await query<Record<string, unknown>>(
+    `INSERT INTO octo.analytics_exports
+       (workspace_id, dataset, source_schema, source_table, watermark_column, mode, every_minutes, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     RETURNING ${EXPORT_COLUMNS}`,
+    [
+      input.workspaceId,
+      input.dataset,
+      input.sourceSchema,
+      input.sourceTable,
+      input.watermarkColumn,
+      input.mode,
+      input.everyMinutes,
+      input.createdBy,
+    ]
+  );
+  return toAnalyticsExportRecord(rows[0]!);
+}
+
+export async function dbListAnalyticsExports(workspaceId: string): Promise<AnalyticsExportRecord[]> {
+  const rows = await query<Record<string, unknown>>(
+    `SELECT ${EXPORT_COLUMNS}
+     FROM octo.analytics_exports
+     WHERE workspace_id = $1
+     ORDER BY created_at`,
+    [workspaceId]
+  );
+  return rows.map(toAnalyticsExportRecord);
+}
+
+export async function dbGetAnalyticsExport(
+  workspaceId: string,
+  exportId: string,
+  run: typeof query = query
+): Promise<AnalyticsExportRecord | null> {
+  const rows = await run<Record<string, unknown>>(
+    `SELECT ${EXPORT_COLUMNS}
+     FROM octo.analytics_exports
+     WHERE workspace_id = $1 AND id = $2`,
+    [workspaceId, exportId]
+  );
+  return rows[0] ? toAnalyticsExportRecord(rows[0]) : null;
+}
+
+export async function dbDeleteAnalyticsExport(workspaceId: string, exportId: string): Promise<boolean> {
+  const rows = await query<{ id: string }>(
+    'DELETE FROM octo.analytics_exports WHERE workspace_id = $1 AND id = $2 RETURNING id',
+    [workspaceId, exportId]
+  );
+  return rows.length > 0;
+}
+
+/** Enabled Postgres -> Parquet exports whose next run time has passed, across all workspaces. */
+export async function dbListDueAnalyticsExports(limit = 50): Promise<AnalyticsExportRecord[]> {
+  const rows = await queryService<Record<string, unknown>>(
+    `SELECT ${EXPORT_COLUMNS}
+     FROM octo.analytics_exports
+     WHERE enabled AND next_run_at <= now()
+     ORDER BY next_run_at
+     LIMIT $1`,
+    [limit]
+  );
+  return rows.map(toAnalyticsExportRecord);
+}
+
+/** Moves an export schedule's next_run_at forward when enqueued by the scheduler tick. */
+export async function dbAdvanceAnalyticsExportSchedule(id: string, everyMinutes: number): Promise<void> {
+  await queryService(
+    `UPDATE octo.analytics_exports
+     SET next_run_at = now() + make_interval(mins => $2),
+         updated_at = now()
+     WHERE id = $1`,
+    [id, everyMinutes]
+  );
+}
+
+/** Records the outcome of a completed or failed Postgres -> Parquet export run. */
+export async function dbRecordAnalyticsExportOutcome(input: {
+  id: string;
+  workspaceId: string;
+  lastWatermark?: string | null;
+  lastDatasetVersionId?: string | null;
+  lastRowCount?: number | null;
+  lastError: string | null;
+}): Promise<void> {
+  await queryService(
+    `UPDATE octo.analytics_exports
+     SET last_run_at = now(),
+         last_watermark = COALESCE($3, last_watermark),
+         last_dataset_version_id = COALESCE($4::uuid, last_dataset_version_id),
+         last_row_count = COALESCE($5, last_row_count),
+         last_error = $6,
+         updated_at = now()
+     WHERE id = $1 AND workspace_id = $2`,
+    [
+      input.id,
+      input.workspaceId,
+      input.lastWatermark ?? null,
+      input.lastDatasetVersionId ?? null,
+      input.lastRowCount ?? null,
+      input.lastError,
+    ]
   );
 }
 

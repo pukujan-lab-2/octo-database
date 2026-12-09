@@ -1207,6 +1207,7 @@ export async function handleFilesRoutes(
     }
 
     let storageKey = result.storageKey;
+    let archiveLocator: string | null = result.status === 'deleted' ? (result.archiveLocator ?? null) : null;
     if (result.status === 'awaiting_public_delete') {
       if (!publicTarget) {
         sendJson(res, 503, { error: 'PUBLIC_STORAGE_UNAVAILABLE: public file bucket is not configured' });
@@ -1237,9 +1238,18 @@ export async function handleFilesRoutes(
         return true;
       }
       storageKey = finished.storageKey;
+      archiveLocator = finished.archiveLocator ?? null;
     }
 
     await objectStore.delete(storageKey);
+
+    if (archiveLocator && archiveDeps) {
+      try {
+        await archiveDeps.archive.delete(archiveLocator);
+      } catch (archiveErr) {
+        console.error(`Archive delete cleanup failed for ${fileId} (${archiveLocator}):`, archiveErr);
+      }
+    }
 
     await attributeAgentAction(auth, workspaceId, 'file.deleted', `File ${fileId} deleted by agent principal`);
     sendJson(res, 200, { success: true, fileId });

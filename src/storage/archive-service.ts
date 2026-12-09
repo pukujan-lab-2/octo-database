@@ -13,6 +13,12 @@
  */
 
 import { createHash } from 'crypto';
+import {
+  decryptArchiveBytes,
+  encryptArchiveBytes,
+  isEncryptedArchiveEnvelope,
+  opaqueArchiveObjectName,
+} from '../lib/archive-crypto';
 import { ObjectStore } from './object-store';
 import { ArchiveStore } from './google-drive-provider';
 
@@ -48,6 +54,13 @@ export interface ArchiveDeps {
   active: ObjectStore;
   archive: ArchiveStore;
   updateFile: (fileId: string, patch: ArchiveTransition) => Promise<void>;
+  /**
+   * Optional master secret for server-side per-workspace AES-256-GCM encryption
+   * of archived blobs in external storage (Google Drive). When provided, archived
+   * bytes are encrypted in an `OCTOENC1` envelope and stored under opaque
+   * `<fileId>.octo.enc` names with `application/octet-stream` MIME type.
+   */
+  encryptionSecret?: string | null;
 }
 
 export type ArchiveResult =
@@ -63,18 +76,30 @@ function errText(err: unknown): string {
 }
 
 /**
- * Confirms the cold tier holds exactly the bytes we expect. A locator that
- * cannot be read back, or that reads back different bytes, is not a durable copy.
+ * Confirms the cold tier holds exactly the bytes we expect (decrypting first
+ * when stored in an `OCTOENC1` encrypted archive envelope). A locator that
+ * cannot be read back, fails decryption, or reads back different bytes is not
+ * a durable copy.
  */
 async function archiveHoldsBytes(
   archive: ArchiveStore,
   locator: string,
   expectedSize: number,
-  expectedHash: string
+  expectedHash: string,
+  cryptoCtx?: { workspaceId: string; fileId: string; secret: string | null | undefined }
 ): Promise<boolean> {
   try {
     const found = await archive.get(locator);
-    return found.sizeBytes === expectedSize && sha256Hex(found.data) === expectedHash;
+    let plaintext = found.data;
+    if (isEncryptedArchiveEnvelope(found.data)) {
+      if (!cryptoCtx?.secret) return false;
+      plaintext = decryptArchiveBytes(found.data, {
+        workspaceId: cryptoCtx.workspaceId,
+        fileId: cryptoCtx.fileId,
+        secret: cryptoCtx.secret,
+      });
+    }
+    return plaintext.byteLength === expectedSize && sha256Hex(plaintext) === expectedHash;
   } catch {
     return false;
   }
@@ -89,14 +114,16 @@ export async function archiveFile(
   deps: ArchiveDeps,
   record: ArchiveFileRecord
 ): Promise<ArchiveResult> {
-  const { fileId, name, mimeType, storageKey } = record;
+  const { fileId, workspaceId, name, mimeType, storageKey } = record;
+  const secret = deps.encryptionSecret ?? null;
+  const cryptoCtx = { workspaceId, fileId, secret };
 
   // Already archived: converge rather than copy a second time.
   if (record.archiveState === 'archived_drive' && record.archiveLocator) {
     const active = await deps.active.get(storageKey);
     if (active) {
       const hash = sha256Hex(active);
-      if (await archiveHoldsBytes(deps.archive, record.archiveLocator, active.byteLength, hash)) {
+      if (await archiveHoldsBytes(deps.archive, record.archiveLocator, active.byteLength, hash, cryptoCtx)) {
         // Cold copy is verified; a lingering active copy is safe to prune now.
         try {
           await deps.active.delete(storageKey);
@@ -131,11 +158,17 @@ export async function archiveFile(
   // Record intent before the copy so a crash mid-flight is visible.
   await deps.updateFile(fileId, { archiveState: 'archiving' });
 
+  const uploadBytes = secret
+    ? encryptArchiveBytes(bytes, { workspaceId, fileId, secret })
+    : bytes;
+  const uploadName = secret ? opaqueArchiveObjectName(fileId) : name;
+  const uploadMimeType = secret ? 'application/octet-stream' : mimeType;
+
   let uploaded: { locator: string };
   try {
     // Passing the known locator makes a retried archive update the existing cold
     // object instead of creating a second copy of the same logical file.
-    uploaded = await deps.archive.put(name, bytes, mimeType, record.archiveLocator);
+    uploaded = await deps.archive.put(uploadName, uploadBytes, uploadMimeType, record.archiveLocator);
   } catch (err) {
     await deps.updateFile(fileId, { archiveState: 'active_r2' });
     return {
@@ -147,8 +180,8 @@ export async function archiveFile(
   }
 
   // Verify the destination BEFORE deleting anything. A cold copy we cannot read
-  // back is not durable, and the R2 source must survive.
-  if (!(await archiveHoldsBytes(deps.archive, uploaded.locator, bytes.byteLength, hash))) {
+  // back (and decrypt, when encrypted) is not durable, and the R2 source must survive.
+  if (!(await archiveHoldsBytes(deps.archive, uploaded.locator, bytes.byteLength, hash, cryptoCtx))) {
     // The hash goes with the locator, so a later restore can tell this copy is bad.
     await deps.updateFile(fileId, {
       archiveState: 'reconciliation_required',
@@ -218,7 +251,8 @@ export async function restoreFile(
   deps: ArchiveDeps,
   record: ArchiveFileRecord
 ): Promise<ArchiveResult> {
-  const { fileId, mimeType, storageKey } = record;
+  const { fileId, workspaceId, mimeType, storageKey } = record;
+  const secret = deps.encryptionSecret ?? null;
 
   // Already active: nothing to restore.
   if (record.archiveState === 'active_r2') {
@@ -252,7 +286,32 @@ export async function restoreFile(
     };
   }
 
-  const hash = sha256Hex(cold.data);
+  let plaintext = cold.data;
+  const wasEncrypted = isEncryptedArchiveEnvelope(cold.data);
+  if (wasEncrypted) {
+    if (!secret) {
+      await deps.updateFile(fileId, { archiveState: 'reconciliation_required' });
+      return {
+        ok: false,
+        code: 'ARCHIVE_DECRYPT_FAILED',
+        summary: `Encrypted archive for ${fileId} cannot be decrypted: encryption secret is not configured`,
+        reconciliationRequired: true,
+      };
+    }
+    try {
+      plaintext = decryptArchiveBytes(cold.data, { workspaceId, fileId, secret });
+    } catch (err) {
+      await deps.updateFile(fileId, { archiveState: 'reconciliation_required' });
+      return {
+        ok: false,
+        code: 'ARCHIVE_DECRYPT_FAILED',
+        summary: `Encrypted archive decryption failed: ${errText(err)}`,
+        reconciliationRequired: true,
+      };
+    }
+  }
+
+  const hash = sha256Hex(plaintext);
 
   // A cold copy that no longer matches its recorded hash must not be trusted
   // back into the active tier as if it were the archived original.
@@ -267,7 +326,7 @@ export async function restoreFile(
   }
 
   try {
-    await deps.active.put(storageKey, cold.data, cold.mimeType || mimeType);
+    await deps.active.put(storageKey, plaintext, wasEncrypted ? mimeType : cold.mimeType || mimeType);
   } catch (err) {
     await deps.updateFile(fileId, { archiveState: 'archived_drive' });
     return {

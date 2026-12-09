@@ -16,15 +16,15 @@ What a workspace can use, all optional:
 
 | Capability | What it is | Built on |
 |---|---|---|
-| Workspace database | One Postgres database per workspace with its own login role; SQL over HTTP or MCP | Postgres 16 + pgvector |
-| Files | Upload, list, download, publish to a public URL, archive cold files and restore them | Cloudflare R2, Google Drive (cold tier) |
-| Document search (RAG) | Ingest text and PDFs, hybrid search (vector + full text, fused), optional reranking | pgvector `halfvec(512)`, an OpenAI-compatible embedder, a reranker, a PDF reader |
-| Knowledge ledger and graph | Claims, evidence and beliefs recorded over time; a per-workspace graph rebuilt from them | Postgres (canonical), FalkorDB (rebuildable) |
-| Analytics | Register Parquet datasets, run saved or scheduled SQL specs, write results back to the workspace database | DuckDB over Parquet in R2 |
-| Agent traces | Send OpenTelemetry spans; each workspace gets its own project | Phoenix |
+| Workspace database | One Postgres database per workspace with its own login role; SQL over HTTP or MCP | Postgres 16 + ParadeDB (`pg_search` BM25) + VectorChord (`vchord` RaBitQ) + `pgvector` |
+| Files | Inline & presigned uploads, Zstd L3 compression, SHA-256 checksums, derived variants, publishing, encrypted cold archive & automatic on-demand recall | Cloudflare R2, encrypted Google Drive cold archive (`OCTOENC1` AES-256-GCM), optional R2 `STANDARD_IA` |
+| Document & visual search (RAG v2) | Ingest text, PDFs (OCR + number guard), and images; collection/metadata-filtered hybrid search (Tantivy BM25 + 1024d RaBitQ), dual text/multimodal spaces, reranking, signed media handles | Postgres 16 ParadeDB + VectorChord `halfvec(1024)`, OpenAI-compatible text/multimodal embedders, rerankers, PaddleOCR-VL |
+| Knowledge ledger and graph | Append-only bitemporal claims, evidence and beliefs; isolated per-workspace, per-namespace app graphs + rebuildable `ledger` projection | Postgres (canonical), ArcadeDB 26.11.1 (Apache 2.0) |
+| Analytics (DuckLake) | Register Zstd Parquet datasets, DuckLake ACID snapshots & time travel, small-file compaction, saved & scheduled DuckDB SQL specs writing rollups back to Postgres | DuckDB over Parquet in R2 + Postgres snapshot catalog |
+| Agent traces & evals | Send OTLP spans, read spans/traces/annotations, run workspace-fenced Phoenix datasets & experiments | Phoenix |
 | UX analytics | One website per workspace with replays and heatmaps; members become team users | Umami |
-| Vault | Store secrets; agents use them through a relay without ever seeing them | AES-256-GCM in Postgres |
-| MCP | 35 tools over the same API, filtered to what the key can do | MCP Streamable HTTP and stdio |
+| Vault | Store secrets; agents use them through a secret-scrubbing relay without ever seeing them | AES-256-GCM in Postgres |
+| MCP | 49 tools over Streamable HTTP (`/mcp`, `/mcp?mode=thin` 5-tool progressive discovery, `/mcp?surfaces=...`) and stdio, capability-filtered per token | MCP Streamable HTTP and stdio |
 
 **Who uses it:**
 
@@ -35,6 +35,14 @@ What a workspace can use, all optional:
 **Where it runs:** production is the `production` branch, deployed by Komodo on the always-on VPS when that branch moves (see [`docs/self-hosting.md`](docs/self-hosting.md) and `Pukujan-lab/server-management` `vps/PLAN.md`). Heavy AI models (PDF reader, reranker) run on demand on other machines and are reached over Tailscale.
 
 Deep administration stays in mature tools: Postgres clients for databases, Phoenix for traces, Umami for UX analytics, Komodo for deploys.
+
+## Active indexed platform — NOT zero-knowledge blind file storage
+
+**Architectural decision (locked by owner, 2026-12-09):** Octo is an **active indexed data and AI platform**, not a zero-knowledge blind file locker.
+
+- **Why Octo does NOT use client-side zero-knowledge encryption:** Octo's core value is actively reading, indexing, and serving workspace data — running PDF OCR with table preservation and number verification, chunking text, building hybrid Tantivy BM25 + 1024d RaBitQ vector indexes, generating visual/multimodal embeddings, and rendering thumbnails/media variants. Client-side zero-knowledge encryption would make every one of those features impossible.
+- **How external cold archives (Google Drive) stay blind anyway:** Because cold archives land in an external consumer/cloud Drive folder, Octo encrypts every archived object **server-side** before uploading to Google Drive (`OCTOENC1` AES-256-GCM with a per-workspace derived key and `workspaceId:fileId` authenticated data) under an opaque `<fileId>.octo.enc` filename (`application/octet-stream`). Browsing Google Drive directly never reveals real filenames, photos, or PDFs; authorized Octo users and agents still retrieve archived files transparently on demand (Octo fetches, decrypts, verifies SHA-256, and restores back to R2), and deleting a file in Octo automatically deletes its encrypted Google Drive copy.
+- **Parquet analytics vs. file archival:** DuckLake Parquet datasets remain directly queryable in R2 for DuckDB scans and are **not** archived into Google Drive; Google Drive archival applies to uploaded workspace files (triggered manually or by a workspace's `retentionDays` policy).
 
 ## Durable-state principle
 

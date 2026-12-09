@@ -15,6 +15,7 @@
 import { GraphClient, loadGraphConfigFromEnv } from '../graph/arcadedb-client';
 import { ArchiveDeps } from '../storage/archive-service';
 import { GoogleDriveProvider, loadGoogleDriveConfigFromEnv } from '../storage/google-drive-provider';
+import { resolveArchiveEncryptionSecret } from '../lib/archive-crypto';
 import { LocalObjectStore, ObjectStore, R2ObjectStore } from '../storage/object-store';
 import { resolvePublicTarget } from '../storage/publish-service';
 import { loadR2ConfigFromEnv, R2StorageProvider } from '../storage/r2-client';
@@ -116,6 +117,7 @@ export const archiveDeps: ArchiveDeps | null =
     ? {
         active: objectStore,
         archive: driveProvider,
+        encryptionSecret: resolveArchiveEncryptionSecret(),
         updateFile: (fileId, patch) =>
           dbUpdateArchiveState(fileId, {
             archiveState: patch.archiveState,

@@ -47,7 +47,7 @@ class MemoryStore implements ObjectStore {
 
 class MemoryArchive implements ArchiveStore {
   readonly label = 'google_drive';
-  readonly objects = new Map<string, { data: Buffer; mimeType: string }>();
+  readonly objects = new Map<string, { name?: string; data: Buffer; mimeType: string }>();
   private nextId = 1;
 
   /** Flip to corrupt the bytes a subsequent `get` returns. */
@@ -56,14 +56,14 @@ class MemoryArchive implements ArchiveStore {
   failGet = false;
 
   async put(
-    _name: string,
+    name: string,
     bytes: Buffer,
     mimeType: string,
     existingLocator?: string | null
   ): Promise<{ locator: string; sizeBytes: number }> {
     if (this.failPut) throw new Error('drive upload refused');
     const locator = existingLocator ?? `drive-${this.nextId++}`;
-    this.objects.set(locator, { data: Buffer.from(bytes), mimeType });
+    this.objects.set(locator, { name, data: Buffer.from(bytes), mimeType });
     return { locator, sizeBytes: bytes.byteLength };
   }
 
@@ -339,5 +339,83 @@ describe('restoreFile', () => {
     expect(result.ok).toBe(false);
     if (result.ok) throw new Error('unreachable');
     expect(result.code).toBe('INVALID_PAYLOAD');
+  });
+});
+
+describe('encrypted Google Drive archive envelopes (OCTOENC1)', () => {
+  it('encrypts archived bytes with opaque <fileId>.octo.enc name and decrypts cleanly on restore', async () => {
+    const h = makeHarness();
+    h.deps.encryptionSecret = 'test-archive-master-secret-32bytes';
+    const key = 'ws-1/file-1/secret-photo.png';
+    const plaintext = Buffer.from('super-sensitive-image-bytes-1234567890');
+    h.active.objects.set(key, plaintext);
+
+    const record = makeRecord({
+      fileId: 'file-1',
+      workspaceId: 'ws-1',
+      name: 'secret-photo.png',
+      mimeType: 'image/png',
+      storageKey: key,
+    });
+
+    const archived = await archiveFile(h.deps, record);
+    expect(archived.ok).toBe(true);
+    expect(h.active.objects.has(key)).toBe(false);
+
+    const stored = Array.from(h.archive.objects.values())[0]!;
+    // Filename and MIME type are opaque — real filename is never exposed in Drive
+    expect(stored.name).toBe('file-1.octo.enc');
+    expect(stored.mimeType).toBe('application/octet-stream');
+    // Stored bytes begin with OCTOENC1 magic and do not contain plaintext
+    expect(stored.data.subarray(0, 8).toString('ascii')).toBe('OCTOENC1');
+    expect(stored.data.includes(plaintext)).toBe(false);
+
+    // Restoring decrypts transparently back to exact plaintext bytes in R2
+    const last = h.transitions.at(-1)!;
+    const restored = await restoreFile(h.deps, {
+      ...record,
+      archiveState: 'archived_drive',
+      archiveLocator: last.archiveLocator ?? null,
+      archiveHash: last.archiveHash ?? null,
+    });
+    expect(restored.ok).toBe(true);
+    expect(h.active.objects.get(key)).toEqual(plaintext);
+  });
+
+  it('refuses to decrypt an encrypted archive under a different workspaceId or wrong secret', async () => {
+    const h = makeHarness();
+    h.deps.encryptionSecret = 'test-archive-master-secret-32bytes';
+    const key = 'ws-1/file-1/report.pdf';
+    h.active.objects.set(key, Buffer.from('confidential-pdf-bytes'));
+    const record = makeRecord({ fileId: 'file-1', workspaceId: 'ws-1', storageKey: key });
+
+    const archived = await archiveFile(h.deps, record);
+    expect(archived.ok).toBe(true);
+    const last = h.transitions.at(-1)!;
+
+    // Attempting restore under workspace ws-2 must fail closed (AAD + derived key mismatch)
+    const wrongWs = await restoreFile(h.deps, {
+      ...record,
+      workspaceId: 'ws-2',
+      archiveState: 'archived_drive',
+      archiveLocator: last.archiveLocator ?? null,
+      archiveHash: last.archiveHash ?? null,
+    });
+    expect(wrongWs.ok).toBe(false);
+    if (wrongWs.ok) throw new Error('unreachable');
+    expect(wrongWs.code).toBe('ARCHIVE_DECRYPT_FAILED');
+    expect(h.active.objects.has(key)).toBe(false);
+
+    // Attempting restore with no secret must also fail closed
+    h.deps.encryptionSecret = null;
+    const noSecret = await restoreFile(h.deps, {
+      ...record,
+      archiveState: 'archived_drive',
+      archiveLocator: last.archiveLocator ?? null,
+      archiveHash: last.archiveHash ?? null,
+    });
+    expect(noSecret.ok).toBe(false);
+    if (noSecret.ok) throw new Error('unreachable');
+    expect(noSecret.code).toBe('ARCHIVE_DECRYPT_FAILED');
   });
 });

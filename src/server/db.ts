@@ -1284,7 +1284,7 @@ export async function dbDeleteFileIfIdle(
   workspaceId: string,
   fileId: string
 ): Promise<
-  | { status: 'deleted'; storageKey: string; publicKey: null }
+  | { status: 'deleted'; storageKey: string; publicKey: null; archiveLocator?: string | null }
   | { status: 'awaiting_public_delete'; storageKey: string; publicKey: string }
   | { status: 'missing' }
   | { status: 'busy' }
@@ -1302,12 +1302,17 @@ export async function dbDeleteFileIfIdle(
 
     const deleted = await client.query(
       `DELETE FROM octo.files WHERE id = $1 AND workspace_id = $2
-       RETURNING storage_key AS "storageKey"`,
+       RETURNING storage_key AS "storageKey", archive_locator AS "archiveLocator"`,
       [fileId, workspaceId]
     );
-    const row = deleted.rows[0] as { storageKey: string } | undefined;
+    const row = deleted.rows[0] as { storageKey: string; archiveLocator: string | null } | undefined;
     return row
-      ? { status: 'deleted' as const, storageKey: row.storageKey, publicKey: null }
+      ? {
+          status: 'deleted' as const,
+          storageKey: row.storageKey,
+          publicKey: null,
+          archiveLocator: row.archiveLocator,
+        }
       : { status: 'missing' as const };
   });
 }
@@ -1316,17 +1321,27 @@ export async function dbDeleteFileIfIdle(
 export async function dbFinishFileDelete(
   workspaceId: string,
   fileId: string
-): Promise<{ status: 'deleted'; storageKey: string } | { status: 'missing' } | { status: 'busy' }> {
+): Promise<
+  | { status: 'deleted'; storageKey: string; archiveLocator?: string | null }
+  | { status: 'missing' }
+  | { status: 'busy' }
+> {
   return withTransaction(async (client) => {
     const locked = await lockIdleFile(client, workspaceId, fileId);
     if (locked.status !== 'ready') return locked;
     const deleted = await client.query(
       `DELETE FROM octo.files WHERE id = $1 AND workspace_id = $2
-       RETURNING storage_key AS "storageKey"`,
+       RETURNING storage_key AS "storageKey", archive_locator AS "archiveLocator"`,
       [fileId, workspaceId]
     );
-    const row = deleted.rows[0] as { storageKey: string } | undefined;
-    return row ? { status: 'deleted', storageKey: row.storageKey } : { status: 'missing' };
+    const row = deleted.rows[0] as { storageKey: string; archiveLocator: string | null } | undefined;
+    return row
+      ? {
+          status: 'deleted' as const,
+          storageKey: row.storageKey,
+          archiveLocator: row.archiveLocator,
+        }
+      : { status: 'missing' as const };
   });
 }
 

@@ -536,6 +536,32 @@ export class OctoApi {
     return this.request('GET', `/api/workspaces/${encodeURIComponent(input.workspaceId)}/analytics/schedules`);
   }
 
+  createAnalyticsExport(input: {
+    workspaceId: string;
+    dataset: string;
+    sourceSchema?: string;
+    sourceTable: string;
+    watermarkColumn?: string;
+    mode?: 'snapshot' | 'append';
+    everyMinutes: number;
+  }): Promise<unknown> {
+    const { workspaceId, ...body } = input;
+    return this.request('POST', `/api/workspaces/${encodeURIComponent(workspaceId)}/analytics/exports`, body);
+  }
+
+  listAnalyticsExports(input: { workspaceId: string }): Promise<unknown> {
+    return this.request('GET', `/api/workspaces/${encodeURIComponent(input.workspaceId)}/analytics/exports`);
+  }
+
+  runAnalyticsExport(input: { workspaceId: string; exportId: string; idempotencyKey?: string }): Promise<unknown> {
+    const { workspaceId, exportId, ...body } = input;
+    return this.request(
+      'POST',
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/analytics/exports/${encodeURIComponent(exportId)}/run`,
+      body
+    );
+  }
+
   getAnalyticsQueryStatus(input: { workspaceId: string; jobId: string }): Promise<unknown> {
     return this.request(
       'GET',

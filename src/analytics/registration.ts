@@ -29,7 +29,7 @@ import type {
 
 export interface RegisterVersionInput {
   workspaceId: string;
-  createdBy: string;
+  createdBy: string | null;
   slug: string;
   name: string | null;
   format: string;

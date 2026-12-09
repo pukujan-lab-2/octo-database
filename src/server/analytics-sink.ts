@@ -11,7 +11,7 @@ import { readParquetRows } from '../analytics/engine';
 import { buildSinkStatements } from '../analytics/sink';
 import { decryptSecret } from '../lib/mfa';
 import type { AnalyticsSink } from '../types/analytics';
-import { dbGetWorkspaceDatabase, dbGetWorkspaceDatabaseCredential } from './db';
+import { dbGetWorkspaceDatabase, dbGetWorkspaceDatabaseCredential, queryService } from './db';
 import { buildInternalConnectionString } from './provisioning';
 
 const { Client } = pg;
@@ -24,7 +24,7 @@ export async function writeAnalyticsSink(input: {
   sink: AnalyticsSink;
   resultBytes: Buffer;
 }): Promise<{ rowsWritten: number }> {
-  const database = await dbGetWorkspaceDatabase(input.workspaceId);
+  const database = await dbGetWorkspaceDatabase(input.workspaceId, queryService);
   if (!database) throw new Error('DATABASE_NOT_PROVISIONED: provision a database for this workspace first');
   const stored = await dbGetWorkspaceDatabaseCredential(input.workspaceId);
   if (!stored) throw new Error('DATABASE_CREDENTIAL_MISSING: run a workspace query once to store the credential');

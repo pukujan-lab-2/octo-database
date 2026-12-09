@@ -20,11 +20,11 @@ What a workspace can use, all optional:
 | Files | Inline & presigned uploads, Zstd L3 compression, SHA-256 checksums, derived variants, publishing, encrypted cold archive & automatic on-demand recall | Cloudflare R2, encrypted Google Drive cold archive (`OCTOENC1` AES-256-GCM), optional R2 `STANDARD_IA` |
 | Document & visual search (RAG v2) | Ingest text, PDFs (OCR + number guard), and images; collection/metadata-filtered hybrid search (Tantivy BM25 + 1024d RaBitQ), dual text/multimodal spaces, reranking, signed media handles | Postgres 16 ParadeDB + VectorChord `halfvec(1024)`, OpenAI-compatible text/multimodal embedders, rerankers, PaddleOCR-VL |
 | Knowledge ledger and graph | Append-only bitemporal claims, evidence and beliefs; isolated per-workspace, per-namespace app graphs + rebuildable `ledger` projection | Postgres (canonical), ArcadeDB 26.11.1 (Apache 2.0) |
-| Analytics (DuckLake) | Register Zstd Parquet datasets, DuckLake ACID snapshots & time travel, small-file compaction, saved & scheduled DuckDB SQL specs writing rollups back to Postgres | DuckDB over Parquet in R2 + Postgres snapshot catalog |
+| Analytics (DuckLake) | Register Zstd Parquet datasets, scheduled & on-demand Postgres → Parquet exports (snapshot or incremental watermark append), DuckLake ACID snapshots & time travel, small-file compaction, saved & scheduled DuckDB SQL specs writing rollups back to Postgres | DuckDB over Parquet in R2 + Postgres snapshot catalog |
 | Agent traces & evals | Send OTLP spans, read spans/traces/annotations, run workspace-fenced Phoenix datasets & experiments | Phoenix |
 | UX analytics | One website per workspace with replays and heatmaps; members become team users | Umami |
 | Vault | Store secrets; agents use them through a secret-scrubbing relay without ever seeing them | AES-256-GCM in Postgres |
-| MCP | 49 tools over Streamable HTTP (`/mcp`, `/mcp?mode=thin` 5-tool progressive discovery, `/mcp?surfaces=...`) and stdio, capability-filtered per token | MCP Streamable HTTP and stdio |
+| MCP | 52 tools over Streamable HTTP (`/mcp`, `/mcp?mode=thin` 5-tool progressive discovery, `/mcp?surfaces=...`) and stdio, capability-filtered per token | MCP Streamable HTTP and stdio |
 
 **Who uses it:**
 

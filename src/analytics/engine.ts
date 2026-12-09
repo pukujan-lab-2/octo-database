@@ -528,3 +528,52 @@ export async function runWorkspaceSql(input: {
     closeQuietly(instance, connection);
   }
 }
+
+/**
+ * Writes normalized rows with an explicit schema into a Zstd-compressed Parquet
+ * buffer via in-process DuckDB (`read_json` for non-empty batches, empty typed
+ * table for zero rows). Zero external DuckDB extensions required.
+ */
+export async function writeRowsToParquetZstd(input: {
+  columns: ColumnSpec[];
+  rows: Array<Record<string, unknown>>;
+}): Promise<Buffer> {
+  if (input.columns.length === 0) {
+    throw new Error('writeRowsToParquetZstd requires at least one column');
+  }
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'octo-analytics-export-'));
+  const ndjsonFile = path.join(dir, 'rows.ndjson');
+  const parquetFile = path.join(dir, 'out.parquet');
+  const spillDir = path.join(dir, 'spill');
+  fs.mkdirSync(spillDir, { recursive: true });
+
+  const { instance, connection } = await openInstance();
+  try {
+    await connection.run(`SET max_memory = ${sqlLiteral(ANALYTICS_MAX_MEMORY)}`);
+    await connection.run('SET threads = 2');
+    await connection.run(`SET temp_directory = ${sqlLiteral(spillDir)}`);
+
+    if (input.rows.length === 0) {
+      const ddl = input.columns.map((c) => `${quoteIdent(c.name)} ${c.type}`).join(', ');
+      await connection.run(`CREATE TABLE export_empty (${ddl})`);
+      await connection.run(
+        `COPY export_empty TO ${sqlLiteral(parquetFile)} (FORMAT PARQUET, COMPRESSION ZSTD)`
+      );
+    } else {
+      const lines = input.rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
+      fs.writeFileSync(ndjsonFile, lines, 'utf8');
+      const colsMap = input.columns
+        .map((c) => `${sqlLiteral(c.name)}: ${sqlLiteral(c.type)}`)
+        .join(', ');
+      const selectList = input.columns.map((c) => quoteIdent(c.name)).join(', ');
+      await connection.run(
+        `COPY (SELECT ${selectList} FROM read_json(${sqlLiteral(ndjsonFile)}, format='newline_delimited', columns={${colsMap}})) TO ${sqlLiteral(parquetFile)} (FORMAT PARQUET, COMPRESSION ZSTD)`
+      );
+    }
+    return fs.readFileSync(parquetFile);
+  } finally {
+    closeQuietly(instance, connection);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}

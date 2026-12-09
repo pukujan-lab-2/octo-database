@@ -48,6 +48,7 @@ const {
   dbCreateAnalyticsExport,
   dbEnqueueJob,
   dbGetAnalyticsExport,
+  dbGetAnalyticsResult,
   dbGetDatasetVersion,
   dbInsertWorkspaceDatabase,
   dbListAgedActiveFiles,
@@ -160,6 +161,7 @@ async function runQuery(datasetVersionId: string): Promise<{
     {
       store,
       loadVersion: dbGetDatasetVersion,
+      loadWorkspaceSpec: async () => null,
       registerResult: async (input) => {
         await dbRegisterAnalyticsResult(input);
       },
@@ -411,12 +413,12 @@ async function main(): Promise<void> {
     const restoredFileId = randomUUID();
     const accessedFileId = randomUUID();
     await db.query(
-      `INSERT INTO octo.files (id, workspace_id, name, mime_type, size_bytes, storage_key, status, archive_state, created_at, last_accessed_at, last_verified_at)
+      `INSERT INTO octo.files (id, workspace_id, created_by, name, mime_type, size_bytes, storage_key, status, archive_state, created_at, last_accessed_at, last_verified_at)
        VALUES
-         ($1, $4, 'old.txt', 'text/plain', 10, 'workspaces/' || $4 || '/old.txt', 'active', 'active_r2', now() - interval '60 days', NULL, NULL),
-         ($2, $4, 'restored.txt', 'text/plain', 10, 'workspaces/' || $4 || '/restored.txt', 'active', 'active_r2', now() - interval '60 days', NULL, now() - interval '1 day'),
-         ($3, $4, 'accessed.txt', 'text/plain', 10, 'workspaces/' || $4 || '/accessed.txt', 'active', 'active_r2', now() - interval '60 days', now() - interval '2 days', NULL)`,
-      [oldFileId, restoredFileId, accessedFileId, workspaceId]
+         ($1, $4, $5, 'old.txt', 'text/plain', 10, 'workspaces/' || $4 || '/old.txt', 'active', 'active_r2', now() - interval '60 days', NULL, NULL),
+         ($2, $4, $5, 'restored.txt', 'text/plain', 10, 'workspaces/' || $4 || '/restored.txt', 'active', 'active_r2', now() - interval '60 days', NULL, now() - interval '1 day'),
+         ($3, $4, $5, 'accessed.txt', 'text/plain', 10, 'workspaces/' || $4 || '/accessed.txt', 'active', 'active_r2', now() - interval '60 days', now() - interval '2 days', NULL)`,
+      [oldFileId, restoredFileId, accessedFileId, workspaceId, principalId]
     );
     const agedIds = await dbListAgedActiveFiles(workspaceId!, 30);
     check('old unaccessed file is selected for archival', agedIds.includes(oldFileId));

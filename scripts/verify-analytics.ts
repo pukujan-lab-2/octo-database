@@ -415,9 +415,9 @@ async function main(): Promise<void> {
     await db.query(
       `INSERT INTO octo.files (id, workspace_id, created_by, name, mime_type, size_bytes, storage_key, status, archive_state, created_at, last_accessed_at, last_verified_at)
        VALUES
-         ($1, $4, $5, 'old.txt', 'text/plain', 10, 'workspaces/' || $4 || '/old.txt', 'active', 'active_r2', now() - interval '60 days', NULL, NULL),
-         ($2, $4, $5, 'restored.txt', 'text/plain', 10, 'workspaces/' || $4 || '/restored.txt', 'active', 'active_r2', now() - interval '60 days', NULL, now() - interval '1 day'),
-         ($3, $4, $5, 'accessed.txt', 'text/plain', 10, 'workspaces/' || $4 || '/accessed.txt', 'active', 'active_r2', now() - interval '60 days', now() - interval '2 days', NULL)`,
+         ($1, $4::uuid, $5::uuid, 'old.txt', 'text/plain', 10, 'workspaces/' || $4::text || '/old.txt', 'active', 'active_r2', now() - interval '60 days', NULL, NULL),
+         ($2, $4::uuid, $5::uuid, 'restored.txt', 'text/plain', 10, 'workspaces/' || $4::text || '/restored.txt', 'active', 'active_r2', now() - interval '60 days', NULL, now() - interval '1 day'),
+         ($3, $4::uuid, $5::uuid, 'accessed.txt', 'text/plain', 10, 'workspaces/' || $4::text || '/accessed.txt', 'active', 'active_r2', now() - interval '60 days', now() - interval '2 days', NULL)`,
       [oldFileId, restoredFileId, accessedFileId, workspaceId, principalId]
     );
     const agedIds = await dbListAgedActiveFiles(workspaceId!, 30);

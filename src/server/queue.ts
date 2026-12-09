@@ -5,8 +5,9 @@
  */
 
 import { JobOutcome, processJob } from '../jobs/worker';
-import { dbClaimJob, dbEnsureEmbeddingConfig, dbReplaceChunksAndEmbeddings, dbUpsertDocumentVersion, queryService, dbCompleteJob, dbEnqueueFileTransition, dbEnqueueJob, dbEpistemicWatermarkService, dbFailJob, dbGetArchiveRecord, dbGetDatasetSnapshotById, dbGetDatasetVersion, dbGetFileForTranscodeService, dbGetLatestDatasetVersion, dbGetWorkspaceSpec, dbListDueAnalyticsSchedules, dbMarkAnalyticsScheduleRan, dbHasOpenFileJob, dbListAgedActiveFiles, dbListRetentionWorkspaces, dbPruneGuests, dbPruneKeyUses, dbReadEpistemicGraphService, dbRecordActivity, dbRecordOpsEvent, dbRegisterAnalyticsResult, dbUpdateFileVariantService, dbUpsertGraphProjectionService } from './db';
+import { dbAdvanceAnalyticsExportSchedule, dbClaimJob, dbEnsureEmbeddingConfig, dbListDueAnalyticsExports, dbReplaceChunksAndEmbeddings, dbUpsertDocumentVersion, queryService, dbCompleteJob, dbEnqueueFileTransition, dbEnqueueJob, dbEpistemicWatermarkService, dbFailJob, dbGetArchiveRecord, dbGetDatasetSnapshotById, dbGetDatasetVersion, dbGetFileForTranscodeService, dbGetLatestDatasetVersion, dbGetWorkspaceSpec, dbListDueAnalyticsSchedules, dbMarkAnalyticsScheduleRan, dbHasOpenFileJob, dbListAgedActiveFiles, dbListRetentionWorkspaces, dbPruneGuests, dbPruneKeyUses, dbReadEpistemicGraphService, dbRecordActivity, dbRecordOpsEvent, dbRegisterAnalyticsResult, dbUpdateFileVariantService, dbUpsertGraphProjectionService } from './db';
 import { writeAnalyticsSink } from './analytics-sink';
+import { runPgToParquetExportJob } from './analytics-export';
 import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from '../rag/embeddings';
 import { loadReaderConfigFromEnv } from '../rag/reader';
 import { ensureActiveBytes, loadArchiveRecord } from './present';
@@ -68,6 +69,11 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
             registerResult: async (input) => {
               await dbRegisterAnalyticsResult(input);
             },
+          }
+        : undefined,
+      analyticsExport: objectStore
+        ? {
+            runExport: runPgToParquetExportJob,
           }
         : undefined,
       // A `rag_ingest_file` job indexes one uploaded file. Same trusted pool and
@@ -253,8 +259,32 @@ export async function runAnalyticsSchedules(): Promise<number> {
 }
 
 /**
+ * Enqueues one `analytics_export` job for every due scheduled Postgres -> Parquet
+ * export rule. Uses a minute-bucketed idempotency key so multiple API/worker
+ * containers ticking in the same minute never double-enqueue the same run.
+ */
+export async function runAnalyticsExportSchedules(): Promise<number> {
+  if (!objectStore) return 0;
+  let enqueued = 0;
+  const minuteBucket = Math.floor(Date.now() / 60_000);
+  for (const exp of await dbListDueAnalyticsExports()) {
+    const { created } = await dbEnqueueJob(
+      randomUUID(),
+      exp.workspaceId,
+      'analytics_export',
+      `pg-export:${exp.id}:${minuteBucket}`,
+      { exportId: exp.id },
+      exp.createdBy
+    );
+    await dbAdvanceAnalyticsExportSchedule(exp.id, exp.everyMinutes);
+    if (created) enqueued += 1;
+  }
+  return enqueued;
+}
+
+/**
  * Starts the background loops a single container needs: a minute tick that
- * enqueues due analytics schedules, one that drains the job queue (so queued archiving/restores progress without a human
+ * enqueues due analytics schedules and Postgres -> Parquet exports, one that drains the job queue (so queued archiving/restores progress without a human
  * pressing "Run worker pass"), and an hourly retention sweep that also drops
  * key-use rows past 30 days. All are unref'd so they never hold the process open.
  */
@@ -265,6 +295,7 @@ export function startSchedulers(): void {
 
   setInterval(() => {
     runAnalyticsSchedules().catch((err) => console.warn('Analytics schedule tick failed:', err));
+    runAnalyticsExportSchedules().catch((err) => console.warn('Analytics export schedule tick failed:', err));
   }, 60_000).unref();
 
   setInterval(() => {

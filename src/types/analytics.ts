@@ -149,3 +149,28 @@ export interface AnalyticsSnapshotSummary {
   totalBytes: number;
   createdAt: string;
 }
+
+/** Export mode for scheduled Postgres -> Parquet pipelines. */
+export type AnalyticsExportMode = 'snapshot' | 'append';
+
+/** One scheduled Postgres -> Parquet export rule stored in `octo.analytics_exports`. */
+export interface AnalyticsExportRecord {
+  id: string;
+  workspaceId: string;
+  dataset: string;
+  sourceSchema: string;
+  sourceTable: string;
+  watermarkColumn: string | null;
+  lastWatermark: string | null;
+  mode: AnalyticsExportMode;
+  everyMinutes: number;
+  enabled: boolean;
+  nextRunAt: string;
+  lastRunAt: string | null;
+  lastDatasetVersionId: string | null;
+  lastRowCount: number | null;
+  lastError: string | null;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}

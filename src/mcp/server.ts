@@ -179,6 +179,9 @@ export const TOOL_SURFACES: Record<string, McpSurface | 'core'> = {
   list_analytics_specs: 'analytics',
   schedule_analytics: 'analytics',
   list_analytics_schedules: 'analytics',
+  schedule_pg_export: 'analytics',
+  list_pg_exports: 'analytics',
+  run_pg_export: 'analytics',
 };
 
 /** Topic text for the `guide` tool; kept out of the connect-time instructions. */
@@ -196,7 +199,7 @@ const GUIDE_TOPICS: Record<string, string> = {
   ledger:
     'The epistemic ledger is append-only and bitemporal: record_epistemic writes; query_claims_as_of and query_belief_as_of read as of a recorded-time and/or valid-time instant.',
   analytics:
-    'register_dataset registers immutable Parquet versions (append: true adds new date partitions to the newest one). DuckLake ACID snapshots track every append/compaction: list snapshots via GET /api/workspaces/<id>/datasets/<slug>/snapshots, compact small partitions into explicit Parquet Zstd via POST /api/workspaces/<id>/datasets/<slug>/compact, and time-travel with query_dataset using snapshotId or snapshotSeq. query_dataset runs a named spec: the built-in job-failures-by-type-month@1, or a workspace spec ws:<slug>@<n> registered with register_analytics_spec, with its params. Poll get_analytics_query_status, then get_analytics_result. schedule_analytics runs a spec on an interval and writes rows into analytics.<table> in the workspace database. Example: {"workspaceId":"<ws>","dataset":"events","querySpec":"ws:daily@1","snapshotSeq":2,"params":{"since":"2026-01-01"}}',
+    'register_dataset registers immutable Parquet versions (append: true adds new date partitions to the newest one). DuckLake ACID snapshots track every append/compaction: list snapshots via GET /api/workspaces/<id>/datasets/<slug>/snapshots, compact small partitions into explicit Parquet Zstd via POST /api/workspaces/<id>/datasets/<slug>/compact, and time-travel with query_dataset using snapshotId or snapshotSeq. schedule_pg_export automatically exports a table from the workspace Postgres database into a Zstd Parquet dataset on a schedule (snapshot or incremental watermark append); run_pg_export triggers it immediately. query_dataset runs a named spec: the built-in job-failures-by-type-month@1, or a workspace spec ws:<slug>@<n> registered with register_analytics_spec, with its params. Poll get_analytics_query_status, then get_analytics_result. schedule_analytics runs a spec on an interval and writes rows into analytics.<table> in the workspace database. Example: {"workspaceId":"<ws>","dataset":"events","querySpec":"ws:daily@1","snapshotSeq":2,"params":{"since":"2026-01-01"}}',
   traces:
     'A workspace has one Phoenix project, named after its slug. Send traces to POST /api/workspaces/<id>/otel/v1/traces (OTLP/HTTP, normal Octo key) and eval annotations to POST .../otel/v1/{span_annotations,trace_annotations,session_annotations}. Read traces back via MCP read_traces or HTTP GET /api/workspaces/<id>/otel/read/<resource> (also aliased at standard Phoenix GET /api/workspaces/<id>/otel/v1/projects/<slug-or-id>/<resource>): resource is spans, traces, sessions, span_annotations, trace_annotations, session_annotations or annotation_configs, and query passes through to Phoenix (limit, cursor, start_time, end_time, trace_id, span_id, name, status_code ...). record_eval_scores attaches scores to spans by span_id. get_trace_link returns the viewer URL (owner-only login); agents should use read_traces or HTTP /otel/read/spans instead. Workspace-fenced Phoenix datasets and experiments are also exposed under /api/workspaces/<id>/otel/v1/datasets and /otel/v1/experiments (point arize-phoenix-client at /api/workspaces/<id>/otel); prompts are not exposed. Example: {"workspaceId":"<ws>","resource":"spans","query":{"limit":20}}',
   ux:
@@ -263,6 +266,9 @@ export const TOOL_ACTIONS: Record<string, string> = {
   list_analytics_specs: 'analytics.specs',
   schedule_analytics: 'analytics.schedule',
   list_analytics_schedules: 'analytics.schedules',
+  schedule_pg_export: 'analytics.create_export',
+  list_pg_exports: 'analytics.exports',
+  run_pg_export: 'analytics.run_export',
 };
 
 interface ToolCatalogEntry {
@@ -1596,6 +1602,78 @@ export function createOctoMcpServer(api: OctoApi, options: OctoMcpServerOptions 
     async ({ workspaceId }) => {
       try {
         return asText(await api.listAnalyticsSchedules({ workspaceId }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  registerTool(
+    'schedule_pg_export',
+    'Schedule a read-only export from a table in the workspace Postgres database into a Zstd-compressed Parquet DuckLake dataset in R2. Supports snapshot mode (full snapshot each run) or incremental append mode (requires watermarkColumn; exports only rows where watermarkColumn > lastWatermark). Runs every everyMinutes (5 to 10080). Requires the write scope and a provisioned workspace database.',
+    {
+      workspaceId: z.string().describe('The workspace'),
+      dataset: z.string().describe('Target DuckLake dataset slug, e.g. events-archive'),
+      sourceSchema: z.string().optional().describe('Source Postgres schema (defaults to public)'),
+      sourceTable: z.string().describe('Source Postgres table name'),
+      watermarkColumn: z.string().optional().describe('Monotonic column (e.g. id or created_at); required for append mode'),
+      mode: z.enum(['snapshot', 'append']).optional().describe('Export mode: snapshot (default) or incremental append'),
+      everyMinutes: z.number().int().describe('Interval in minutes, 5 to 10080'),
+    },
+    {
+      workspaceId: '<workspace-uuid>',
+      dataset: 'events-archive',
+      sourceSchema: 'public',
+      sourceTable: 'events',
+      watermarkColumn: 'id',
+      mode: 'append',
+      everyMinutes: 60,
+    },
+    async ({ workspaceId, dataset, sourceSchema, sourceTable, watermarkColumn, mode, everyMinutes }) => {
+      try {
+        return asText(
+          await api.createAnalyticsExport({
+            workspaceId,
+            dataset,
+            sourceSchema,
+            sourceTable,
+            watermarkColumn,
+            mode,
+            everyMinutes,
+          })
+        );
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  registerTool(
+    'list_pg_exports',
+    "List the workspace's scheduled Postgres -> Parquet exports with their last run time, watermark, row count, and error status. Requires the read scope.",
+    { workspaceId: z.string().describe('The workspace') },
+    { workspaceId: '<workspace-uuid>' },
+    async ({ workspaceId }) => {
+      try {
+        return asText(await api.listAnalyticsExports({ workspaceId }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  registerTool(
+    'run_pg_export',
+    'Trigger an immediate Postgres -> Parquet export run for an existing export schedule. Requires the write scope.',
+    {
+      workspaceId: z.string().describe('The workspace'),
+      exportId: z.string().describe('The export schedule id'),
+      idempotencyKey: z.string().optional().describe('Optional idempotency key for safe retries'),
+    },
+    { workspaceId: '<workspace-uuid>', exportId: '<export-uuid>' },
+    async ({ workspaceId, exportId, idempotencyKey }) => {
+      try {
+        return asText(await api.runAnalyticsExport({ workspaceId, exportId, idempotencyKey }));
       } catch (error) {
         return asError(error);
       }

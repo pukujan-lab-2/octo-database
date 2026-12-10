@@ -43,6 +43,21 @@ jobs:
           --health-timeout 5s
           --health-retries 20
           --health-start-period 15s
+      qdrant:
+        # Dedicated AI search engine (Slice M11 — 3-Engine Architecture): Apache 2.0
+        # vector & multi-vector engine. Running a live container in CI validates real
+        # HTTP wire compatibility, tenant fencing, drift repair, and outage safety.
+        image: qdrant/qdrant:v1.20.3
+        env:
+          QDRANT__TELEMETRY_DISABLED: "true"
+        ports:
+          - 6333:6333
+        options: >-
+          --health-cmd "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n\" >&3 && grep -q \"200\" <&3'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 10s
     steps:
       - name: Check out Octo
         uses: actions/checkout@v4
@@ -111,6 +126,20 @@ jobs:
 
       - name: TypeScript type check
         run: npm run typecheck
+
+      - name: Operator scripts TypeScript check
+        run: npm run typecheck:scripts
+
+      - name: Frontend TypeScript check and lint
+        run: |
+          npm --prefix frontend run typecheck
+          npm --prefix frontend run lint
+
+      - name: Secret-leak scan
+        run: npm run check:secrets
+
+      - name: Code orphan check
+        run: npm run check:orphans
 
       - name: Import boundary check (dependency-cruiser)
         # The repository shape is machine-checked, not advisory: this fails the
@@ -230,6 +259,9 @@ jobs:
           # instead of skipping. Unset elsewhere leaves the surface reporting
           # not-configured, which the same spec also asserts.
           OCTO_GRAPH_URL: http://root:ci-graph-password@localhost:2480
+          # Dedicated AI search engine (Slice M11 — Qdrant), so live cross-service
+          # Qdrant + drift-repair E2E runs on every PR instead of only Postgres fallback.
+          OCTO_QDRANT_URL: http://localhost:6333
         run: npx playwright test
       - name: Validate stack-manifest against the certified release train
         shell: bash

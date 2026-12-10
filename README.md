@@ -30,24 +30,29 @@ workspace holds what the project and its agents need:
   own role. Run SQL with an Octo key and no connection string, or connect with
   any Postgres client. `pgvector`, VectorChord (`vchord` RaBitQ), and ParadeDB
   (`pg_search` BM25) are enabled.
-- **Search, multimodal retrieval, and graph**: ingest text, PDFs, and images
-  into collection- and metadata-filtered `halfvec(1024)` hybrid search (ParadeDB
-  BM25 + VectorChord RaBitQ, dual `text`/`multimodal` spaces, and short-lived
-  `files`-scoped signed `mediaUrl` handles). Run isolated per-workspace,
-  per-namespace **ArcadeDB (Apache 2.0)** property graphs (OpenCypher, SQL, and
-  Gremlin) alongside the bitemporal epistemic ledger (`ledger` namespace).
+- **Search, multimodal retrieval, and graph (3-Engine Architecture)**: ingest
+  text, PDFs, and images into collection- and metadata-filtered hybrid search
+  powered by **Qdrant (Apache 2.0)** for fast disk-backed, quantized vector and
+  multi-vector search (`text`, `multimodal`, and `multi_vector` MaxSim spaces
+  ready for ColModernVBERT / ColQwen-Omni) paired with **PostgreSQL** canonical
+  chunks, BM25 lexical search, live RLS hydration, and seamless Postgres hybrid
+  fallback. Run isolated per-workspace, per-namespace **ArcadeDB (Apache 2.0)**
+  property graphs (OpenCypher, SQL, and Gremlin) alongside the bitemporal
+  epistemic ledger (`ledger` namespace).
 - **Analytics**: DuckLake ACID snapshots (`octo.analytics_snapshots`), time-travel
-  queries, Parquet+Zstd small-file compaction, immutable dataset versions, and
-  named DuckDB queries.
+  queries, Parquet+Zstd small-file compaction, scheduled & on-demand **Postgres
+  → Parquet** exports (`schedule_pg_export`, `run_pg_export`), immutable dataset
+  versions, and named DuckDB queries.
 - **Traces and evals**: agents send OpenTelemetry traces with their Octo key, and
   each workspace gets its own Phoenix project.
 - **A vault**: store vendor keys once; agents call vendor APIs through a relay
   without seeing the secret.
 - **Files**: upload (including direct presigned R2 uploads), selective Zstd L3
   compression with real SHA-256 checksums, unified `file_variants` (opt-in media
-  optimization, off by default), publish, share, and R2 `STANDARD_IA` cold
-  tiering with cold-aware multimodal RAG rehydration (plus optional Google Drive
-  archival).
+  optimization, off by default), publish, share, R2 `STANDARD_IA` cold tiering,
+  and per-workspace server-side encrypted **Google Drive cold archival**
+  (`OCTOENC1` AES-256-GCM) with transparent on-demand recall and automatic Drive
+  cleanup on delete.
 - **One API for people and agents**: HTTP, MCP (`/mcp`, `/mcp?mode=thin`, and
   `/mcp?surfaces=...`), and SQL go through the same authorization, with
   Row-Level Security underneath. Master database and cloud credentials stay on
@@ -78,20 +83,20 @@ replaceable.
 | **SQL surface** | `POST /api/workspaces/<id>/query` runs SQL with just an API key — no host, port, or connection string |
 | **Files** | Upload (inline or direct presigned R2 `/api/files/uploads/init` + `/complete`), selective Node 22 Zstd L3 compression, real SHA-256 `content_hash`, unified `octo.file_variants` (opt-in OFF-by-default FFmpeg/Sharp/QPDF optimization + remote offload hook), list, download (`?variant=`), delete, thumbnails, and short-lived signed URLs, backed by R2 |
 | **Publishing** | Copy one file to the public bucket and get a stable HTTPS URL; unpublish reverses it |
-| **Cold tiering & archival** | Move infrequently accessed R2 objects to `STANDARD_IA` (`POST /api/files/:id/tier`, `128 KiB` min size) with transparent rehydration in cold-aware multimodal RAG (`storageTier` annotation + `last_accessed_at` tracking); optional Google Drive archival when configured (disabled by default) |
+| **Cold tiering & archival** | Move infrequently accessed R2 objects to `STANDARD_IA` (`POST /api/files/:id/tier`, `128 KiB` min size) or archive older files to **Google Drive encrypted per workspace** (`OCTOENC1` AES-256-GCM under opaque `<fileId>.octo.enc` names) with transparent on-demand recall back to R2 and automatic Drive cleanup on delete |
 | **Gallery and shares** | Image and video gallery with thumbnails (Zstd-aware routing via `/api/files/content`), plus scoped public share links |
-| **Analytics (DuckLake)** | Register immutable Zstd-compressed Parquet dataset versions, ACID snapshots (`octo.analytics_snapshots`) with time-travel queries (`snapshotId`/`snapshotSeq`), small-file compaction (`POST .../compact`), named query specs through DuckDB, and scheduled workspace DB sinks |
-| **Retrieval (RAG v2)** | Collection-scoped, metadata-filtered hybrid search (ParadeDB BM25 + VectorChord RaBitQ `halfvec(1024)`), batch ingest, `externalId` upsert, dual `text`/`multimodal` spaces (`Qwen3-VL-Embedding-2B` + visual rerank failover), and `files`-scoped signed `mediaUrl` handles |
+| **Analytics (DuckLake)** | Register immutable Zstd-compressed Parquet dataset versions, scheduled & on-demand **Postgres → Parquet** exports (`schedule_pg_export`, `run_pg_export`), ACID snapshots (`octo.analytics_snapshots`) with time-travel queries (`snapshotId`/`snapshotSeq`), small-file compaction (`POST .../compact`), named query specs through DuckDB, and scheduled workspace DB sinks |
+| **Retrieval (3-Engine Qdrant + Postgres)** | Collection-scoped, metadata-filtered hybrid search backed by **Qdrant** (named `text`, `multimodal`, and `multi_vector` MaxSim spaces, disk-backed `int8` quantization, `is_tenant: true` fencing, daily drift auto-repair) + **PostgreSQL** canonical chunks, BM25 lexical search, live RLS hydration, seamless Postgres fallback, batch ingest, `externalId` upsert, visual rerank failover, and `files`-scoped signed `mediaUrl` handles |
 | **Epistemic ledger** | Bitemporal claims, beliefs, and evidence with as-of queries; a correction is a new row, never a rewrite |
 | **Graph (ArcadeDB)** | Isolated per-workspace, per-namespace Apache 2.0 ArcadeDB databases with per-DB `_ro`/`_rw` users, read/write OpenCypher/SQL/Gremlin, structured batch upsert, schema introspection, and a reserved rebuildable `ledger` projection namespace |
 | **Traces and evals** | Agents send OTLP/HTTP traces and eval scores with their Octo key; Octo forwards them to one self-hosted Phoenix, a project per workspace, and serves each workspace's own traces, datasets, and experiments back |
 | **UX analytics** | A self-hosted Umami website per workspace for clicks, session replays, and heatmaps, with members added to its team |
-| **Jobs and operations** | Background job queue plus classified operational failure events and summaries |
+| **Jobs and operations** | Background job queue plus classified operational failure events, summaries, and daily Qdrant drift repair |
 | **Credential vault** | Store credentials, mint leases, and relay working keys to vendor APIs over HTTP or WebSocket without handing plaintext to an agent; the auth scheme (`bearer`, `token`, `x-api-key`, `basic`, `query`, `body_json`, `path`) is fixed when the lease is minted and shown as `proxy.authScheme` |
 | **API keys** | Account-wide or workspace-scoped keys over four real scopes, named key classes, MFA step-up, and a human confirmation gate on creation |
-| **MCP server** | 49 tools over Streamable HTTP at `/mcp` (plus `/mcp?mode=thin` 5-tool progressive discovery cutting `tools/list` by 94.24% with capability-filtered `search_tools` + `blockedMatches`, `/mcp?surfaces=...` surface scoping, `whoami` workspace-scoped `limitations`, OAuth 2.1, and on-demand Promptfoo cold-start evals in `evals/mcp-cold-start/`) |
+| **MCP server** | 52 tools over Streamable HTTP at `/mcp` (plus `/mcp?mode=thin` 5-tool progressive discovery cutting `tools/list` by 94.24% with capability-filtered `search_tools` + `blockedMatches`, `/mcp?surfaces=...` surface scoping, `whoami` workspace-scoped `limitations`, OAuth 2.1, and on-demand Promptfoo cold-start evals in `evals/mcp-cold-start/`) |
 | **Multi-instance runtime** | Stateless Postgres-backed confirm challenges & 15-minute confirm windows (`octo.confirm_challenges`, `octo.confirm_windows`) and `OCTO_ROLE=api\|worker\|all` process role split |
-| **Control dashboard** | Overview, files, gallery, analytics, operations, access, vault, and services views, with switchable design systems |
+| **Control dashboard** | Overview, files, gallery, analytics, operations, access, vault, and services views powered by TanStack Query and **XState v5** state machines (session/idle lock, confirm challenge, MFA enrollment), with switchable design systems |
 
 Capability discovery is live: `GET /api/capabilities` returns the actions,
 methods, paths, and required scopes available to the calling credential, minus
@@ -115,10 +120,11 @@ have no MCP tools. The UI is a client of the API.
 
 ## Deploying and running
 
-Octo runs as Docker Compose: a Caddy frontend, a Node API, PostgreSQL 16 with
-ParadeDB (`pg_search`), VectorChord (`vchord`), and `pgvector`, and ArcadeDB
-(Apache 2.0), with an optional Cloudflare Tunnel connector. The live
-instance runs on the `octo-vps` server, where the overlay
+Octo runs as Docker Compose: a Caddy frontend, a Node API, **PostgreSQL 16**
+with ParadeDB (`pg_search`), VectorChord (`vchord`), and `pgvector`, **Qdrant**
+(Apache 2.0, dedicated AI search & multi-vector engine), and **ArcadeDB**
+(Apache 2.0, per-workspace property graphs), with an optional Cloudflare Tunnel
+connector. The live instance runs on the `octo-vps` server, where the overlay
 `deploy/gravebuster/docker-compose.vps.yml` adds Phoenix and an Ollama embedder
 that sleep when idle. A Komodo action deploys it and timers back up the
 databases; both are kept in pukujan-lab-2/server-management `vps/services.toml`.
@@ -126,6 +132,7 @@ databases; both are kept in pukujan-lab-2/server-management `vps/services.toml`.
 - Deployment and promotion runbook: **[docs/self-hosting.md](docs/self-hosting.md)**
   (the Compose topology, live cutover runbook, and promotion flow; scripts for a macOS host live in `deploy/mac/`)
 - Architecture and enforced repository shape: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
+- Architecture decision log: **[docs/DECISION_LOG.md](docs/DECISION_LOG.md)**
 - Machinery upgrade research, decisions, and metrics: **[docs/research/2026-12-05-machinery-upgrade-decisions-and-metrics.md](docs/research/2026-12-05-machinery-upgrade-decisions-and-metrics.md)**
 - Consuming Octo from a project: **[docs/consuming-octo.md](docs/consuming-octo.md)**
 
@@ -170,10 +177,16 @@ npm ci --prefix frontend
 npm run server            # API on :3001
 npm run dev               # frontend on :3000, proxying the API
 
-npm run typecheck         # TypeScript
+npm run typecheck         # Backend TypeScript
+npm run typecheck:scripts # Operator & verification scripts TypeScript
+npm --prefix frontend run typecheck && npm --prefix frontend run lint
 npm run lint:imports      # dependency-cruiser layer rule
+npm run check:orphans     # dead/unreferenced implementation module check
+npm run check:secrets     # secret-leak guard
 npm run verify:quint      # Quint multi-component formal specs (safe + negative controls)
-npm test                  # Vitest unit and integration tests
+npm test                  # Vitest unit, metamorphic, fault-simulator, and XState tests
+npm run qdrant:backfill   # Idempotent Postgres -> Qdrant vector rebuild
+npm run qdrant:drift      # Postgres <-> Qdrant drift check (-- --repair to self-heal)
 npm run eval:mcp          # On-demand Promptfoo cold-start MCP evals (see evals/mcp-cold-start/README.md)
 
 python scripts/check_json.py
@@ -182,13 +195,13 @@ ruff check scripts tests
 ruff format --check scripts tests
 mypy
 
-npx playwright test       # browser suite; needs a running stack
+npx playwright test       # browser + live Postgres/ArcadeDB/Qdrant E2E suite
 ```
 
-CI runs all of the above as the single required `gates` check, along with TLA+
-(TLC) models in `verification/tla/`, Quint multi-component models in
-`verification/quint/`, and the live isolation, provisioning, SQL-surface, and
-analytics verifiers in `scripts/`.
+CI runs all of the above against live PostgreSQL, ArcadeDB, and Qdrant containers
+as the single required `gates` check, along with TLA+ (TLC) models in
+`verification/tla/`, Quint multi-component models in `verification/quint/`, and
+the live isolation, provisioning, SQL-surface, and analytics verifiers in `scripts/`.
 
 ---
 

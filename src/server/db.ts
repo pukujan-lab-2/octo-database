@@ -2595,6 +2595,75 @@ export async function dbGetDocumentTitleForQdrant(
 }
 
 /**
+ * Lists every live workspace and its count of canonical chunks that have at least
+ * one embedding in Postgres (used by the Postgres <-> Qdrant drift checker).
+ */
+export async function dbListWorkspaceEmbeddedChunkCounts(): Promise<
+  Array<{ workspaceId: string; chunkCount: number }>
+> {
+  const rows = await queryService<{ workspaceId: string; chunkCount: string }>(
+    `SELECT w.id AS "workspaceId",
+            count(DISTINCT e.chunk_id)::text AS "chunkCount"
+     FROM octo.workspaces w
+     LEFT JOIN octo.embeddings e ON e.workspace_id = w.id
+     GROUP BY w.id
+     ORDER BY w.id ASC`
+  );
+  return rows.map((r) => ({ workspaceId: r.workspaceId, chunkCount: Number(r.chunkCount) }));
+}
+
+/**
+ * Lists all canonical embedded chunk UUIDs for one workspace (used only when
+ * drift repair detects a count mismatch for that workspace).
+ */
+export async function dbListEmbeddedChunkIdsForWorkspace(workspaceId: string): Promise<string[]> {
+  const rows = await queryService<{ chunkId: string }>(
+    `SELECT DISTINCT chunk_id AS "chunkId"
+     FROM octo.embeddings
+     WHERE workspace_id = $1
+     ORDER BY chunk_id ASC`,
+    [workspaceId]
+  );
+  return rows.map((r) => r.chunkId);
+}
+
+/**
+ * Reads canonical chunk + embedding rows for an explicit subset of chunk UUIDs
+ * within a workspace (used by drift auto-repair to upsert only missing chunks).
+ */
+export async function dbReadSpecificChunksForQdrant(
+  workspaceId: string,
+  chunkIds: string[]
+): Promise<QdrantSyncChunkRow[]> {
+  if (chunkIds.length === 0) return [];
+  return queryService<QdrantSyncChunkRow>(
+    `SELECT c.id AS "chunkId",
+            c.workspace_id AS "workspaceId",
+            d.id AS "documentId",
+            v.id AS "documentVersionId",
+            d.title,
+            d.collection,
+            d.metadata,
+            v.version_number AS "versionNumber",
+            (v.version_number = (
+               SELECT max(v2.version_number)
+               FROM octo.document_versions v2
+               WHERE v2.document_id = d.id
+             )) AS "isLatest",
+            c.modality,
+            e.embedding_space AS "embeddingSpace",
+            e.embedding::text AS "embeddingText"
+     FROM octo.chunks c
+     JOIN octo.document_versions v ON v.id = c.document_version_id
+     JOIN octo.documents d ON d.id = v.document_id
+     JOIN octo.embeddings e ON e.chunk_id = c.id AND e.workspace_id = c.workspace_id
+     WHERE c.workspace_id = $1 AND c.id = ANY($2::uuid[])
+     ORDER BY c.id ASC`,
+    [workspaceId, chunkIds]
+  );
+}
+
+/**
  * Cursor-paginated batch reader over canonical chunks + embeddings across one
  * or all workspaces, used by `scripts/backfill-qdrant.ts` to rebuild Qdrant
  * idempotently from Postgres.

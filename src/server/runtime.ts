@@ -13,6 +13,7 @@
  */
 
 import { GraphClient, loadGraphConfigFromEnv } from '../graph/arcadedb-client';
+import { QdrantClient, loadQdrantConfigFromEnv } from '../rag/qdrant-client';
 import { ArchiveDeps } from '../storage/archive-service';
 import { GoogleDriveProvider, loadGoogleDriveConfigFromEnv } from '../storage/google-drive-provider';
 import { resolveArchiveEncryptionSecret } from '../lib/archive-crypto';
@@ -107,6 +108,14 @@ export const graphClient: GraphClient | null = graphConfig
       },
     })
   : null;
+
+/**
+ * Dedicated AI search engine (Qdrant — 3-Engine Architecture). Optional: unset
+ * `OCTO_QDRANT_URL` leaves search on Postgres hybrid (`octo.match_chunks_hybrid`)
+ * cleanly for CI and minimal single-DB installs.
+ */
+export const qdrantConfig = loadQdrantConfigFromEnv();
+export const qdrantClient: QdrantClient | null = qdrantConfig ? new QdrantClient(qdrantConfig) : null;
 
 /**
  * Archive lifecycle wiring for the worker and the on-demand restore path. Null

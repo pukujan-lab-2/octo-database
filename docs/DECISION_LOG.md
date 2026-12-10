@@ -1,0 +1,70 @@
+# OctoDB Architecture Decision Log
+
+This log records every major architectural pivot in OctoDB—what we changed, what alternatives we considered, what tradeoffs we accepted, and why each decision holds long term.
+
+---
+
+## ADR-01 — Single-Host Modular Monolith With Per-Workspace Postgres Databases
+- **Status:** Accepted & Live
+- **Decision:** Keep OctoDB as one deployable Node/TypeScript modular monolith organized by feature (`routes -> services -> db barrel -> lib -> types`), backed by PostgreSQL 16 with strict Row-Level Security (`octo_app` vs. `octo_service`) for the control plane and one isolated PostgreSQL database (`octo_ws_*`) per workspace.
+- **Why:** Adopter projects and coding agents kept rebuilding duplicate databases, buckets, and `.env` secrets. A single workspace key over HTTP, MCP, and SQL gives every project real isolation without microservice sprawl.
+- **Tradeoff:** All HTTP and MCP routes share one runtime process unless scaled horizontally with `OCTO_ROLE=api|worker`. Enforced layer boundaries (`npm run lint:imports`) prevent monolith spaghetti.
+
+---
+
+## ADR-02 — Upgrade Graph Layer From FalkorDB to ArcadeDB (Apache 2.0) *(Slice M2)*
+- **Status:** Accepted & Live
+- **Decision:** Replace FalkorDB (`SSPLv1/AGPLv3`, single global password, read-only ledger projection only) with **ArcadeDB** (Apache 2.0) running per-workspace, per-namespace isolated databases (`octo_ws_<uuid_hex>__<namespace>`) with per-database encrypted `_ro` and `_rw` engine users.
+- **Why:** Adopter apps (such as supply-chain risk maps and citation graphs) need real app-owned property graphs with direct typed edges and 4+ hop OpenCypher traversals that are never wiped when the epistemic `ledger` projection rebuilds.
+- **Tradeoff:** Adds a dedicated JVM container (`octo-graph`, bounded to 1 GiB RAM). Kept strictly internal-only (`octo-internal`) with zero published host ports.
+
+---
+
+## ADR-03 — Active Indexed Platform + Per-Workspace Encrypted Cold Archives *(2026-12-09)*
+- **Status:** Accepted & Live
+- **Decision:** OctoDB is explicitly an **active indexed data and AI platform**, not a client-side zero-knowledge file locker. Active files in Cloudflare R2 stay server-readable for OCR, chunking, embeddings, thumbnails, and transcoding; files archived externally to Google Drive are encrypted **server-side** (`OCTOENC1` AES-256-GCM with per-workspace derived keys and `workspaceId:fileId` authenticated data) under opaque `<fileId>.octo.enc` names.
+- **Why:** Client-side zero-knowledge encryption makes search, OCR, embeddings, and media rendering impossible. Encrypting external cold archives protects privacy if anyone browses Google Drive directly while still allowing authorized Octo users and agents to recall archived files transparently on demand—and deleting a file in Octo automatically cleans up its Drive copy.
+- **Tradeoff:** Octo's own server holds the master envelope key (`OCTO_ARCHIVE_ENCRYPTION_KEY` / `OCTO_MFA_SECRET`) and must be secured as a trusted compute boundary.
+
+---
+
+## ADR-04 — DuckLake ACID Snapshots + Scheduled Postgres → Parquet Exports *(Slices M6, M9, #153)*
+- **Status:** Accepted & Live
+- **Decision:** Keep analytical history in Zstd-compressed Parquet files on R2 governed by PostgreSQL ACID snapshots (`octo.analytics_snapshots`) and queried in-process by DuckDB, paired with scheduled and on-demand **Postgres → Parquet** export rules (`schedule_pg_export`, `run_pg_export`).
+- **Why:** Avoids standing up a separate OLAP warehouse while letting operational workspace tables automatically archive historical snapshots into cheap, fast Parquet datasets with time-travel and small-file compaction.
+- **Tradeoff:** DuckLake Parquet files stay in R2 (never archived into Google Drive) so DuckDB can scan them directly at any time.
+
+---
+
+## ADR-05 — 3-Engine Data Architecture: PostgreSQL + Qdrant + ArcadeDB *(Slice M11, 2026-12-10)*
+- **Status:** Accepted & Live
+- **Decision:** Introduce **Qdrant (Apache 2.0)** (`octo-qdrant`, internal network only) as Octo's dedicated AI search and multi-vector engine while keeping **PostgreSQL** as the canonical source of truth and **ArcadeDB** as the dedicated multi-hop graph engine.
+- **Alternatives Considered:**
+  - *Stay PostgreSQL-only (ParadeDB + VectorChord):* Simpler single database, but ties Octo's AI search roadmap to slower database-extension release cycles and makes 1,000+ mini-vector late-interaction models (ColModernVBERT, ColQwen3.5, ColQwen-Omni) harder to scale on one host.
+  - *Consolidate everything into SurrealDB or Elasticsearch:* Requires migrating canonical relational state/RLS out of PostgreSQL or introducing a heavier JVM search cluster without replacing the property graph layer.
+- **Safety & Consistency Invariants:**
+  1. PostgreSQL remains authoritative for all documents, chunks, permissions, and deletions.
+  2. Every Qdrant point carries a mandatory `workspace_id` (`is_tenant: true`) payload index; every search hydrates final rows strictly through live RLS-enforced PostgreSQL—so deleted or unauthorized chunks can **never** leak even during sync lag.
+  3. Mutations sync inline with automatic durable Postgres retry jobs (`qdrant_sync_version`, `qdrant_sync_rename`, `qdrant_delete_documents`); rename retries always re-read canonical titles from PostgreSQL so out-of-order jobs never regress a newer title.
+  4. When `OCTO_QDRANT_URL` is unset or Qdrant is restarting, search transparently falls back to PostgreSQL hybrid search.
+  5. A daily drift checker (`checkAndRepairQdrantDrift` / `npm run qdrant:drift`) detects and heals any missing chunks or orphaned points.
+- **Tradeoff:** Adds ~500 MiB RAM for 136k+ quantized vectors and introduces an asynchronous sync boundary—mitigated by live RLS hydration, formal Quint verification, a 500-step deterministic crash simulator, and automated drift repair.
+
+---
+
+## ADR-06 — Multi-Layer Distributed Verification (Quint + Fault Simulator + Live Containers + Hygiene Gates)
+- **Status:** Accepted & Live
+- **Decision:** Verify Octo's multi-engine boundaries using four complementary layers rather than adopting Dafny or heavy enterprise chaos platforms:
+  1. **Quint & TLA+ formal models** (`verification/quint/`, `verification/tla/`) for cross-service protocol invariants (with positive proofs and negative-control bug injections).
+  2. **Deterministic fault-injection simulation + trace parity** (`tests/unit/qdrant-fault-simulation.test.ts`) running 500 seeded random crash/retry/out-of-order steps directly against real TypeScript sync code.
+  3. **Live multi-container E2E in CI** (real PostgreSQL + real ArcadeDB + real Qdrant + query-plan index guard) plus **randomized metamorphic suites**.
+  4. **Code hygiene gates** (`typecheck`, `typecheck:scripts`, frontend `typecheck` + `lint`, `lint:imports`, `check:secrets`, `check:orphans`).
+- **Why we skipped Dafny & Antithesis:** Dafny targets line-by-line proofs of standalone pure algorithms and cannot validate real network/SQL/container boundaries; Antithesis targets teams writing custom distributed storage engines from scratch. Quint + live containers + seeded fault simulation close the actual failure modes in Octo with minimal maintenance overhead.
+
+---
+
+## ADR-07 — Octo Dashboard Frontend State: XState v5 + TanStack Query + Planned TanStack AI
+- **Status:** Accepted (XState v5 live; TanStack AI planned for upcoming Octo assistant chat)
+- **Decision:** Use **TanStack Query** for server-data caching, **XState v5** (`frontend/src/machines/`) for complex multi-step client workflows (session/idle lock, destructive-action confirm challenge, two-factor enrollment), and **TanStack AI** when Octo adds its built-in dashboard AI assistant chat.
+- **Why:** Eliminates impossible UI states (duplicate submissions, stale out-of-order confirmation codes, half-enrolled MFA modals) while keeping ordinary CRUD views simple and preparing a clean foundation for streaming AI chat.
+- **Tradeoff:** Slightly more upfront structure for stateful workflows; kept strictly limited to genuine multi-step state machines rather than simple forms.

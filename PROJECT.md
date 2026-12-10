@@ -57,6 +57,8 @@ Deep administration stays in mature tools: Postgres clients for databases, Phoen
    - **Zero-downtime fallback:** When `OCTO_QDRANT_URL` is unset (CI, local dev, or minimal installs), Octo transparently serves hybrid search directly from Postgres.
 3. **ArcadeDB (Apache 2.0) — Dedicated Multi-Hop Graph Engine:**
    - Stays as Octo's dedicated, disk-backed, standard OpenCypher property graph engine with isolated per-workspace, per-namespace databases (`octo_ws_<uuid_hex>__<namespace>`) and zero enterprise license paywalls. Qdrant does not perform graph traversal; ArcadeDB serves multi-hop project graphs and the rebuildable `ledger` projection.
+4. **Distributed Verification & Drift Standard (locked 2026-12-10):**
+   - Multi-engine boundaries are verified continuously across four layers: **Quint & TLA+ formal models** (`verification/quint/`, `verification/tla/`), a **500-step deterministic fault-injection simulator + Quint trace parity check** (`tests/unit/qdrant-fault-simulation.test.ts`), **live PostgreSQL + ArcadeDB + Qdrant containers in CI** (`tests/e2e/qdrant-distributed.spec.ts` including a query-plan index guard), and **daily automated Postgres ↔ Qdrant drift detection & self-healing repair** (`npm run qdrant:drift`), plus backend/frontend/scripts typecheck, lint, secret-leak, and orphan-module gates. See [`docs/DECISION_LOG.md`](docs/DECISION_LOG.md).
 
 ## Durable-state principle
 
@@ -101,6 +103,8 @@ Custom product UI focuses on:
 Mature systems retain specialized interfaces for database administration, analytics/BI, graph exploration, GitHub, and provider administration.
 
 Do not prescribe a frontend framework, component library, design tool, or fixed visual system. The owner may use interchangeable design systems and prefers dark mode by default. Keep the frontend focused on Octo's workspace jobs and existing API; leave implementation and visual exploration choices open to the owner and the selected design tool. Mature external consoles/tools remain available for deep database, analytics, graph, and provider workflows.
+
+**Locked dashboard client-state standard (2026-12-10):** Octo's web dashboard uses **TanStack Query** for server caching, **XState v5** (`frontend/src/machines/`) for complex multi-step client workflows (session/idle lock, destructive-action confirm challenges, two-factor enrollment), and plans **TanStack AI** for Octo's upcoming built-in AI assistant chat (see [`docs/UI_DIRECTION.md`](docs/UI_DIRECTION.md) and [`docs/DECISION_LOG.md`](docs/DECISION_LOG.md)).
 
 ## Client contract
 

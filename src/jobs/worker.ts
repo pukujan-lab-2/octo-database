@@ -72,6 +72,14 @@ export interface WorkerDeps {
       store: ObjectStore;
     }) => Promise<HandlerResult>;
   };
+  /** Durable Postgres -> Qdrant sync wiring for `qdrant_sync_*` / `qdrant_delete_*` jobs. */
+  qdrantSync?: {
+    runSync: (job: {
+      jobType: string;
+      workspaceId: string;
+      payload: Record<string, unknown>;
+    }) => Promise<HandlerResult>;
+  };
   /** Document indexing wiring for `rag_ingest_file` jobs. The store comes from `store`. */
   ragIngest?: Omit<RagIngestDeps, 'store'>;
   /** Opt-in media transcoding wiring for `media_transcode` jobs. The store comes from `store`. */
@@ -340,6 +348,21 @@ export async function processJob(job: ClaimedJob, deps: WorkerDeps): Promise<Job
             code: 'VIDEO_TRANSCODE_DISABLED',
             summary: 'media transcoding is not configured on this worker',
             retryable: false,
+          };
+    } else if (
+      job.jobType === 'qdrant_sync_version' ||
+      job.jobType === 'qdrant_sync_rename' ||
+      job.jobType === 'qdrant_delete_documents'
+    ) {
+      outcome = deps.qdrantSync
+        ? await deps.qdrantSync.runSync({
+            jobType: job.jobType,
+            workspaceId: job.workspaceId,
+            payload: job.payload,
+          })
+        : {
+            ok: true,
+            detail: `no-op: Qdrant is not configured on this worker (${job.jobType})`,
           };
     } else {
       outcome = { ok: false, code: 'UNKNOWN_JOB_TYPE', summary: `No handler for job type ${job.jobType}`, retryable: false };

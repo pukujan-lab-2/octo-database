@@ -10,7 +10,7 @@ import { testDbConnection } from '../server/db';
 import { getGoogleClientCredentials, getTurnstileSiteKey } from '../server/google-auth';
 import { sendJson } from '../server/http';
 import { parseOctoRole } from '../server/role';
-import { r2Provider } from '../server/runtime';
+import { qdrantClient, r2Provider } from '../server/runtime';
 import { IncomingMessage, ServerResponse } from 'http';
 
 export async function handleHealthRoutes(
@@ -35,6 +35,7 @@ export async function handleHealthRoutes(
       googleAuthEnabled: Boolean(clientId),
       turnstileSiteKey: getTurnstileSiteKey(),
       analytics: await analyticsEngineStatus(),
+      qdrant: qdrantClient ? await qdrantClient.health() : { configured: false },
     });
     return true;
   }

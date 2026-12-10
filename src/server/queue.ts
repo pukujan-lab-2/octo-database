@@ -8,10 +8,11 @@ import { JobOutcome, processJob } from '../jobs/worker';
 import { dbAdvanceAnalyticsExportSchedule, dbClaimJob, dbEnsureEmbeddingConfig, dbListDueAnalyticsExports, dbReplaceChunksAndEmbeddings, dbUpsertDocumentVersion, queryService, dbCompleteJob, dbEnqueueFileTransition, dbEnqueueJob, dbEpistemicWatermarkService, dbFailJob, dbGetArchiveRecord, dbGetDatasetSnapshotById, dbGetDatasetVersion, dbGetFileForTranscodeService, dbGetLatestDatasetVersion, dbGetWorkspaceSpec, dbListDueAnalyticsSchedules, dbMarkAnalyticsScheduleRan, dbHasOpenFileJob, dbListAgedActiveFiles, dbListRetentionWorkspaces, dbPruneGuests, dbPruneKeyUses, dbReadEpistemicGraphService, dbRecordActivity, dbRecordOpsEvent, dbRegisterAnalyticsResult, dbUpdateFileVariantService, dbUpsertGraphProjectionService } from './db';
 import { writeAnalyticsSink } from './analytics-sink';
 import { runPgToParquetExportJob } from './analytics-export';
+import { runQdrantSyncJob, syncVersionBestEffortOrEnqueue } from './qdrant-sync';
 import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from '../rag/embeddings';
 import { loadReaderConfigFromEnv } from '../rag/reader';
 import { ensureActiveBytes, loadArchiveRecord } from './present';
-import { archiveDeps, graphClient, objectStore } from './runtime';
+import { archiveDeps, graphClient, objectStore, qdrantClient } from './runtime';
 import { randomUUID } from 'crypto';
 
 /**
@@ -76,6 +77,11 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
             runExport: runPgToParquetExportJob,
           }
         : undefined,
+      qdrantSync: qdrantClient
+        ? {
+            runSync: (syncJob) => runQdrantSyncJob(qdrantClient!, syncJob),
+          }
+        : undefined,
       // A `rag_ingest_file` job indexes one uploaded file. Same trusted pool and
       // workspace pinning as the jobs above.
       ragIngest: {
@@ -118,8 +124,8 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
             queryService,
             { collection: v.collection, metadata: v.metadata, externalId: v.externalId }
           ),
-        replaceChunks: (workspaceId, versionId, configId, chunks, vectors, embeddingSpace) =>
-          dbReplaceChunksAndEmbeddings(
+        replaceChunks: async (workspaceId, versionId, configId, chunks, vectors, embeddingSpace) => {
+          const written = await dbReplaceChunksAndEmbeddings(
             workspaceId,
             versionId,
             configId,
@@ -127,7 +133,10 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
             vectors,
             queryService,
             embeddingSpace ?? 'text'
-          ),
+          );
+          await syncVersionBestEffortOrEnqueue(qdrantClient, workspaceId, versionId, null);
+          return written;
+        },
       },
       // Opt-in media transcoding (`media_transcode` jobs). Runs via the trusted
       // service pool pinned to the job's workspace; never modifies original files.

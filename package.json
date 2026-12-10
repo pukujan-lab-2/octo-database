@@ -13,6 +13,7 @@
     "backup": "tsx scripts/octo-backup.ts",
     "sync": "tsx scripts/octo-sync.ts",
     "export-vectors": "tsx scripts/export-vectors.ts",
+    "qdrant:backfill": "tsx scripts/backfill-qdrant.ts",
     "reembed": "tsx scripts/reembed-rag.ts",
     "mcp": "tsx scripts/octo-mcp.ts",
     "eval:mcp": "npx promptfoo@latest eval -c evals/mcp-cold-start/promptfooconfig.yaml",

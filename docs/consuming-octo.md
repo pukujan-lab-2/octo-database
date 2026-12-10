@@ -479,9 +479,9 @@ one website per workspace.
 and `unit`, `type` and `limit` pass through to Umami. The website is always the
 workspace's own.
 
-## Document search and multimodal retrieval (RAG v2)
+## Document search and multimodal retrieval (3-Engine Qdrant + Postgres)
 
-Octo runs hybrid search inside Postgres 16 with **ParadeDB BM25 (`pg_search`)** and **VectorChord RaBitQ (`vchord`, `halfvec(1024)`)**. Do not stand up a separate vector database or search engine for an adopter project.
+Octo runs hybrid search on its **3-Engine Architecture**: **Qdrant (Apache 2.0)** serves fast disk-backed, quantized vector and multi-vector search (`text`, `multimodal`, and `multi_vector` MaxSim spaces ready for ColModernVBERT / ColQwen-Omni), while **PostgreSQL 16** stays canonical for chunk text, **ParadeDB BM25 (`pg_search`)** lexical search, live RLS authorization, and seamless Postgres hybrid fallback when Qdrant is unset. Do not stand up a separate vector database or search engine for an adopter project.
 
 - **Ingest:** MCP `ingest_document` | HTTP `POST /api/rag/documents` (single or batch 1–100) accepts `collection` (default `'default'`), `externalId` (idempotent upsert per `(workspace, collection)`), JSONB `metadata`, and either raw `text` or `fileId` (background PDF/image indexing into `text` and optional `multimodal` spaces).
 - **Query:** MCP `query_workspace` | HTTP `POST /api/rag/query` supports `filter` (`collection`, `collections`, `metadata` operators `$in/$ne/$gt/$gte/$lt/$lte/$exists`, `modality`, `documentIds`, `titlePrefix`, `latestVersionOnly`), `minSimilarity`/`minRerankScore`, `space` (`'text' | 'multimodal' | 'both'`), and `includeMediaUrls: true` (returns short-lived HMAC-signed `/api/files/content` URLs bound to your API key; requires **both** `read` and `files` scopes).
@@ -503,7 +503,7 @@ JSON examples. The connect-time instructions name the topics, so an agent reads 
 it needs.
 
 For smaller, lower-reasoning, or multi-connector agents, connect to a narrower MCP endpoint
-instead of loading all 49 tool schemas upfront:
+instead of loading all 52 tool schemas upfront:
 - **Thin mode (`/mcp?mode=thin`):** exposes only 5 tools (`guide`, `whoami`, `room_brief`,
   `search_tools`, `call_tool`), cutting `tools/list` payload by 94.24%. `search_tools` returns
   only allowed tools plus explicit `blockedMatches` for capability-disabled Octo tools so
@@ -753,6 +753,17 @@ workspace database** — not to keep the old datastore alongside Octo. Provision
 workspace database, point the project's client at the returned connection string, and
 migrate its schema/data into it. Surface the migration plan to the owner.
 
+## Migrating an older Octo adopter onto the 3-Engine platform
+
+Existing Octo adopters require **zero breaking API changes** to pick up Qdrant hybrid search, per-workspace encrypted Google Drive cold archival, and scheduled Postgres → Parquet exports:
+
+1. **Search (`ingest_document` / `query_workspace`):** Keep calling the exact same HTTP/MCP routes. Qdrant now powers vector retrieval behind the scenes while PostgreSQL enforces live RLS and canonical text/metadata.
+2. **Switch MCP clients to thin or surface-scoped mode:** Point agent MCP configs at `/mcp?mode=thin` (5-tool progressive discovery, 94% smaller payload) or `/mcp?surfaces=rag,graph,files,sql` so agents stay fast and accurate.
+3. **Graph namespaces:** If an older adopter wrote custom graph queries expecting FalkorDB, target an app-owned ArcadeDB namespace (`namespace: 'default'` or a named slug) via `upsert_graph` / `execute_graph` / `query_graph`; reserve `namespace: 'ledger'` strictly for `project_graph`.
+4. **Files & cold archival:** Remove any stale assumptions that Google Drive archival is disabled or unencrypted—archived files are encrypted per workspace (`OCTOENC1`), recall transparently on download, and clean up automatically on `delete_file`.
+5. **Analytics history:** Replace ad-hoc table dumps with `schedule_pg_export` / `run_pg_export` so operational Postgres tables export directly into Zstd Parquet DuckLake datasets with ACID snapshots.
+6. **Refresh the adopter's `AGENTS.md`:** Copy the updated boot block below into the adopter repository so new agent sessions see the current capabilities.
+
 ---
 
 ## Boot block for an adopter's `AGENTS.md`
@@ -764,7 +775,7 @@ sees it without having to read Octo's repo first:
 ## Data layer — Octo
 
 This project's durable data lives in Octo, not in a database you run. Do not
-provision, scaffold, or recommend a self-hosted Postgres (or any other datastore)
+provision, scaffold, or recommend a self-hosted Postgres, vector DB, or graph DB
 for this project — not for "independence", and not co-located on the Octo host.
 
 **Your key is minted by a human, once.** Your API key can't create a workspace or
@@ -772,26 +783,20 @@ mint a key; both need a person's session and the confirmation gate. If you have 
 `.env`, stop and ask the human to create the workspace and mint a workspace-scoped
 key in the Octo dashboard — do not stand up your own database to work around it.
 
-Octo provides a real, independently connectable PostgreSQL 16 database per workspace
-with its own scoped role (`pgvector`, VectorChord `vchord`, and ParadeDB `pg_search`
-enabled), plus collection-filtered hybrid/multimodal RAG (`ingest_document` /
-`query_workspace`) and isolated per-namespace **ArcadeDB** property graphs
-(`upsert_graph` / `execute_graph` / `query_graph`). Reach your workspace database either way:
+Octo runs a **3-Engine Architecture** per workspace behind one API/MCP key:
+- **PostgreSQL 16** (canonical workspace DB with its own scoped role, SQL via MCP `query_workspace_database` | HTTP `POST /api/workspaces/<id>/query`, or direct connection string via `provision_database`),
+- **Qdrant** (dedicated vector & multi-vector hybrid search behind `ingest_document` / `query_workspace`, hydrated strictly through live Postgres RLS),
+- **ArcadeDB** (isolated per-namespace property graphs via `upsert_graph` / `execute_graph` / `query_graph`).
 
-- **Through Octo (no connection string):** run SQL with your Octo API key —
-  MCP `query_workspace_database` | HTTP `POST /api/workspaces/<id>/query`.
-  Read scope is read-only; write scope mutates.
-- **Directly:** the workspace already has its own database; connect with its connection
-  string and store it as a secret. A workspace that still lacks one — created before
-  auto-provision, or while `OCTO_ADMIN_URL` was unset — gets it from
-  `provision_database` | `POST /api/workspaces/<id>/database`, returned once.
+Prefer connecting agents over **`/mcp?mode=thin`** (or `/mcp?surfaces=...`) and call the MCP `guide` tool before guessing endpoints.
 
-**Files and media live in Octo too.** Octo stores file bytes in R2 per workspace:
-upload, list, download, thumbnails, short-lived signed URLs, publish to a public
-HTTPS URL, scoped share links, gallery, cold archive. Use the `files` scope — MCP
-`upload_file` / `list_files` / `download_file`, HTTP under `/api/files`. Do not
-create a project R2/S3 bucket or hold raw cloud storage credentials; Octo keeps
-those on the server.
+**Files and media live in Octo too.** Octo stores active file bytes in R2 per workspace
+(Zstd L3 compression, SHA-256 checksums, presigned uploads, thumbnails, derived variants,
+public publish, share links, gallery) and supports per-workspace encrypted Google Drive
+cold archives (`OCTOENC1`, recalled transparently on read and deleted automatically on
+`delete_file`). Use the `files` scope — MCP `upload_file` / `list_files` / `download_file` /
+`delete_file`, HTTP under `/api/files`. Do not create a project R2/S3 bucket or hold raw
+cloud storage credentials; Octo keeps those on the server.
 
 **Read the room brief first.** Before you act or advise, call MCP `room_brief`
 (HTTP `GET /api/workspaces/<id>`). It is the owner's current word on this workspace
@@ -804,11 +809,12 @@ Octo lacks a capability, check `GET /api/capabilities` or the README capability
 table (incident #94).
 
 **Historical analytics lives in Octo too.** For analytical questions over large
-history, register immutable Parquet dataset versions and run a named query spec with
-DuckDB — do not add a warehouse or a second analytical database. MCP
-`register_dataset` → `query_dataset` → `get_analytics_query_status` →
+history, register immutable Zstd Parquet datasets (or schedule automatic Postgres → Parquet
+exports with `schedule_pg_export` / `run_pg_export`) and run named DuckDB query specs with
+DuckLake snapshot time travel — do not add a warehouse or a second analytical database. MCP
+`register_dataset` / `schedule_pg_export` → `query_dataset` → `get_analytics_query_status` →
 `get_analytics_result`; HTTP under `/api/workspaces/<id>/datasets` and
-`/api/workspaces/<id>/analytics/…`. You never supply SQL or object keys.
+`/api/workspaces/<id>/analytics/…`.
 
 Only depart from this if you can demonstrate a concrete incompatibility, and
 surface that to the owner before building anything. See Octo's

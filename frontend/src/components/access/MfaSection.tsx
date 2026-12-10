@@ -1,9 +1,11 @@
-import { useState } from "react";
+import { useEffect } from "react";
+import { useMachine } from "@xstate/react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Panel, StatusPill } from "@/components/portal/Panel";
 import { api, errorMessage } from "@/lib/api";
+import { mfaEnrollmentMachine } from "@/machines/mfaEnrollmentMachine";
 import type { MeResponse, MfaStatus } from "@/lib/types";
 import { KeyRound, RefreshCw, ShieldCheck, ShieldOff } from "lucide-react";
 import { toast } from "@/utils/toast";
@@ -19,80 +21,86 @@ export function MfaSection({
   onUpdated: () => void;
 }) {
   const enabled = Boolean(me?.mfaEnabled);
-  const [setup, setSetup] = useState<{ secret: string; otpauthUri: string } | null>(null);
-  const [code, setCode] = useState("");
-  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
-  const [busy, setBusy] = useState<"begin" | "confirm" | "disable" | "rotate" | null>(null);
+  const [snapshot, send] = useMachine(mfaEnrollmentMachine);
+  const { setup, code, recoveryCodes } = snapshot.context;
+
+  useEffect(() => {
+    send({ type: "SYNC_ENABLED", enabled });
+  }, [enabled, send]);
+
+  const busy: "begin" | "confirm" | "disable" | "rotate" | null = snapshot.matches("preparingSetup")
+    ? "begin"
+    : snapshot.matches("confirmingSetup")
+      ? "confirm"
+      : snapshot.matches("disabling")
+        ? "disable"
+        : snapshot.matches("rotatingCodes")
+          ? "rotate"
+          : null;
 
   async function begin() {
-    setBusy("begin");
+    if (busy !== null) return;
+    send({ type: "BEGIN_START" });
     try {
       const result = await api.post<{ secret: string; otpauthUri: string }>("/api/me/mfa/begin", {});
-      setSetup(result);
-      setRecoveryCodes(null);
-      setCode("");
+      send({ type: "BEGIN_OK", setup: result });
     } catch (error) {
+      send({ type: "BEGIN_FAIL" });
       toast.error(errorMessage(error));
-    } finally {
-      setBusy(null);
     }
   }
 
   async function confirm() {
+    if (busy !== null) return;
     if (code.trim().length < 6) {
       toast.error("Enter the 6-digit code from your authenticator");
       return;
     }
-    setBusy("confirm");
+    send({ type: "CONFIRM_START" });
     try {
       const result = await api.post<{ recoveryCodes: string[] }>("/api/me/mfa/confirm", { code: code.trim() });
-      setRecoveryCodes(result.recoveryCodes ?? []);
-      setSetup(null);
-      setCode("");
+      send({ type: "CONFIRM_OK", recoveryCodes: result.recoveryCodes ?? [] });
       toast.success("Two-factor enabled");
       onUpdated();
     } catch (error) {
+      send({ type: "CONFIRM_FAIL" });
       toast.error(errorMessage(error));
-    } finally {
-      setBusy(null);
     }
   }
 
   async function rotateCodes() {
+    if (busy !== null) return;
     if (code.trim().length < 6) {
       toast.error("Enter your current authenticator code first");
       return;
     }
-    setBusy("rotate");
+    send({ type: "ROTATE_START" });
     try {
       const result = await api.post<{ recoveryCodes: string[] }>("/api/me/mfa/recovery-codes", { code: code.trim() });
-      setRecoveryCodes(result.recoveryCodes ?? []);
-      setCode("");
+      send({ type: "ROTATE_OK", recoveryCodes: result.recoveryCodes ?? [] });
       toast.success("New recovery codes issued — the old ones no longer work");
       onUpdated();
     } catch (error) {
+      send({ type: "ROTATE_FAIL" });
       toast.error(errorMessage(error));
-    } finally {
-      setBusy(null);
     }
   }
 
   async function disable() {
+    if (busy !== null) return;
     if (code.trim().length < 6) {
       toast.error("Enter your authenticator or a recovery code");
       return;
     }
-    setBusy("disable");
+    send({ type: "DISABLE_START" });
     try {
       await api.post<{ disabled: boolean }>("/api/me/mfa/disable", { code: code.trim() });
-      setCode("");
-      setRecoveryCodes(null);
+      send({ type: "DISABLE_OK" });
       toast.success("Two-factor disabled");
       onUpdated();
     } catch (error) {
+      send({ type: "DISABLE_FAIL" });
       toast.error(errorMessage(error));
-    } finally {
-      setBusy(null);
     }
   }
 
@@ -126,7 +134,7 @@ export function MfaSection({
                   autoComplete="one-time-code"
                   maxLength={12}
                   value={code}
-                  onChange={(event) => setCode(event.target.value)}
+                  onChange={(event) => send({ type: "SET_CODE", code: event.target.value })}
                   placeholder="123456"
                   className="num tracking-[0.2em]"
                 />
@@ -162,7 +170,7 @@ export function MfaSection({
                   autoComplete="one-time-code"
                   maxLength={6}
                   value={code}
-                  onChange={(event) => setCode(event.target.value)}
+                  onChange={(event) => send({ type: "SET_CODE", code: event.target.value })}
                   placeholder="123456"
                   className="num tracking-[0.25em]"
                 />
@@ -171,7 +179,7 @@ export function MfaSection({
                 <Button size="sm" onClick={() => void confirm()} disabled={busy !== null} className="gap-2">
                   <ShieldCheck className="h-4 w-4" /> {busy === "confirm" ? "Verifying…" : "Confirm and enable"}
                 </Button>
-                <Button size="sm" variant="ghost" onClick={() => setSetup(null)} disabled={busy !== null}>
+                <Button size="sm" variant="ghost" onClick={() => send({ type: "CANCEL_SETUP" })} disabled={busy !== null}>
                   Cancel
                 </Button>
               </div>
@@ -210,7 +218,7 @@ export function MfaSection({
               >
                 Copy all
               </Button>
-              <Button size="sm" variant="ghost" onClick={() => setRecoveryCodes(null)}>
+              <Button size="sm" variant="ghost" onClick={() => send({ type: "DISMISS_RECOVERY_CODES" })}>
                 I have saved them
               </Button>
             </div>

@@ -28,6 +28,7 @@ specs=(
   "MultimodalMediaRevocation.qnt:MultimodalMediaRevocation"
   "RagDualSpaceRebuild.qnt:RagDualSpaceRebuild"
   "FileDataPlaneCompression.qnt:FileDataPlaneCompression"
+  "QdrantSyncIsolation.qnt:QdrantSyncIsolation"
 )
 
 # Format: "<file> <main-module> <invariant> <expected-exit>"
@@ -55,6 +56,13 @@ expectations=(
   "FileDataPlaneCompression.qnt FileDataPlaneCompression RoundTripHashIntegrity 0"
   "FileDataPlaneCompression.qnt FileDataPlaneCompression CrossWorkspaceUploadIsolation 0"
   "FileDataPlaneCompression.qnt ServePendingUploadBug PendingUploadNeverServed 1"
+  "QdrantSyncIsolation.qnt QdrantSyncIsolation NoGhostDeletedChunkReturned 0"
+  "QdrantSyncIsolation.qnt QdrantSyncIsolation CrossWorkspaceQdrantIsolation 0"
+  "QdrantSyncIsolation.qnt QdrantSyncIsolation LatestVersionConsistency 0"
+  "QdrantSyncIsolation.qnt QdrantSyncIsolation CanonicalConvergenceAfterDrain 0"
+  "QdrantSyncIsolation.qnt QdrantSkipRlsHydrationBug NoGhostDeletedChunkReturned 1"
+  "QdrantSyncIsolation.qnt QdrantMissingTenantFilterBug CrossWorkspaceQdrantIsolation 1"
+  "QdrantSyncIsolation.qnt QdrantStaleRenamePayloadBug CanonicalConvergenceAfterDrain 1"
 )
 
 tmp="$(mktemp -d)"

@@ -2579,6 +2579,22 @@ export async function dbReadVersionChunksForQdrant(
 }
 
 /**
+ * Reads the current canonical title for one document from Postgres (service pool)
+ * so queued `qdrant_sync_rename` retry jobs always converge to the latest title
+ * instead of replaying a stale title snapshot (or clean up if deleted).
+ */
+export async function dbGetDocumentTitleForQdrant(
+  workspaceId: string,
+  documentId: string
+): Promise<string | null> {
+  const rows = await queryService<{ title: string }>(
+    `SELECT title FROM octo.documents WHERE workspace_id = $1 AND id = $2 LIMIT 1`,
+    [workspaceId, documentId]
+  );
+  return rows[0]?.title ?? null;
+}
+
+/**
  * Cursor-paginated batch reader over canonical chunks + embeddings across one
  * or all workspaces, used by `scripts/backfill-qdrant.ts` to rebuild Qdrant
  * idempotently from Postgres.

@@ -10,6 +10,7 @@ import {
 
 const dbMock = vi.hoisted(() => ({
   dbEnqueueJob: vi.fn(),
+  dbGetDocumentTitleForQdrant: vi.fn(),
   dbHydrateChunksForSearch: vi.fn(),
   dbMatchChunksLexicalOnly: vi.fn(),
   dbReadVersionChunksForQdrant: vi.fn(),
@@ -437,10 +438,11 @@ describe('qdrant-sync helpers & hybrid search', () => {
     });
     expect(invalid).toMatchObject({ ok: false, retryable: false });
 
+    dbMock.dbGetDocumentTitleForQdrant.mockResolvedValueOnce('Canonical Latest Name');
     const renameOk = await runQdrantSyncJob(client, {
       jobType: 'qdrant_sync_rename',
       workspaceId: WS_A,
-      payload: { documentId: DOC_1, title: 'New Name' },
+      payload: { documentId: DOC_1, title: 'Stale Old Name' },
     });
     expect(renameOk.ok).toBe(true);
 

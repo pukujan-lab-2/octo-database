@@ -22,6 +22,7 @@ import {
 } from '../rag/qdrant-client';
 import {
   dbEnqueueJob,
+  dbGetDocumentTitleForQdrant,
   dbHydrateChunksForSearch,
   dbMatchChunksLexicalOnly,
   dbReadVersionChunksForQdrant,
@@ -228,11 +229,17 @@ export async function runQdrantSyncJob(
     }
     if (job.jobType === 'qdrant_sync_rename') {
       const documentId = job.payload['documentId'];
-      const title = job.payload['title'];
-      if (typeof documentId !== 'string' || typeof title !== 'string') {
-        return { ok: false, code: 'INVALID_PAYLOAD', summary: 'missing documentId or title', retryable: false };
+      if (typeof documentId !== 'string' || !documentId) {
+        return { ok: false, code: 'INVALID_PAYLOAD', summary: 'missing documentId', retryable: false };
       }
-      await client.setPayloadByDocument(job.workspaceId, documentId, { title });
+      // Always re-read canonical title from PostgreSQL so out-of-order rename retries
+      // never regress a newer title, and a deleted document cleans up stale points.
+      const canonicalTitle = await dbGetDocumentTitleForQdrant(job.workspaceId, documentId);
+      if (canonicalTitle === null) {
+        await client.deleteByDocumentIds(job.workspaceId, [documentId]);
+        return { ok: true, detail: `cleaned up Qdrant points for deleted document ${documentId}` };
+      }
+      await client.setPayloadByDocument(job.workspaceId, documentId, { title: canonicalTitle });
       return { ok: true, detail: `updated Qdrant title payload for document ${documentId}` };
     }
     if (job.jobType === 'qdrant_delete_documents') {

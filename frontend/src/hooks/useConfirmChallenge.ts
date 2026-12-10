@@ -1,39 +1,48 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef } from "react";
+import { useMachine } from "@xstate/react";
 import { api, errorMessage } from "@/lib/api";
+import { confirmChallengeMachine } from "@/machines/confirmChallengeMachine";
 
 /** Destructive and credential-creating calls are gated behind a short-lived
  *  code that a human types. Fetch a fresh code each time a gated form opens. */
 export function useConfirmChallenge(open: boolean) {
-  const [code, setCode] = useState<string | null>(null);
-  const [expiresAt, setExpiresAt] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [snapshot, send] = useMachine(confirmChallengeMachine);
+  const seqRef = useRef(0);
 
   const request = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    const requestId = ++seqRef.current;
+    send({ type: "REQUEST", requestId });
     try {
       const result = await api.post<{ code: string; expiresAt?: string }>("/api/me/confirm-challenge", {});
-      setCode(result.code);
-      setExpiresAt(result.expiresAt ?? null);
+      send({
+        type: "RESOLVED",
+        requestId,
+        code: result.code,
+        expiresAt: result.expiresAt ?? null,
+      });
     } catch (err) {
-      setCode(null);
-      setExpiresAt(null);
-      setError(errorMessage(err));
-    } finally {
-      setLoading(false);
+      send({
+        type: "REJECTED",
+        requestId,
+        error: errorMessage(err),
+      });
     }
-  }, []);
+  }, [send]);
 
   useEffect(() => {
     if (!open) {
-      setCode(null);
-      setExpiresAt(null);
-      setError(null);
+      seqRef.current += 1;
+      send({ type: "CLOSE" });
       return;
     }
     void request();
-  }, [open, request]);
+  }, [open, request, send]);
 
-  return { code, expiresAt, loading, error, refresh: request };
+  return {
+    code: snapshot.context.code,
+    expiresAt: snapshot.context.expiresAt,
+    loading: snapshot.matches("loading"),
+    error: snapshot.context.error,
+    refresh: request,
+  };
 }

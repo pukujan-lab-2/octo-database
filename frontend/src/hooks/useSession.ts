@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMachine } from "@xstate/react";
 import { api, errorMessage } from "@/lib/api";
 import {
-  IDLE_TIMEOUT_MS,
   SESSION_EXPIRED_EVENT,
   SESSION_TTL_MS,
   clearSession,
@@ -14,6 +14,7 @@ import {
   tokenExpiresAt,
   writeSession,
 } from "@/lib/session";
+import { sessionMachine } from "@/machines/sessionMachine";
 import type { MeResponse, Principal } from "@/lib/types";
 
 const OAUTH_RETURN_KEY = "octo_oauth_return";
@@ -59,11 +60,10 @@ const AUTH_ERROR_COPY: Record<string, string> = {
 
 export function useSession() {
   const queryClient = useQueryClient();
-  const [token, setToken] = useState<string | null>(null);
-  const [cachedPrincipal, setCachedPrincipal] = useState<Principal | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [signingIn, setSigningIn] = useState(false);
-  const [remainingMs, setRemainingMs] = useState(IDLE_TIMEOUT_MS);
+  const [snapshot, send] = useMachine(sessionMachine);
+  const { token, cachedPrincipal, notice, remainingMs, oauthDancing } = snapshot.context;
+  const signingIn = snapshot.matches("signingIn");
+
   const lastActivity = useRef<number>(Date.now());
   const absoluteExpiry = useRef<number | null>(null);
   const bootstrapped = useRef(false);
@@ -94,8 +94,12 @@ export function useSession() {
       writeSession(hash.token, {}, expiresAt);
       absoluteExpiry.current = tokenExpiresAt(hash.token, expiresAt);
       lastActivity.current = Date.now();
-      setToken(hash.token);
-      setCachedPrincipal(getCachedPrincipal());
+      send({
+        type: "BOOTSTRAP_TOKEN",
+        token: hash.token,
+        cachedPrincipal: getCachedPrincipal(),
+        remainingMs: sessionRemainingMs(absoluteExpiry.current, lastActivity.current),
+      });
       stripHash(); // never leave the token in the address bar
       return;
     }
@@ -103,7 +107,10 @@ export function useSession() {
     if (hash.authError) {
       stripHash();
       const known = AUTH_ERROR_COPY[hash.authError];
-      setNotice(known ?? `Sign-in failed (${hash.authError}). Please try again.`);
+      send({
+        type: "BOOTSTRAP_NOTICE",
+        notice: known ?? `Sign-in failed (${hash.authError}). Please try again.`,
+      });
       return;
     }
 
@@ -112,16 +119,21 @@ export function useSession() {
       const cached = readCachedSession();
       const expiry = tokenExpiresAt(stored, cached?.expiresAt ?? null);
       lastActivity.current = cached?.lastActivityAt ?? Date.now();
-      if (sessionRemainingMs(expiry, lastActivity.current) > 0) {
+      const left = sessionRemainingMs(expiry, lastActivity.current);
+      if (left > 0) {
         absoluteExpiry.current = expiry;
-        setToken(stored);
-        setCachedPrincipal(getCachedPrincipal()); // fast first paint while /api/me is in flight
+        send({
+          type: "BOOTSTRAP_TOKEN",
+          token: stored,
+          cachedPrincipal: getCachedPrincipal(), // fast first paint while /api/me is in flight
+          remainingMs: left,
+        });
       } else {
         clearSession();
-        setNotice("Your session expired. Please sign in again.");
+        send({ type: "BOOTSTRAP_NOTICE", notice: "Your session expired. Please sign in again." });
       }
     }
-  }, []);
+  }, [send]);
 
   /* ------------------------------------------------------------- identity */
   const meQuery = useQuery({
@@ -134,19 +146,18 @@ export function useSession() {
   useEffect(() => {
     if (!token || !meQuery.data?.principal) return;
     writeSession(token, { principal: meQuery.data.principal }, absoluteExpiry.current);
-  }, [meQuery.data, token]);
+    send({ type: "ME_LOADED", principal: meQuery.data.principal });
+  }, [meQuery.data, token, send]);
 
   /* --------------------------------------------------- idle + expiry clock */
   const expire = useCallback(
     (reason: string) => {
       clearSession();
       absoluteExpiry.current = null;
-      setToken(null);
-      setCachedPrincipal(null);
-      setNotice(reason);
+      send({ type: "EXPIRE", reason });
       queryClient.clear();
     },
-    [queryClient],
+    [queryClient, send],
   );
 
   useEffect(() => {
@@ -176,18 +187,17 @@ export function useSession() {
     if (!token) return;
     const tick = () => {
       const left = sessionRemainingMs(absoluteExpiry.current, lastActivity.current);
-      setRemainingMs(left);
+      send({ type: "TICK", remainingMs: left });
       if (left <= 0) expire("Your session expired. Please sign in again.");
     };
     tick();
     const timer = window.setInterval(tick, 30_000);
     return () => window.clearInterval(timer);
-  }, [token, expire]);
+  }, [token, expire, send]);
 
   /* -------------------------------------------------- resume OAuth connector */
-  const [dancing, setDancing] = useState(false);
   useEffect(() => {
-    if (!token || !meQuery.data?.principal || dancing) return;
+    if (!token || !meQuery.data?.principal || oauthDancing) return;
     let stashed: string | null = null;
     try {
       stashed = localStorage.getItem(OAUTH_RETURN_KEY);
@@ -203,7 +213,7 @@ export function useSession() {
       }
       return;
     }
-    setDancing(true);
+    send({ type: "START_OAUTH_DANCE" });
     void (async () => {
       try {
         // Hand the authorization server the same session as a short-lived HttpOnly cookie.
@@ -218,58 +228,78 @@ export function useSession() {
       }
       window.location.replace(stashed as string);
     })();
-  }, [token, meQuery.data, dancing]);
+  }, [token, meQuery.data, oauthDancing, send]);
 
   /* --------------------------------------------------------------- actions */
-  const signInWithGuest = useCallback(async (input: { displayName?: string; turnstileToken?: string }) => {
-    setSigningIn(true);
-    try {
-      const result = await api.post<{ principal: Principal; sessionToken: string }>(
-        "/api/auth/guest",
-        {
-          displayName: input.displayName || undefined,
-          turnstileToken: input.turnstileToken || undefined,
-        },
-        { authMode: "public", endSessionOn401: false },
-      );
-      const expiresAt = Date.now() + SESSION_TTL_MS;
-      writeSession(result.sessionToken, { principal: result.principal }, expiresAt);
-      absoluteExpiry.current = tokenExpiresAt(result.sessionToken, expiresAt);
-      lastActivity.current = Date.now();
-      touchActivity();
-      setNotice(null);
-      setCachedPrincipal(result.principal);
-      setToken(result.sessionToken);
-      return true;
-    } catch (error) {
-      setNotice(errorMessage(error));
-      return false;
-    } finally {
-      setSigningIn(false);
-    }
-  }, []);
+  const setNotice = useCallback(
+    (next: string | null) => {
+      send({ type: "SET_NOTICE", notice: next });
+    },
+    [send],
+  );
+
+  const signInWithGuest = useCallback(
+    async (input: { displayName?: string; turnstileToken?: string }) => {
+      if (signingIn) return false;
+      send({ type: "GUEST_SIGN_IN_START" });
+      try {
+        const result = await api.post<{ principal: Principal; sessionToken: string }>(
+          "/api/auth/guest",
+          {
+            displayName: input.displayName || undefined,
+            turnstileToken: input.turnstileToken || undefined,
+          },
+          { authMode: "public", endSessionOn401: false },
+        );
+        const expiresAt = Date.now() + SESSION_TTL_MS;
+        writeSession(result.sessionToken, { principal: result.principal }, expiresAt);
+        absoluteExpiry.current = tokenExpiresAt(result.sessionToken, expiresAt);
+        lastActivity.current = Date.now();
+        touchActivity();
+        send({
+          type: "GUEST_SIGN_IN_OK",
+          token: result.sessionToken,
+          principal: result.principal,
+          remainingMs: sessionRemainingMs(absoluteExpiry.current, lastActivity.current),
+        });
+        return true;
+      } catch (error) {
+        send({ type: "GUEST_SIGN_IN_FAIL", notice: errorMessage(error) });
+        return false;
+      }
+    },
+    [send, signingIn],
+  );
 
   const signOut = useCallback(() => expire("Signed out. Sign in again to continue."), [expire]);
 
   const principal = meQuery.data?.principal ?? cachedPrincipal;
-  const status: SessionStatus = token ? (meQuery.data || cachedPrincipal ? "signed-in" : "restoring") : "signed-out";
+  const status: SessionStatus = snapshot.matches("signedIn")
+    ? "signed-in"
+    : snapshot.matches("restoring")
+      ? "restoring"
+      : "signed-out";
+
+  const refreshMe = meQuery.refetch;
+  const meData = meQuery.data ?? null;
+  const meErrorText = meQuery.error ? errorMessage(meQuery.error) : null;
 
   return useMemo(
     () => ({
       status,
       token,
       principal,
-      me: meQuery.data ?? null,
-      meError: meQuery.error ? errorMessage(meQuery.error) : null,
+      me: meData,
+      meError: meErrorText,
       notice,
       setNotice,
       signingIn,
       signInWithGuest,
       signOut,
       remainingMs,
-      refreshMe: () => meQuery.refetch(),
+      refreshMe: () => refreshMe(),
     }),
-    [status, token, principal, meQuery.data, meQuery.error, notice, signingIn, signInWithGuest, signOut, remainingMs, meQuery],
+    [status, token, principal, meData, meErrorText, notice, setNotice, signingIn, signInWithGuest, signOut, remainingMs, refreshMe],
   );
 }
 

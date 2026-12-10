@@ -35,6 +35,12 @@ Provider and database administration stays in the provider's own console. Show r
 
 Keep the existing API and storage callbacks as the data/action boundary. A visual rebuild may replace the previous page structure and decorative assets, but it must not change the server's authorization or provider behavior. Preserve the public read-only share route and its standalone viewer.
 
+## Client state & AI assistant architecture (locked 2026-12-10)
+
+- **Server data caching:** **TanStack Query** owns API fetching, caching, and invalidation.
+- **Multi-step client workflows:** **XState v5** (`frontend/src/machines/`) owns finite state machines where impossible or overlapping states can cause security or UX bugs—specifically session authentication & 20-minute idle lock (`sessionMachine`), destructive-action confirm challenges (`confirmChallengeMachine`), and two-factor enrollment/disablement (`mfaEnrollmentMachine`).
+- **Upcoming built-in AI assistant chat:** Planned to use **TanStack AI** on top of Octo's existing authenticated API/MCP surfaces when the dashboard assistant view is built (do not install unused AI chat dependencies until that slice begins).
+
 ## Research workflow
 
 The owner may choose any design tool, implementation stack, and visual system. Keep the same workspace data and actions across design iterations; owner taste decides visual quality.

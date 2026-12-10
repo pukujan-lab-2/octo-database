@@ -153,7 +153,7 @@ async function main(): Promise<void> {
     }
 
     console.log('the credential is confined to its own database');
-    const controlDb = new URL(adminUrl).pathname.replace(/^\//, '') || 'postgres';
+    const controlDb = new URL(adminUrl!).pathname.replace(/^\//, '') || 'postgres';
     const controlClient = new pg.Client({
       connectionString: withDatabase(a.connectionString, controlDb),
       connectionTimeoutMillis: 5000,

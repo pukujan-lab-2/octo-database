@@ -2505,6 +2505,292 @@ export interface RagDbFilter {
   embeddingSpace?: 'text' | 'multimodal';
 }
 
+export interface RagSearchMatch {
+  chunkId: string;
+  documentVersionId: string;
+  documentId: string;
+  title: string;
+  collection: string;
+  metadata: Record<string, unknown>;
+  versionNumber: number;
+  page: number | null;
+  modality: string;
+  mediaFileId: string | null;
+  locator: Record<string, unknown>;
+  content: string;
+  chunkIndex: number;
+  similarity: number | null;
+  lexicalScore: number | null;
+  score: number;
+  model: string;
+  modelVersion: string;
+  chunker: string;
+}
+
+export interface QdrantSyncChunkRow {
+  chunkId: string;
+  workspaceId: string;
+  documentId: string;
+  documentVersionId: string;
+  title: string;
+  collection: string;
+  metadata: Record<string, unknown>;
+  versionNumber: number;
+  isLatest: boolean;
+  modality: string;
+  embeddingSpace: 'text' | 'multimodal';
+  embeddingText: string;
+}
+
+/**
+ * Reads all canonical chunks and embeddings for one document version (across
+ * both text and multimodal spaces) for Postgres -> Qdrant syncing. Uses the
+ * trusted service pool strictly pinned to `workspaceId` so worker jobs work.
+ */
+export async function dbReadVersionChunksForQdrant(
+  workspaceId: string,
+  documentVersionId: string
+): Promise<QdrantSyncChunkRow[]> {
+  return queryService<QdrantSyncChunkRow>(
+    `SELECT c.id AS "chunkId",
+            c.workspace_id AS "workspaceId",
+            d.id AS "documentId",
+            v.id AS "documentVersionId",
+            d.title,
+            d.collection,
+            d.metadata,
+            v.version_number AS "versionNumber",
+            (v.version_number = (
+               SELECT max(v2.version_number)
+               FROM octo.document_versions v2
+               WHERE v2.document_id = d.id
+             )) AS "isLatest",
+            c.modality,
+            e.embedding_space AS "embeddingSpace",
+            e.embedding::text AS "embeddingText"
+     FROM octo.chunks c
+     JOIN octo.document_versions v ON v.id = c.document_version_id
+     JOIN octo.documents d ON d.id = v.document_id
+     JOIN octo.embeddings e ON e.chunk_id = c.id AND e.workspace_id = c.workspace_id
+     WHERE c.workspace_id = $1 AND c.document_version_id = $2
+     ORDER BY c.id ASC`,
+    [workspaceId, documentVersionId]
+  );
+}
+
+/**
+ * Cursor-paginated batch reader over canonical chunks + embeddings across one
+ * or all workspaces, used by `scripts/backfill-qdrant.ts` to rebuild Qdrant
+ * idempotently from Postgres.
+ */
+export async function dbReadChunksForQdrantBatch(options: {
+  workspaceId?: string;
+  afterChunkId?: string;
+  limit?: number;
+} = {}): Promise<QdrantSyncChunkRow[]> {
+  const limit = Math.max(1, Math.min(options.limit ?? 256, 1000));
+  return queryService<QdrantSyncChunkRow>(
+    `WITH page_chunks AS (
+       SELECT c.id
+       FROM octo.chunks c
+       WHERE ($1::uuid IS NULL OR c.workspace_id = $1::uuid)
+         AND ($2::uuid IS NULL OR c.id > $2::uuid)
+         AND EXISTS (
+           SELECT 1 FROM octo.embeddings e
+           WHERE e.chunk_id = c.id AND e.workspace_id = c.workspace_id
+         )
+       ORDER BY c.id ASC
+       LIMIT $3
+     )
+     SELECT c.id AS "chunkId",
+            c.workspace_id AS "workspaceId",
+            d.id AS "documentId",
+            v.id AS "documentVersionId",
+            d.title,
+            d.collection,
+            d.metadata,
+            v.version_number AS "versionNumber",
+            (v.version_number = (
+               SELECT max(v2.version_number)
+               FROM octo.document_versions v2
+               WHERE v2.document_id = d.id
+             )) AS "isLatest",
+            c.modality,
+            e.embedding_space AS "embeddingSpace",
+            e.embedding::text AS "embeddingText"
+     FROM page_chunks pc
+     JOIN octo.chunks c ON c.id = pc.id
+     JOIN octo.document_versions v ON v.id = c.document_version_id
+     JOIN octo.documents d ON d.id = v.document_id
+     JOIN octo.embeddings e ON e.chunk_id = c.id AND e.workspace_id = c.workspace_id
+     ORDER BY c.id ASC`,
+    [options.workspaceId ?? null, options.afterChunkId ?? null, limit]
+  );
+}
+
+/**
+ * Hydrates canonical chunk rows for a list of chunk IDs returned by Qdrant,
+ * strictly under live RLS (`query`) and re-applying all filters so a deleted
+ * document, stale rename, or revoked workspace member can NEVER leak.
+ */
+export async function dbHydrateChunksForSearch(
+  workspaceId: string,
+  chunkIds: string[],
+  filter: RagDbFilter = {}
+): Promise<Map<string, Omit<RagSearchMatch, 'similarity' | 'lexicalScore' | 'score'>>> {
+  if (chunkIds.length === 0) return new Map();
+  const rows = await query<Omit<RagSearchMatch, 'similarity' | 'lexicalScore' | 'score'>>(
+    `SELECT c.id AS "chunkId",
+            c.document_version_id AS "documentVersionId",
+            d.id AS "documentId",
+            d.title,
+            d.collection,
+            d.metadata,
+            v.version_number AS "versionNumber",
+            c.page,
+            c.modality,
+            c.media_file_id AS "mediaFileId",
+            c.locator,
+            c.content,
+            c.chunk_index AS "chunkIndex",
+            ec.model,
+            ec.model_version AS "modelVersion",
+            ec.chunker
+     FROM octo.chunks c
+     JOIN octo.document_versions v ON v.id = c.document_version_id
+     JOIN octo.documents d ON d.id = v.document_id
+     JOIN octo.embedding_configs ec ON ec.id = c.config_id
+     WHERE c.workspace_id = $1
+       AND c.id = ANY($2::uuid[])
+       AND ($3::uuid[] IS NULL OR d.id = ANY($3::uuid[]))
+       AND ($4::text IS NULL OR left(d.title, length($4)) = $4)
+       AND (NOT $5::boolean OR v.version_number = (
+              SELECT max(v2.version_number)
+              FROM octo.document_versions v2
+              WHERE v2.document_id = v.document_id
+            ))
+       AND ($6::text IS NULL OR d.collection = $6)
+       AND ($7::text[] IS NULL OR d.collection = ANY($7::text[]))
+       AND ($8::jsonb IS NULL OR octo.metadata_matches(d.metadata, $8::jsonb))
+       AND ($9::text IS NULL OR c.modality = $9)`,
+    [
+      workspaceId,
+      chunkIds,
+      filter.documentIds && filter.documentIds.length > 0 ? filter.documentIds : null,
+      filter.titlePrefix ? filter.titlePrefix : null,
+      filter.latestVersionOnly === true,
+      filter.collection ?? null,
+      filter.collections && filter.collections.length > 0 ? filter.collections : null,
+      filter.metadata && Object.keys(filter.metadata).length > 0 ? JSON.stringify(filter.metadata) : null,
+      filter.modality ?? null,
+    ]
+  );
+  const byId = new Map<string, Omit<RagSearchMatch, 'similarity' | 'lexicalScore' | 'score'>>();
+  for (const row of rows) byId.set(row.chunkId, row);
+  return byId;
+}
+
+/**
+ * Workspace-scoped lexical-only search in Postgres (ParadeDB BM25 when present,
+ * falling back cleanly to filtered Postgres FTS `content_tsv`). Paired with
+ * Qdrant's vector search arm via RRF so keyword + exact-ID matching stays sharp
+ * even on stock PostgreSQL.
+ */
+export async function dbMatchChunksLexicalOnly(
+  workspaceId: string,
+  queryText: string,
+  matchCount = 40,
+  filter: RagDbFilter = {}
+): Promise<Array<Omit<RagSearchMatch, 'similarity' | 'score'> & { lexicalScore: number }>> {
+  if (!queryText.trim()) return [];
+  const cap = Math.max(1, Math.min(matchCount, 200));
+  return query<Omit<RagSearchMatch, 'similarity' | 'score'> & { lexicalScore: number }>(
+    `WITH bm25_hits AS (
+       SELECT b.chunk_id, b.lexical_score
+       FROM octo.search_chunks_bm25($1, $2, $3 * 2, NULL) b
+     ),
+     fts_hits AS (
+       SELECT c.id AS chunk_id,
+              ts_rank_cd(c.content_tsv, websearch_to_tsquery('english', $2))::float AS lexical_score
+       FROM octo.chunks c
+       JOIN octo.document_versions v ON v.id = c.document_version_id
+       JOIN octo.documents d ON d.id = v.document_id
+       WHERE c.workspace_id = $1
+         AND c.content_tsv @@ websearch_to_tsquery('english', $2)
+         AND ($4::uuid[] IS NULL OR d.id = ANY($4::uuid[]))
+         AND ($5::text IS NULL OR left(d.title, length($5)) = $5)
+         AND (NOT $6::boolean OR v.version_number = (
+                SELECT max(v2.version_number)
+                FROM octo.document_versions v2
+                WHERE v2.document_id = v.document_id
+              ))
+         AND ($7::text IS NULL OR d.collection = $7)
+         AND ($8::text[] IS NULL OR d.collection = ANY($8::text[]))
+         AND ($9::jsonb IS NULL OR octo.metadata_matches(d.metadata, $9::jsonb))
+         AND ($10::text IS NULL OR c.modality = $10)
+       ORDER BY lexical_score DESC, c.id
+       LIMIT $3
+     ),
+     combined AS (
+       SELECT chunk_id, max(lexical_score) AS lexical_score
+       FROM (
+         SELECT chunk_id, lexical_score FROM bm25_hits
+         UNION ALL
+         SELECT chunk_id, lexical_score FROM fts_hits
+       ) u
+       GROUP BY chunk_id
+     )
+     SELECT c.id AS "chunkId",
+            c.document_version_id AS "documentVersionId",
+            d.id AS "documentId",
+            d.title,
+            d.collection,
+            d.metadata,
+            v.version_number AS "versionNumber",
+            c.page,
+            c.modality,
+            c.media_file_id AS "mediaFileId",
+            c.locator,
+            c.content,
+            c.chunk_index AS "chunkIndex",
+            comb.lexical_score AS "lexicalScore",
+            ec.model,
+            ec.model_version AS "modelVersion",
+            ec.chunker
+     FROM combined comb
+     JOIN octo.chunks c ON c.id = comb.chunk_id
+     JOIN octo.document_versions v ON v.id = c.document_version_id
+     JOIN octo.documents d ON d.id = v.document_id
+     JOIN octo.embedding_configs ec ON ec.id = c.config_id
+     WHERE c.workspace_id = $1
+       AND ($4::uuid[] IS NULL OR d.id = ANY($4::uuid[]))
+       AND ($5::text IS NULL OR left(d.title, length($5)) = $5)
+       AND (NOT $6::boolean OR v.version_number = (
+              SELECT max(v2.version_number)
+              FROM octo.document_versions v2
+              WHERE v2.document_id = v.document_id
+            ))
+       AND ($7::text IS NULL OR d.collection = $7)
+       AND ($8::text[] IS NULL OR d.collection = ANY($8::text[]))
+       AND ($9::jsonb IS NULL OR octo.metadata_matches(d.metadata, $9::jsonb))
+       AND ($10::text IS NULL OR c.modality = $10)
+     ORDER BY comb.lexical_score DESC, c.id
+     LIMIT $3`,
+    [
+      workspaceId,
+      queryText,
+      cap,
+      filter.documentIds && filter.documentIds.length > 0 ? filter.documentIds : null,
+      filter.titlePrefix ? filter.titlePrefix : null,
+      filter.latestVersionOnly === true,
+      filter.collection ?? null,
+      filter.collections && filter.collections.length > 0 ? filter.collections : null,
+      filter.metadata && Object.keys(filter.metadata).length > 0 ? JSON.stringify(filter.metadata) : null,
+      filter.modality ?? null,
+    ]
+  );
+}
+
 /**
  * Workspace-scoped hybrid retrieval: lexical (ParadeDB BM25 or FTS) and vector arms
  * fused with RRF. Optional collection, structured metadata, modality, and score
@@ -2516,29 +2802,7 @@ export async function dbMatchChunksHybrid(
   queryVector: number[],
   matchCount = 10,
   filter: RagDbFilter = {}
-): Promise<
-  Array<{
-    chunkId: string;
-    documentVersionId: string;
-    documentId: string;
-    title: string;
-    collection: string;
-    metadata: Record<string, unknown>;
-    versionNumber: number;
-    page: number | null;
-    modality: string;
-    mediaFileId: string | null;
-    locator: Record<string, unknown>;
-    content: string;
-    chunkIndex: number;
-    similarity: number | null;
-    lexicalScore: number | null;
-    score: number;
-    model: string;
-    modelVersion: string;
-    chunker: string;
-  }>
-> {
+): Promise<RagSearchMatch[]> {
   const literal = `[${queryVector.join(',')}]`;
   return query(
     `SELECT chunk_id AS "chunkId", document_version_id AS "documentVersionId",

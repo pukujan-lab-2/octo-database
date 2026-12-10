@@ -15,7 +15,7 @@ import { confirmGate } from '../server/confirm';
 import { dbCountTransientFiles, dbCreateWorkspaceAtomic, dbDeleteWorkspaceAtomic, dbGetAuthorizedWorkspaces, dbGetWorkspaceBrief, dbGetWorkspaceById, dbGetWorkspaceDatabase, dbGetWorkspaceMembership, dbGetWorkspaceUmami, dbInsertWorkspaceDatabase, dbListGraphNamespaces, dbListWorkspaceDatabases, dbListWorkspaceStorageKeys, dbRecordActivity, dbSetWorkspaceBrief, dbSetWorkspaceDatabaseCredential, query } from '../server/db';
 import { readJsonObject, sendJson } from '../server/http';
 import { databaseSizes, dropProvisionedDatabase, provisionDatabase, provisioningConfigured } from '../server/provisioning';
-import { graphClient, UUID_PATTERN } from '../server/runtime';
+import { graphClient, qdrantClient, UUID_PATTERN } from '../server/runtime';
 import { randomUUID } from 'crypto';
 import { IncomingMessage, ServerResponse } from 'http';
 
@@ -444,6 +444,18 @@ export async function handleWorkspacesRoutes(
           err instanceof Error ? err.message : String(err)
         );
         orphanedGraph = true;
+      }
+    }
+
+    // Remove the workspace's derived vector points in Qdrant too (best effort).
+    if (qdrantClient) {
+      try {
+        await qdrantClient.deleteByWorkspace(workspaceId);
+      } catch (err) {
+        console.error(
+          `[workspaces] failed to delete Qdrant vectors for ${workspaceId}:`,
+          err instanceof Error ? err.message : String(err)
+        );
       }
     }
 

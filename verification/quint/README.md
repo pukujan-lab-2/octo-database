@@ -21,6 +21,7 @@ required `gates` CI job.
 | `MultimodalMediaRevocation.qnt` | `workspace_members` + `api_keys` + `files` + HMAC-signed `mediaUrl` tokens bound to `keyId` + multi-endpoint GPU embedder failover (`src/media/media-token.ts`, `src/server/auth-context.ts`, `src/routes/rag.ts`, `src/routes/files.ts`, `src/rag/embeddings.ts`). |
 | `RagDualSpaceRebuild.qnt` | Canonical `documents`/`document_versions`/`chunks` + derived `text`/`multimodal` embeddings + in-place `reembedChunksInPlace` + pre-limit filtered hybrid retrieval (`scripts/reembed-rag.ts`, `db/migrations/20261205010000_rag_v2_bm25_fallback.sql`). |
 | `FileDataPlaneCompression.qnt` | Selective Zstd L3 compression with shrink-only invariant + real SHA-256 round-trip integrity + two-phase direct presigned R2 uploads (`src/storage/compression.ts`, `src/routes/files.ts`, `src/server/present.ts`). |
+| `QdrantSyncIsolation.qnt` | PostgreSQL <-> Qdrant dedicated AI search sync boundary: tenant-fenced queries, live RLS hydration, durable retry queue convergence across outages, and canonical title re-read on rename retries (`src/rag/qdrant-client.ts`, `src/server/qdrant-sync.ts`, `src/server/db.ts`). |
 
 ## Run
 
@@ -69,3 +70,10 @@ one specific guard to prove the spec catches the bug.
 | `FileDataPlaneCompression.qnt` | `FileDataPlaneCompression` | `RoundTripHashIntegrity` | `0` | Safe: downloading any ready file transparently decompresses `'zstd'` to the exact original SHA-256. |
 | `FileDataPlaneCompression.qnt` | `FileDataPlaneCompression` | `CrossWorkspaceUploadIsolation` | `0` | Safe: cross-workspace upload completion and downloads never breach workspace boundaries. |
 | `FileDataPlaneCompression.qnt` | `ServePendingUploadBug` | `PendingUploadNeverServed` | `1` | Negative control: omitting the `uploadStatus == "ready"` guard on download allows unverified pending uploads to be served. |
+| `QdrantSyncIsolation.qnt` | `QdrantSyncIsolation` | `NoGhostDeletedChunkReturned` | `0` | Safe: live RLS Postgres hydration drops deleted documents and deleted workspaces even while Qdrant lags. |
+| `QdrantSyncIsolation.qnt` | `QdrantSyncIsolation` | `CrossWorkspaceQdrantIsolation` | `0` | Safe: tenant-fenced Qdrant queries + Postgres RLS never leak chunks across workspaces. |
+| `QdrantSyncIsolation.qnt` | `QdrantSyncIsolation` | `LatestVersionConsistency` | `0` | Safe: `latestVersionOnly` never returns superseded document versions across Qdrant or fallback search. |
+| `QdrantSyncIsolation.qnt` | `QdrantSyncIsolation` | `CanonicalConvergenceAfterDrain` | `0` | Safe: once Qdrant recovers and queued retry jobs drain, Qdrant's active points, titles, and `is_latest` flags match canonical Postgres. |
+| `QdrantSyncIsolation.qnt` | `QdrantSkipRlsHydrationBug` | `NoGhostDeletedChunkReturned` | `1` | Negative control: trusting Qdrant hits without live RLS Postgres hydration returns ghost deleted documents. |
+| `QdrantSyncIsolation.qnt` | `QdrantMissingTenantFilterBug` | `CrossWorkspaceQdrantIsolation` | `1` | Negative control: omitting `workspace_id` from Qdrant's filter breaches workspace isolation. |
+| `QdrantSyncIsolation.qnt` | `QdrantStaleRenamePayloadBug` | `CanonicalConvergenceAfterDrain` | `1` | Negative control: replaying a stale rename job payload instead of re-reading canonical Postgres regresses a newer document title. |

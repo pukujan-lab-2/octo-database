@@ -2704,41 +2704,15 @@ export async function dbMatchChunksLexicalOnly(
 ): Promise<Array<Omit<RagSearchMatch, 'similarity' | 'score'> & { lexicalScore: number }>> {
   if (!queryText.trim()) return [];
   const cap = Math.max(1, Math.min(matchCount, 200));
+  // Use octo.search_chunks_bm25 (SECURITY DEFINER with up-front workspace membership
+  // + key-scope fence) to hit the ParadeDB BM25 index directly in ~10ms, then join
+  // back through RLS-enforced tables by primary key. Avoids running an extra RLS
+  // security-barrier sequential scan over octo.chunks.content_tsv on large workspaces.
+  const bm25Oversample = Math.min(cap * 4, 400);
   return query<Omit<RagSearchMatch, 'similarity' | 'score'> & { lexicalScore: number }>(
     `WITH bm25_hits AS (
        SELECT b.chunk_id, b.lexical_score
-       FROM octo.search_chunks_bm25($1, $2, $3 * 2, NULL) b
-     ),
-     fts_hits AS (
-       SELECT c.id AS chunk_id,
-              ts_rank_cd(c.content_tsv, websearch_to_tsquery('english', $2))::float AS lexical_score
-       FROM octo.chunks c
-       JOIN octo.document_versions v ON v.id = c.document_version_id
-       JOIN octo.documents d ON d.id = v.document_id
-       WHERE c.workspace_id = $1
-         AND c.content_tsv @@ websearch_to_tsquery('english', $2)
-         AND ($4::uuid[] IS NULL OR d.id = ANY($4::uuid[]))
-         AND ($5::text IS NULL OR left(d.title, length($5)) = $5)
-         AND (NOT $6::boolean OR v.version_number = (
-                SELECT max(v2.version_number)
-                FROM octo.document_versions v2
-                WHERE v2.document_id = v.document_id
-              ))
-         AND ($7::text IS NULL OR d.collection = $7)
-         AND ($8::text[] IS NULL OR d.collection = ANY($8::text[]))
-         AND ($9::jsonb IS NULL OR octo.metadata_matches(d.metadata, $9::jsonb))
-         AND ($10::text IS NULL OR c.modality = $10)
-       ORDER BY lexical_score DESC, c.id
-       LIMIT $3
-     ),
-     combined AS (
-       SELECT chunk_id, max(lexical_score) AS lexical_score
-       FROM (
-         SELECT chunk_id, lexical_score FROM bm25_hits
-         UNION ALL
-         SELECT chunk_id, lexical_score FROM fts_hits
-       ) u
-       GROUP BY chunk_id
+       FROM octo.search_chunks_bm25($1, $2, $11, NULL) b
      )
      SELECT c.id AS "chunkId",
             c.document_version_id AS "documentVersionId",
@@ -2753,12 +2727,12 @@ export async function dbMatchChunksLexicalOnly(
             c.locator,
             c.content,
             c.chunk_index AS "chunkIndex",
-            comb.lexical_score AS "lexicalScore",
+            b.lexical_score AS "lexicalScore",
             ec.model,
             ec.model_version AS "modelVersion",
             ec.chunker
-     FROM combined comb
-     JOIN octo.chunks c ON c.id = comb.chunk_id
+     FROM bm25_hits b
+     JOIN octo.chunks c ON c.id = b.chunk_id
      JOIN octo.document_versions v ON v.id = c.document_version_id
      JOIN octo.documents d ON d.id = v.document_id
      JOIN octo.embedding_configs ec ON ec.id = c.config_id
@@ -2774,7 +2748,7 @@ export async function dbMatchChunksLexicalOnly(
        AND ($8::text[] IS NULL OR d.collection = ANY($8::text[]))
        AND ($9::jsonb IS NULL OR octo.metadata_matches(d.metadata, $9::jsonb))
        AND ($10::text IS NULL OR c.modality = $10)
-     ORDER BY comb.lexical_score DESC, c.id
+     ORDER BY b.lexical_score DESC, c.id
      LIMIT $3`,
     [
       workspaceId,
@@ -2787,6 +2761,7 @@ export async function dbMatchChunksLexicalOnly(
       filter.collections && filter.collections.length > 0 ? filter.collections : null,
       filter.metadata && Object.keys(filter.metadata).length > 0 ? JSON.stringify(filter.metadata) : null,
       filter.modality ?? null,
+      bm25Oversample,
     ]
   );
 }

@@ -57,9 +57,17 @@ export default defineConfig({
           ? { OCTO_SERVICE_URL: process.env['OCTO_SERVICE_URL'] }
           : {}),
         // The graph engine is optional. Passed through only when a runner supplies
-        // it, so the configured-path eval runs where a FalkorDB is present and the
+        // it, so the configured-path eval runs where ArcadeDB is present and the
         // unconfigured path (503, not advertised) runs everywhere else.
         ...(process.env['OCTO_GRAPH_URL'] ? { OCTO_GRAPH_URL: process.env['OCTO_GRAPH_URL'] } : {}),
+        // Dedicated AI search engine (Slice M11 — Qdrant). Passed through when CI
+        // or local runner starts a live Qdrant container.
+        ...(process.env['OCTO_QDRANT_URL']
+          ? { OCTO_QDRANT_URL: process.env['OCTO_QDRANT_URL'] }
+          : {}),
+        ...(process.env['OCTO_QDRANT_COLLECTION']
+          ? { OCTO_QDRANT_COLLECTION: process.env['OCTO_QDRANT_COLLECTION'] }
+          : {}),
       },
     },
     {

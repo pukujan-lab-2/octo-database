@@ -394,6 +394,81 @@ export class QdrantClient {
     });
   }
 
+  /** Deletes specific chunk point IDs directly (used by drift auto-repair for orphans). */
+  async deleteByPointIds(pointIds: string[]): Promise<void> {
+    if (pointIds.length === 0) return;
+    await this.ensureCollection();
+    const col = encodeURIComponent(this.config.collection);
+    for (let i = 0; i < pointIds.length; i += UPSERT_BATCH_SIZE) {
+      const batch = pointIds.slice(i, i + UPSERT_BATCH_SIZE);
+      await this.requestJson('POST', `/collections/${col}/points/delete?wait=true`, {
+        points: batch,
+      });
+    }
+  }
+
+  /** Exact point count in Qdrant for one workspace (or whole collection if omitted). */
+  async countPoints(workspaceId?: string): Promise<number> {
+    await this.ensureCollection();
+    const col = encodeURIComponent(this.config.collection);
+    const body: Record<string, unknown> = {
+      exact: true,
+      ...(workspaceId
+        ? { filter: { must: [{ key: 'workspace_id', match: { value: workspaceId } }] } }
+        : {}),
+    };
+    const { data } = await this.requestJson<{ result?: { count?: number } }>(
+      'POST',
+      `/collections/${col}/points/count`,
+      body
+    );
+    return Number(data?.result?.count ?? 0);
+  }
+
+  /** Scrolls all point IDs belonging to one workspace (payload & vectors omitted). */
+  async scrollPointIdsByWorkspace(workspaceId: string, pageSize = 512): Promise<string[]> {
+    if (!workspaceId.trim()) throw new Error('QDRANT_WORKSPACE_REQUIRED');
+    await this.ensureCollection();
+    const col = encodeURIComponent(this.config.collection);
+    const ids: string[] = [];
+    let offset: string | number | null | undefined = undefined;
+    while (true) {
+      const body: Record<string, unknown> = {
+        filter: { must: [{ key: 'workspace_id', match: { value: workspaceId } }] },
+        limit: pageSize,
+        with_payload: false,
+        with_vector: false,
+        ...(offset !== undefined && offset !== null ? { offset } : {}),
+      };
+      const { data } = await this.requestJson<{
+        result?: {
+          points?: Array<{ id: string | number }>;
+          next_page_offset?: string | number | null;
+        };
+      }>('POST', `/collections/${col}/points/scroll`, body);
+      const pts = data?.result?.points ?? [];
+      for (const pt of pts) ids.push(String(pt.id));
+      offset = data?.result?.next_page_offset;
+      if (!offset || pts.length === 0) break;
+    }
+    return ids;
+  }
+
+  /** Deletes any points whose workspace_id is NOT in the set of live workspaces. */
+  async deleteOrphanedWorkspaces(liveWorkspaceIds: string[]): Promise<void> {
+    await this.ensureCollection();
+    const col = encodeURIComponent(this.config.collection);
+    const body =
+      liveWorkspaceIds.length > 0
+        ? {
+            filter: {
+              must_not: [{ key: 'workspace_id', match: { any: liveWorkspaceIds } }],
+            },
+          }
+        : { filter: {} };
+    await this.requestJson('POST', `/collections/${col}/points/delete?wait=true`, body);
+  }
+
   /**
    * Queries a named vector space (`text`, `multimodal`, or `multi_vector`) with
    * strict `workspace_id` tenant fencing. Returns chunk UUIDs + similarity scores.

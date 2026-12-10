@@ -8,7 +8,7 @@ import { JobOutcome, processJob } from '../jobs/worker';
 import { dbAdvanceAnalyticsExportSchedule, dbClaimJob, dbEnsureEmbeddingConfig, dbListDueAnalyticsExports, dbReplaceChunksAndEmbeddings, dbUpsertDocumentVersion, queryService, dbCompleteJob, dbEnqueueFileTransition, dbEnqueueJob, dbEpistemicWatermarkService, dbFailJob, dbGetArchiveRecord, dbGetDatasetSnapshotById, dbGetDatasetVersion, dbGetFileForTranscodeService, dbGetLatestDatasetVersion, dbGetWorkspaceSpec, dbListDueAnalyticsSchedules, dbMarkAnalyticsScheduleRan, dbHasOpenFileJob, dbListAgedActiveFiles, dbListRetentionWorkspaces, dbPruneGuests, dbPruneKeyUses, dbReadEpistemicGraphService, dbRecordActivity, dbRecordOpsEvent, dbRegisterAnalyticsResult, dbUpdateFileVariantService, dbUpsertGraphProjectionService } from './db';
 import { writeAnalyticsSink } from './analytics-sink';
 import { runPgToParquetExportJob } from './analytics-export';
-import { runQdrantSyncJob, syncVersionBestEffortOrEnqueue } from './qdrant-sync';
+import { checkAndRepairQdrantDrift, runQdrantSyncJob, syncVersionBestEffortOrEnqueue } from './qdrant-sync';
 import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from '../rag/embeddings';
 import { loadReaderConfigFromEnv } from '../rag/reader';
 import { ensureActiveBytes, loadArchiveRecord } from './present';
@@ -327,4 +327,19 @@ export function startSchedulers(): void {
       })
       .catch((err) => console.warn('Guest prune failed:', err));
   }, 60 * 60 * 1000).unref();
+
+  if (qdrantClient) {
+    const activeQdrant = qdrantClient;
+    setInterval(() => {
+      checkAndRepairQdrantDrift(activeQdrant, { repair: true })
+        .then((report) => {
+          if (report.driftedWorkspaces.length > 0 || report.orphanedDeadWorkspacePoints > 0) {
+            console.log(
+              `[qdrant:drift] Repaired ${report.driftedWorkspaces.length} drifted workspace(s) (+${report.totalMissingRepaired} missing, -${report.totalOrphansRemoved} orphans, dead-workspace points=${report.orphanedDeadWorkspacePoints})`
+            );
+          }
+        })
+        .catch((err) => console.warn('[qdrant:drift] Scheduled drift check failed:', err));
+    }, 24 * 60 * 60 * 1000).unref();
+  }
 }

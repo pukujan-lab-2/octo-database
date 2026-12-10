@@ -24,7 +24,10 @@ import {
   dbEnqueueJob,
   dbGetDocumentTitleForQdrant,
   dbHydrateChunksForSearch,
+  dbListEmbeddedChunkIdsForWorkspace,
+  dbListWorkspaceEmbeddedChunkCounts,
   dbMatchChunksLexicalOnly,
+  dbReadSpecificChunksForQdrant,
   dbReadVersionChunksForQdrant,
   type QdrantSyncChunkRow,
   type RagDbFilter,
@@ -357,4 +360,118 @@ export async function searchWorkspaceWithQdrant(
     return a.chunkId.localeCompare(b.chunkId);
   });
   return fused.slice(0, matchCount);
+}
+
+export interface WorkspaceDriftReport {
+  workspaceId: string;
+  postgresCount: number;
+  qdrantCount: number;
+  missingIds: number;
+  orphanedIds: number;
+  repaired: boolean;
+}
+
+export interface QdrantDriftReport {
+  checkedWorkspaces: number;
+  driftedWorkspaces: WorkspaceDriftReport[];
+  orphanedDeadWorkspacePoints: number;
+  repairedDeadWorkspaces: boolean;
+  totalMissingRepaired: number;
+  totalOrphansRemoved: number;
+}
+
+/**
+ * Compares canonical Postgres embedded chunk counts against Qdrant per workspace
+ * (plus detects points belonging to deleted workspaces). When `repair: true` (or
+ * `deepCheck: true`), diffs exact chunk IDs for any drifted workspace and repairs
+ * missing points + deletes orphaned points idempotently.
+ */
+export async function checkAndRepairQdrantDrift(
+  client: QdrantClient,
+  options: { workspaceId?: string; repair?: boolean; deepCheck?: boolean } = {}
+): Promise<QdrantDriftReport> {
+  const repair = options.repair === true;
+  const deepCheck = options.deepCheck === true;
+  const allWorkspaces = await dbListWorkspaceEmbeddedChunkCounts();
+  const targetWorkspaces = options.workspaceId
+    ? allWorkspaces.filter((w) => w.workspaceId === options.workspaceId)
+    : allWorkspaces;
+
+  const driftedWorkspaces: WorkspaceDriftReport[] = [];
+  let sumLiveQdrant = 0;
+  let totalMissingRepaired = 0;
+  let totalOrphansRemoved = 0;
+
+  for (const ws of targetWorkspaces) {
+    const qdrantCount = await client.countPoints(ws.workspaceId);
+    sumLiveQdrant += qdrantCount;
+
+    if (qdrantCount === ws.chunkCount && !deepCheck) {
+      continue;
+    }
+
+    const [pgIdList, qIdList] = await Promise.all([
+      dbListEmbeddedChunkIdsForWorkspace(ws.workspaceId),
+      client.scrollPointIdsByWorkspace(ws.workspaceId),
+    ]);
+    const pgSet = new Set(pgIdList);
+    const qSet = new Set(qIdList);
+
+    const missing = pgIdList.filter((id) => !qSet.has(id));
+    const orphaned = qIdList.filter((id) => !pgSet.has(id));
+    if (missing.length === 0 && orphaned.length === 0) {
+      continue;
+    }
+
+    let didRepair = false;
+    if (repair) {
+      if (orphaned.length > 0) {
+        await client.deleteByPointIds(orphaned);
+        totalOrphansRemoved += orphaned.length;
+      }
+      if (missing.length > 0) {
+        for (let i = 0; i < missing.length; i += 256) {
+          const slice = missing.slice(i, i + 256);
+          const rows = await dbReadSpecificChunksForQdrant(ws.workspaceId, slice);
+          const pts = buildQdrantPointsFromRows(rows);
+          if (pts.length > 0) {
+            await client.upsertPoints(pts);
+            totalMissingRepaired += pts.length;
+          }
+        }
+      }
+      didRepair = true;
+    }
+
+    driftedWorkspaces.push({
+      workspaceId: ws.workspaceId,
+      postgresCount: ws.chunkCount,
+      qdrantCount,
+      missingIds: missing.length,
+      orphanedIds: orphaned.length,
+      repaired: didRepair,
+    });
+  }
+
+  let orphanedDeadWorkspacePoints = 0;
+  let repairedDeadWorkspaces = false;
+  if (!options.workspaceId) {
+    const totalInQdrant = await client.countPoints();
+    // Adjust sumLiveQdrant for any repairs made above before comparing collection total.
+    const liveExpectedAfter = sumLiveQdrant + totalMissingRepaired - totalOrphansRemoved;
+    orphanedDeadWorkspacePoints = Math.max(0, totalInQdrant - liveExpectedAfter);
+    if (orphanedDeadWorkspacePoints > 0 && repair) {
+      await client.deleteOrphanedWorkspaces(allWorkspaces.map((w) => w.workspaceId));
+      repairedDeadWorkspaces = true;
+    }
+  }
+
+  return {
+    checkedWorkspaces: targetWorkspaces.length,
+    driftedWorkspaces,
+    orphanedDeadWorkspacePoints,
+    repairedDeadWorkspaces,
+    totalMissingRepaired,
+    totalOrphansRemoved,
+  };
 }

@@ -40,37 +40,7 @@ services:
     volumes:
       - octo-file-data:/tmp/octo-storage
     depends_on:
-      # Qdrant (Apache 2.0): dedicated AI search & multi-vector engine (3-Engine Architecture).
-  # Holds rebuildable derived vector indexes (`text`, `multimodal`, and Phase-2
-  # `multi_vector` MaxSim) with disk-backed storage, int8 scalar quantization, and
-  # tenant-fenced `workspace_id` payload indexes. PostgreSQL remains canonical;
-  # every search hydrates final rows from Postgres under live RLS.
-  #
-  # Joins the internal network only -- no published port -- so the sole way to reach
-  # Qdrant is through Octo's API/MCP. Pinned to an explicit upstream tag, never
-  # ${IMAGE_TAG}, so rollback.sh keeps addressing the same engine build. No depends_on
-  # from octo-api: when Qdrant is unset or restarting, search falls back transparently
-  # to Postgres hybrid search.
-  octo-qdrant:
-    image: qdrant/qdrant:v1.20.3
-    container_name: octo-qdrant
-    restart: unless-stopped
-    environment:
-      QDRANT__SERVICE__API_KEY: ${OCTO_QDRANT_API_KEY:-}
-      QDRANT__TELEMETRY_DISABLED: "true"
-    mem_limit: ${OCTO_QDRANT_MEMORY_LIMIT:-2g}
-    volumes:
-      - octo-qdrant-data:/qdrant/storage
-    healthcheck:
-      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200\" <&3'"]
-      interval: 10s
-      timeout: 5s
-      retries: 6
-      start_period: 15s
-    networks:
-      - octo-internal
-
-  octo-db:
+      octo-db:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "node -e 'fetch(\"http://127.0.0.1:3001/health\").then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))'"]

@@ -76,12 +76,41 @@ import {
 import { effectiveStorageTier, type EffectiveStorageTier } from '../storage/tiering';
 import { readJsonObject, requireUuid, sendJson } from '../server/http';
 import { attributeAgentAction } from '../server/ops';
+import {
+  getConfiguredQdrantClient,
+  searchWorkspaceWithQdrant,
+  syncDeleteDocumentsBestEffortOrEnqueue,
+  syncDocumentRenameBestEffortOrEnqueue,
+  syncVersionBestEffortOrEnqueue,
+} from '../server/qdrant-sync';
 import { randomUUID } from 'crypto';
 import { IncomingMessage, ServerResponse } from 'http';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BATCH_DOCUMENTS = 100;
 const MAX_LIST_LIMIT = 500;
+
+async function matchChunksHybridPreferred(
+  workspaceId: string,
+  queryText: string,
+  queryVector: number[],
+  matchCount: number,
+  filter: RagDbFilter
+): Promise<Awaited<ReturnType<typeof dbMatchChunksHybrid>>> {
+  const client = getConfiguredQdrantClient();
+  if (client) {
+    const qdrantHits = await searchWorkspaceWithQdrant(
+      client,
+      workspaceId,
+      queryText,
+      queryVector,
+      matchCount,
+      filter
+    );
+    if (qdrantHits !== null) return qdrantHits;
+  }
+  return dbMatchChunksHybrid(workspaceId, queryText, queryVector, matchCount, filter);
+}
 
 interface NormalizedIngestDoc {
   title: string;
@@ -385,6 +414,13 @@ export async function handleRagRoutes(
         throw err;
       }
 
+      await syncVersionBestEffortOrEnqueue(
+        getConfiguredQdrantClient(),
+        workspaceId,
+        version.versionId,
+        auth.principal.id
+      );
+
       sendJson(res, 201, {
         documentId: version.documentId,
         versionId: version.versionId,
@@ -480,6 +516,12 @@ export async function handleRagRoutes(
           }
           throw err;
         }
+        await syncVersionBestEffortOrEnqueue(
+          getConfiguredQdrantClient(),
+          workspaceId,
+          entry.version.versionId,
+          auth.principal.id
+        );
       }
       results.push({
         documentId: entry.version.documentId,
@@ -685,7 +727,7 @@ export async function handleRagRoutes(
     if (querySpace === 'text') {
       const { vectors } = await embedTexts(embeddingConfig!, [queryText]);
       primaryVector = vectors[0]!;
-      results = await dbMatchChunksHybrid(workspaceId, queryText, primaryVector, candidateCount, {
+      results = await matchChunksHybridPreferred(workspaceId, queryText, primaryVector, candidateCount, {
         ...baseFilter,
         embeddingSpace: 'text',
       });
@@ -701,7 +743,7 @@ export async function handleRagRoutes(
         return true;
       }
       primaryVector = mmVectors[0]!;
-      results = await dbMatchChunksHybrid(workspaceId, queryText ?? '', primaryVector, candidateCount, {
+      results = await matchChunksHybridPreferred(workspaceId, queryText ?? '', primaryVector, candidateCount, {
         ...baseFilter,
         embeddingSpace: 'multimodal',
       });
@@ -726,18 +768,18 @@ export async function handleRagRoutes(
 
       if (mmVector) {
         const [textHits, mmHits] = await Promise.all([
-          dbMatchChunksHybrid(workspaceId, queryText, primaryVector, candidateCount, {
+          matchChunksHybridPreferred(workspaceId, queryText, primaryVector, candidateCount, {
             ...baseFilter,
             embeddingSpace: 'text',
           }),
-          dbMatchChunksHybrid(workspaceId, queryText, mmVector, candidateCount, {
+          matchChunksHybridPreferred(workspaceId, queryText, mmVector, candidateCount, {
             ...baseFilter,
             embeddingSpace: 'multimodal',
           }),
         ]);
         results = fuseSpaceMatches(textHits, mmHits).slice(0, candidateCount);
       } else {
-        const textHits = await dbMatchChunksHybrid(workspaceId, queryText, primaryVector, candidateCount, {
+        const textHits = await matchChunksHybridPreferred(workspaceId, queryText, primaryVector, candidateCount, {
           ...baseFilter,
           embeddingSpace: 'text',
         });
@@ -1058,6 +1100,14 @@ export async function handleRagRoutes(
       ...(collectionParam ? { collection: collectionParam } : {}),
       ...(titlePrefixParam ? { titlePrefix: titlePrefixParam } : {}),
     });
+    if (outcome.documentIds.length > 0) {
+      await syncDeleteDocumentsBestEffortOrEnqueue(
+        getConfiguredQdrantClient(),
+        workspaceId,
+        outcome.documentIds,
+        auth.principal.id
+      );
+    }
     await attributeAgentAction(
       auth,
       workspaceId,
@@ -1155,6 +1205,13 @@ export async function handleRagRoutes(
           sendJson(res, 404, { error: 'DOCUMENT_NOT_FOUND' });
           return true;
         }
+        await syncDocumentRenameBestEffortOrEnqueue(
+          getConfiguredQdrantClient(),
+          workspaceId,
+          documentId,
+          renamed.title,
+          auth.principal.id
+        );
         await attributeAgentAction(auth, workspaceId, 'document.renamed', `Document ${documentId} renamed`);
         sendJson(res, 200, renamed);
       } catch (err) {
@@ -1201,6 +1258,12 @@ export async function handleRagRoutes(
         sendJson(res, 404, { error: 'DOCUMENT_NOT_FOUND' });
         return true;
       }
+      await syncDeleteDocumentsBestEffortOrEnqueue(
+        getConfiguredQdrantClient(),
+        workspaceId,
+        [deleted.documentId],
+        auth.principal.id
+      );
       await attributeAgentAction(auth, workspaceId, 'document.deleted', `Document ${documentId} deleted`);
       sendJson(res, 200, { documentId: deleted.documentId, deleted: true });
       return true;

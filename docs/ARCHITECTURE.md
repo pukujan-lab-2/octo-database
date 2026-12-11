@@ -2,7 +2,7 @@
 
 Say an agent working on another project needs to store files, search documents and run SQL. It holds one Octo key. It calls `POST /api/rag/query` or the MCP tool `query_workspace`. Octo checks who the key belongs to, which workspace it may touch and what it may do there. Then it runs the search inside that workspace's data and nowhere else. This document follows that request through the system, piece by piece, with the file that implements each step.
 
-`PROJECT.md` says what Octo provides and why. This file says how it works and where new code goes. `AGENTS.md` carries the short version of the code-layout rules. Line numbers drift, so the references name files and functions.
+`PROJECT.md` says what Octo provides and why. This file says how it works and where new code goes. `AGENTS.md` carries the short version of the code-layout rules. For the full engine-comparison research, multimodal/quantization tradeoffs, risk register, and end-to-end build/validation log, see `docs/DECISION_LOG.md` and `docs/research/2026-12-10-qdrant-3engine-research-tradeoffs-and-build-record.md`. Line numbers drift, so the references name files and functions.
 
 ## The running system
 
@@ -111,7 +111,7 @@ Claims, evidence, beliefs and their links are recorded in Postgres with valid ti
 **ArcadeDB (`src/graph/arcadedb-client.ts`, `src/routes/graph.ts`)** provides isolated per-workspace, per-namespace databases (`octo_ws_<uuid_hex>__<namespace>`), derived strictly server-side from the authenticated workspace and validated namespace slug, with encrypted per-DB `_ro` (`readonly`) and `_rw` (`admin`) credentials cataloged in `octo.workspace_graph_namespaces` under RLS + `tenant_scope_fence`:
 
 - **Reserved `ledger` namespace:** **Postgres is canonical; the `ledger` graph is a rebuildable copy.** `POST /api/graph/project` (`src/graph/projector.ts`) rebuilds only `octo_ws_<uuid_hex>__ledger` and never touches app-owned namespaces. `/api/graph/execute` and `/api/graph/upsert` refuse `namespace: 'ledger'` (`400 RESERVED_NAMESPACE`).
-- **App-owned namespaces (`default`, `code`, `editorial`, ...):** Adopters define their own vertex/edge schemas and direct typed edges via `POST /api/graph/upsert` and `POST /api/graph/execute` (`_rw` user, `/api/v1/command/<db>`), inspect them via `GET /api/graph/schema` and `GET /api/graph/namespaces`, and run read-only OpenCypher, ArcadeDB SQL, or Gremlin queries via `POST /api/graph/query` (single-pass read-only guard + `_ro` user on `/api/v1/query/<db>`). `/api/graph/health` reports `engine: 'arcadedb'`, watermark staleness, and namespace count.
+- **App-owned namespaces (`default`, `code`, `editorial`, ...):** Adopters define their own vertex/edge schemas and direct typed edges via `POST /api/graph/upsert` and `POST /api/graph/execute` (`_rw` user, `/api/v1/command/<db>`), inspect them via `GET /api/graph/schema` and `GET /api/graph/namespaces`, and run read-only OpenCypher, ArcadeDB SQL, or Gremlin queries via `POST /api/graph/query` (single-pass read-only guard + `_ro` user on `/api/v1/query/<db>`). `/api/graph/health` reports `engine: 'arcadedb'`, watermark staleness, and namespace count. Octo's dashboard also exposes a built-in interactive Graph Explorer (`frontend/src/views/GraphView.tsx`, `frontend/src/lib/graph-layout.ts`) and Full-Screen Workspaces directory (`frontend/src/views/WorkspacesView.tsx`) directly over these authenticated APIs.
 
 ### Analytics
 

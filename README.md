@@ -96,7 +96,7 @@ replaceable.
 | **API keys** | Account-wide or workspace-scoped keys over four real scopes, named key classes, MFA step-up, and a human confirmation gate on creation |
 | **MCP server** | 52 tools over Streamable HTTP at `/mcp` (plus `/mcp?mode=thin` 5-tool progressive discovery cutting `tools/list` by 94.24% with capability-filtered `search_tools` + `blockedMatches`, `/mcp?surfaces=...` surface scoping, `whoami` workspace-scoped `limitations`, OAuth 2.1, and on-demand Promptfoo cold-start evals in `evals/mcp-cold-start/`) |
 | **Multi-instance runtime** | Stateless Postgres-backed confirm challenges & 15-minute confirm windows (`octo.confirm_challenges`, `octo.confirm_windows`) and `OCTO_ROLE=api\|worker\|all` process role split |
-| **Control dashboard** | Overview, files, gallery, analytics, operations, access, vault, and services views powered by TanStack Query and **XState v5** state machines (session/idle lock, confirm challenge, MFA enrollment), with switchable design systems |
+| **Control dashboard** | Overview, full-screen workspaces directory (`⌘K`, pinning, grid/table), files, gallery, interactive ArcadeDB knowledge graph explorer, analytics, operations, access, vault, and services views powered by TanStack Query and **XState v5** state machines (session/idle lock, confirm challenge, MFA enrollment), with switchable design systems |
 
 Capability discovery is live: `GET /api/capabilities` returns the actions,
 methods, paths, and required scopes available to the calling credential, minus
@@ -133,6 +133,7 @@ databases; both are kept in pukujan-lab-2/server-management `vps/services.toml`.
   (the Compose topology, live cutover runbook, and promotion flow; scripts for a macOS host live in `deploy/mac/`)
 - Architecture and enforced repository shape: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 - Architecture decision log: **[docs/DECISION_LOG.md](docs/DECISION_LOG.md)**
+- 3-engine research, tradeoffs, risk register, and end-to-end build record: **[docs/research/2026-12-10-qdrant-3engine-research-tradeoffs-and-build-record.md](docs/research/2026-12-10-qdrant-3engine-research-tradeoffs-and-build-record.md)**
 - Machinery upgrade research, decisions, and metrics: **[docs/research/2026-12-05-machinery-upgrade-decisions-and-metrics.md](docs/research/2026-12-05-machinery-upgrade-decisions-and-metrics.md)**
 - Consuming Octo from a project: **[docs/consuming-octo.md](docs/consuming-octo.md)**
 

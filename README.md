@@ -89,7 +89,7 @@ replaceable.
 | **Retrieval (3-Engine Qdrant + Postgres)** | Collection-scoped, metadata-filtered hybrid search backed by **Qdrant** (named `text`, `multimodal`, and `multi_vector` MaxSim spaces, disk-backed `int8` quantization, `is_tenant: true` fencing, daily drift auto-repair) + **PostgreSQL** canonical chunks, BM25 lexical search, live RLS hydration, seamless Postgres fallback, batch ingest, `externalId` upsert, visual rerank failover, and `files`-scoped signed `mediaUrl` handles |
 | **Epistemic ledger** | Bitemporal claims, beliefs, and evidence with as-of queries; a correction is a new row, never a rewrite |
 | **Graph (ArcadeDB)** | Isolated per-workspace, per-namespace Apache 2.0 ArcadeDB databases with per-DB `_ro`/`_rw` users, read/write OpenCypher/SQL/Gremlin, structured batch upsert, schema introspection, and a reserved rebuildable `ledger` projection namespace |
-| **Traces and evals** | Agents send OTLP/HTTP traces and eval scores with their Octo key; Octo forwards them to one self-hosted Phoenix, a project per workspace, and serves each workspace's own traces, datasets, and experiments back |
+| **Traces, evals & prompts** | Agents send OTLP/HTTP traces and eval scores with their Octo key; Octo forwards them to one self-hosted Phoenix (one project per workspace) and serves workspace-fenced traces, datasets, experiments, AND versioned prompts (private per-workspace `ws_<hex>__` buckets with release tags like `production`/`staging`) |
 | **UX analytics** | A self-hosted Umami website per workspace for clicks, session replays, and heatmaps, with members added to its team |
 | **Jobs and operations** | Background job queue plus classified operational failure events, summaries, and daily Qdrant drift repair |
 | **Credential vault** | Store credentials, mint leases, and relay working keys to vendor APIs over HTTP or WebSocket without handing plaintext to an agent; the auth scheme (`bearer`, `token`, `x-api-key`, `basic`, `query`, `body_json`, `path`) is fixed when the lease is minted and shown as `proxy.authScheme` |
@@ -110,6 +110,7 @@ anything its provider configuration cannot serve.
 |---|---|
 | **HTTP API** | `https://<host>/api/...` with `Authorization: Bearer octo_live_...` |
 | **MCP** | `POST /mcp` (Streamable HTTP; supports `?mode=thin` for 5-tool progressive discovery and `?surfaces=rag,graph,files` scoping); bearer key or OAuth access token |
+| **CLI** | `octo <command>` (`npm run octo -- ...` or `bin/octo.mjs`): zero-dependency CLI for workspaces, files, RAG search, SQL, ArcadeDB graph, versioned Phoenix prompts, traces, ops, and `--json` scripting |
 | **SQL** | `POST /api/workspaces/<id>/query`, or a direct Postgres connection from the provisioning call |
 | **Web UI** | The dashboard served at the site root |
 

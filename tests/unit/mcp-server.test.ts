@@ -42,9 +42,11 @@ describe('Octo MCP adapter', () => {
     const { tools } = await client.listTools();
 
     expect(tools.map((tool) => tool.name).sort()).toEqual([
+      'create_prompt_version',
       'create_workspace',
       'delete_document',
       'delete_file',
+      'delete_prompt',
       'download_file',
       'enable_ux_analytics',
       'execute_graph',
@@ -52,6 +54,7 @@ describe('Octo MCP adapter', () => {
       'get_analytics_result',
       'get_document',
       'get_ops_summary',
+      'get_prompt',
       'get_trace_link',
       'get_ux_analytics',
       'graph_health',
@@ -67,6 +70,8 @@ describe('Octo MCP adapter', () => {
       'list_graph_namespaces',
       'list_ops_events',
       'list_pg_exports',
+      'list_prompt_versions',
+      'list_prompts',
       'list_workspaces',
       'mint_key',
       'project_graph',
@@ -90,6 +95,7 @@ describe('Octo MCP adapter', () => {
       'schedule_analytics',
       'schedule_pg_export',
       'set_room_brief',
+      'tag_prompt_version',
       'unlink_documents',
       'upload_file',
       'upsert_graph',

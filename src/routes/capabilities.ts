@@ -100,6 +100,9 @@ export async function handleCapabilitiesRoutes(
         'graph.schema': Boolean(graphClient),
         'traces.ingest': Boolean(process.env['OCTO_PHOENIX_URL']),
         'traces.link': Boolean(process.env['OCTO_PHOENIX_URL']),
+        'phoenix.prompts.read': Boolean(process.env['OCTO_PHOENIX_URL']),
+        'phoenix.prompts.write': Boolean(process.env['OCTO_PHOENIX_URL']),
+        'phoenix.prompts.delete': Boolean(process.env['OCTO_PHOENIX_URL']),
         'ux_analytics.enable': umamiConfigured(),
         'ux_analytics.link': umamiConfigured(),
       };

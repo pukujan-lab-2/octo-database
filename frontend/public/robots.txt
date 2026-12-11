@@ -14,3 +14,4 @@ User-agent: *
 Allow: /
 
 Sitemap: https://octodb.design-bakery.com/sitemap.xml
+Sitemap: https://octodb.design-bakery.com/latest/sitemap.xml

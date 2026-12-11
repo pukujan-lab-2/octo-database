@@ -11,10 +11,12 @@ import { EmptyState } from "@/components/portal/EmptyState";
 import { Panel } from "@/components/portal/Panel";
 import { Button } from "@/components/ui/button";
 import { OverviewView } from "@/views/OverviewView";
+import { WorkspacesView } from "@/views/WorkspacesView";
 import { FilesView } from "@/views/FilesView";
 import { GalleryView } from "@/views/GalleryView";
 import { OperationsView } from "@/views/OperationsView";
 import { AnalyticsView } from "@/views/AnalyticsView";
+import { GraphView } from "@/views/GraphView";
 import { ServicesView } from "@/views/ServicesView";
 import { AccessView } from "@/views/AccessView";
 import { VaultView } from "@/views/VaultView";
@@ -56,6 +58,22 @@ export default function Index() {
     },
     [workspaces, workspacesQuery, session],
   );
+
+  const handleOpenWorkspace = useCallback((workspaceId: string, targetView: ViewId) => {
+    setActiveId(workspaceId);
+    setView(targetView);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setView("workspaces");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const themeControls = (
     <ThemeControls
@@ -145,6 +163,13 @@ export default function Index() {
               action={<Button onClick={() => setCreateOpen(true)}>+ New Workspace</Button>}
             />
           </Panel>
+        ) : view === "workspaces" ? (
+          <WorkspacesView
+            workspaces={workspaces}
+            activeWorkspaceId={workspace?.id ?? null}
+            onOpenWorkspace={handleOpenWorkspace}
+            onNewWorkspace={() => setCreateOpen(true)}
+          />
         ) : view === "vault" ? (
           <VaultView workspace={workspace} me={session.me} />
         ) : !workspace ? null : (
@@ -166,6 +191,7 @@ export default function Index() {
             {view === "gallery" ? <GalleryView workspaceId={workspace.id} data={data} /> : null}
             {view === "operations" ? <OperationsView workspaceId={workspace.id} data={data} /> : null}
             {view === "analytics" ? <AnalyticsView workspaceId={workspace.id} /> : null}
+            {view === "graph" ? <GraphView workspaceId={workspace.id} role={workspace.role} /> : null}
             {view === "services" ? <ServicesView workspaceId={workspace.id} role={workspace.role} /> : null}
             {view === "access" ? (
               <AccessView

@@ -25,9 +25,11 @@ Provider and database administration stays in the provider's own console. Show r
 
 | View | Primary job |
 | --- | --- |
+| Workspaces | Full-screen searchable directory (`⌘K`/`Ctrl+K`) to filter All/Projects/Pinned/Personal workspaces, star favorites, switch between card grid and compact table, and jump directly into any workspace view. |
 | Overview | Understand the current workspace, see recently added files and activity, and reach the next useful action. |
 | Files | Find, upload, download, archive, restore, or remove a file. |
 | Gallery | Browse actual workspace images and video in a visual layout. |
+| Graph | Inspect the workspace's isolated ArcadeDB namespaces visually (pan, zoom, drag, filter, inspect node properties), browse schema, rebuild the `ledger` projection, and run read-only OpenCypher/SQL/Gremlin queries. |
 | Operations | Find failed jobs, understand the failure, retry, and review recent activity. |
 | Access | Manage workspace API keys, share links, and workspace details. |
 

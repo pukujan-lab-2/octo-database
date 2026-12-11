@@ -1,6 +1,6 @@
 # OctoDB Architecture Decision Log
 
-This log records every major architectural pivot in OctoDB—what we changed, what alternatives we considered, what tradeoffs we accepted, and why each decision holds long term.
+This log records every major architectural pivot in OctoDB—what we changed, what alternatives we considered, what tradeoffs we accepted, and why each decision holds long term. For the full side-by-side engine research, multimodal/quantization analysis, risk register, and end-to-end build & validation record, see [`docs/research/2026-12-10-qdrant-3engine-research-tradeoffs-and-build-record.md`](research/2026-12-10-qdrant-3engine-research-tradeoffs-and-build-record.md).
 
 ---
 
@@ -68,3 +68,11 @@ This log records every major architectural pivot in OctoDB—what we changed, wh
 - **Decision:** Use **TanStack Query** for server-data caching, **XState v5** (`frontend/src/machines/`) for complex multi-step client workflows (session/idle lock, destructive-action confirm challenge, two-factor enrollment), and **TanStack AI** when Octo adds its built-in dashboard AI assistant chat.
 - **Why:** Eliminates impossible UI states (duplicate submissions, stale out-of-order confirmation codes, half-enrolled MFA modals) while keeping ordinary CRUD views simple and preparing a clean foundation for streaming AI chat.
 - **Tradeoff:** Slightly more upfront structure for stateful workflows; kept strictly limited to genuine multi-step state machines rather than simple forms.
+
+---
+
+## ADR-08 — Built-In Knowledge Graph Explorer & Full-Screen Workspaces Directory *(2026-12-10)*
+- **Status:** Accepted & Live
+- **Decision:** Embed a dedicated **ArcadeDB Graph Explorer** (`frontend/src/views/GraphView.tsx`, `frontend/src/lib/graph-layout.ts`) and a **Full-Screen Workspaces Directory** (`frontend/src/views/WorkspacesView.tsx`) directly inside Octo's authenticated dashboard rather than exposing raw ArcadeDB Studio / Qdrant Dashboard ports or relying solely on a native workspace `<select>` dropdown.
+- **Why:** Exposing raw database admin consoles weakens per-workspace RLS/key isolation and forces users across fragmented UIs; meanwhile, growing past 30+ workspaces made a flat native dropdown hard to scan and manage. Embedding both views keeps every action behind Octo's normal auth, workspace membership, and read-only `_ro` query protections, while reserving external linked UIs strictly for Phoenix (traces) and Umami (UX analytics).
+- **Tradeoff:** Adds lightweight SVG force-layout rendering (`graph-layout.ts`) and `localStorage` workspace pinning inside `frontend/`; kept zero-dependency so bundle size and maintenance stay minimal.

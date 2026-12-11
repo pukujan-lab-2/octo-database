@@ -51,7 +51,7 @@ export function getConfiguredQdrantClient(env: NodeJS.ProcessEnv = process.env):
     cachedQdrantClient = null;
     return null;
   }
-  const key = `${cfg.url}|${cfg.collection}|${cfg.apiKey ?? ''}|${cfg.textDimensions}|${cfg.multimodalDimensions}|${cfg.multiVectorDimensions}|${cfg.timeoutMs}`;
+  const key = `${cfg.url}|${cfg.collection}|${cfg.apiKey ?? ''}|${cfg.textDimensions}|${cfg.multimodalDimensions}|${cfg.muveraDimensions ?? ''}|${cfg.multiVectorDimensions}|${cfg.timeoutMs}`;
   if (cachedQdrantClient && cachedQdrantKey === key) {
     return cachedQdrantClient;
   }
@@ -70,9 +70,13 @@ export function parseVectorText(raw: string): number[] {
 
 /**
  * Groups raw `(chunk, embedding_space)` rows into one complete Qdrant point per
- * chunk UUID carrying all available named vectors (`text` and/or `multimodal`).
+ * chunk UUID carrying all available named vectors (`text`, `multimodal`,
+ * `muvera`, and/or `multi_vector`).
  */
-export function buildQdrantPointsFromRows(rows: QdrantSyncChunkRow[]): QdrantPointUpsert[] {
+export function buildQdrantPointsFromRows(
+  rows: QdrantSyncChunkRow[],
+  multiVectorsByChunkKey?: Map<string, number[][]>
+): QdrantPointUpsert[] {
   const byChunk = new Map<string, QdrantPointUpsert>();
   for (const row of rows) {
     const vec = parseVectorText(row.embeddingText);
@@ -97,7 +101,16 @@ export function buildQdrantPointsFromRows(rows: QdrantSyncChunkRow[]): QdrantPoi
       byChunk.set(row.chunkId, point);
     }
     if (row.embeddingSpace === 'multimodal') {
-      point.vector.multimodal = vec;
+      const multiVec = row.chunkKey ? multiVectorsByChunkKey?.get(row.chunkKey) : undefined;
+      const isMuveraRow = Boolean(multiVec) || Boolean(row.chunker && row.chunker.startsWith('colqwen3-muvera'));
+      if (isMuveraRow) {
+        point.vector.muvera = vec;
+        if (multiVec && multiVec.length > 0) {
+          point.vector.multi_vector = multiVec;
+        }
+      } else {
+        point.vector.multimodal = vec;
+      }
     } else {
       point.vector.text = vec;
     }
@@ -113,7 +126,8 @@ export function buildQdrantPointsFromRows(rows: QdrantSyncChunkRow[]): QdrantPoi
 export async function syncVersionToQdrant(
   client: QdrantClient,
   workspaceId: string,
-  documentVersionId: string
+  documentVersionId: string,
+  multiVectorsByChunkKey?: Map<string, number[][]>
 ): Promise<number> {
   const rows = await dbReadVersionChunksForQdrant(workspaceId, documentVersionId);
   await client.deleteByVersionId(workspaceId, documentVersionId);
@@ -127,7 +141,7 @@ export async function syncVersionToQdrant(
       [{ key: 'document_id', match: { value: first.documentId } }]
     );
   }
-  const points = buildQdrantPointsFromRows(rows);
+  const points = buildQdrantPointsFromRows(rows, multiVectorsByChunkKey);
   return client.upsertPoints(points);
 }
 
@@ -139,11 +153,12 @@ export async function syncVersionBestEffortOrEnqueue(
   client: QdrantClient | null,
   workspaceId: string,
   documentVersionId: string,
-  createdBy: string | null
+  createdBy: string | null,
+  multiVectorsByChunkKey?: Map<string, number[][]>
 ): Promise<void> {
   if (!client) return;
   try {
-    await syncVersionToQdrant(client, workspaceId, documentVersionId);
+    await syncVersionToQdrant(client, workspaceId, documentVersionId, multiVectorsByChunkKey);
   } catch (err) {
     console.warn(
       `[qdrant] inline version sync failed for ${documentVersionId}, queueing retry:`,
@@ -360,6 +375,72 @@ export async function searchWorkspaceWithQdrant(
     return a.chunkId.localeCompare(b.chunkId);
   });
   return fused.slice(0, matchCount);
+}
+
+/**
+ * Two-stage visual multi-vector search via Qdrant (`muvera` HNSW prefetch ->
+ * disk-backed `multi_vector` exact MaxSim rerank) followed strictly by live
+ * RLS-enforced Postgres hydration (`dbHydrateChunksForSearch`).
+ *
+ * Any ghost-deleted or unauthorized chunk is dropped before returning. Returns
+ * `null` on Qdrant outage so the caller can fall back to Postgres `halfvec`
+ * MUVERA similarity search transparently.
+ */
+export async function searchWorkspaceMultiVectorWithQdrant(
+  client: QdrantClient,
+  workspaceId: string,
+  muveraVector: number[],
+  multiVector: number[][],
+  matchCount = 10,
+  filter: RagDbFilter = {}
+): Promise<RagSearchMatch[] | null> {
+  const oversample = Math.min(Math.max(matchCount * 2, 20), 200);
+  const prefetchLimit = Math.min(Math.max(matchCount * 8, 60), 400);
+
+  let hits: Array<{ chunkId: string; score: number }>;
+  try {
+    hits = await client.queryMultiVectorTwoStage({
+      workspaceId,
+      muveraVector,
+      multiVector,
+      limit: filter.titlePrefix ? Math.min(oversample * 2, 400) : oversample,
+      prefetchLimit,
+      filter,
+      ...(typeof filter.minSimilarity === 'number' ? { scoreThreshold: filter.minSimilarity } : {}),
+    });
+  } catch (err) {
+    console.warn(
+      `[qdrant] two-stage multi-vector search failed for workspace ${workspaceId}, falling back to Postgres MUVERA:`,
+      err instanceof Error ? err.message : String(err)
+    );
+    return null;
+  }
+
+  const hydratedById = await dbHydrateChunksForSearch(
+    workspaceId,
+    hits.map((h) => h.chunkId),
+    filter
+  );
+
+  const matches: RagSearchMatch[] = [];
+  for (const hit of hits) {
+    const base = hydratedById.get(hit.chunkId);
+    if (!base) continue;
+    if (typeof filter.minSimilarity === 'number' && hit.score < filter.minSimilarity) continue;
+    if (typeof filter.minScore === 'number' && hit.score < filter.minScore) continue;
+    matches.push({
+      ...base,
+      similarity: hit.score,
+      lexicalScore: null,
+      score: hit.score,
+    });
+  }
+
+  matches.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.chunkId.localeCompare(b.chunkId);
+  });
+  return matches.slice(0, matchCount);
 }
 
 export interface WorkspaceDriftReport {

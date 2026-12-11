@@ -33,8 +33,8 @@ workspace holds what the project and its agents need:
 - **Search, multimodal retrieval, and graph (3-Engine Architecture)**: ingest
   text, PDFs, and images into collection- and metadata-filtered hybrid search
   powered by **Qdrant (Apache 2.0)** for fast disk-backed, quantized vector and
-  multi-vector search (`text`, `multimodal`, and `multi_vector` MaxSim spaces
-  ready for ColModernVBERT / ColQwen-Omni) paired with **PostgreSQL** canonical
+  two-stage MUVERA + multi-vector visual search (`text`, `multimodal`, `muvera`
+  1024d HNSW prefetch, and `multi_vector` 320d disk-backed ColQwen3-4B MaxSim) paired with **PostgreSQL** canonical
   chunks, BM25 lexical search, live RLS hydration, and seamless Postgres hybrid
   fallback. Run isolated per-workspace, per-namespace **ArcadeDB (Apache 2.0)**
   property graphs (OpenCypher, SQL, and Gremlin) alongside the bitemporal
@@ -86,7 +86,7 @@ replaceable.
 | **Cold tiering & archival** | Move infrequently accessed R2 objects to `STANDARD_IA` (`POST /api/files/:id/tier`, `128 KiB` min size) or archive older files to **Google Drive encrypted per workspace** (`OCTOENC1` AES-256-GCM under opaque `<fileId>.octo.enc` names) with transparent on-demand recall back to R2 and automatic Drive cleanup on delete |
 | **Gallery and shares** | Image and video gallery with thumbnails (Zstd-aware routing via `/api/files/content`), plus scoped public share links |
 | **Analytics (DuckLake)** | Register immutable Zstd-compressed Parquet dataset versions, scheduled & on-demand **Postgres → Parquet** exports (`schedule_pg_export`, `run_pg_export`), ACID snapshots (`octo.analytics_snapshots`) with time-travel queries (`snapshotId`/`snapshotSeq`), small-file compaction (`POST .../compact`), named query specs through DuckDB, and scheduled workspace DB sinks |
-| **Retrieval (3-Engine Qdrant + Postgres)** | Collection-scoped, metadata-filtered hybrid search backed by **Qdrant** (named `text`, `multimodal`, and `multi_vector` MaxSim spaces, disk-backed `int8` quantization, `is_tenant: true` fencing, daily drift auto-repair) + **PostgreSQL** canonical chunks, BM25 lexical search, live RLS hydration, seamless Postgres fallback, batch ingest, `externalId` upsert, visual rerank failover, and `files`-scoped signed `mediaUrl` handles |
+| **Retrieval (3-Engine Qdrant + Postgres)** | Collection-scoped, metadata-filtered hybrid search backed by **Qdrant** (named `text`, `multimodal`, `muvera` 1024d HNSW prefetch, and `multi_vector` 320d disk-backed ColQwen3-4B MaxSim with `hnsw_config: { m: 0 }`, `is_tenant: true` fencing, daily drift auto-repair) + **PostgreSQL** canonical chunks, BM25 lexical search, live RLS hydration, seamless Postgres fallback, batch ingest, `externalId` upsert, strict text-only `BGE-Reranker` separation, and `files`-scoped signed `mediaUrl` handles |
 | **Epistemic ledger** | Bitemporal claims, beliefs, and evidence with as-of queries; a correction is a new row, never a rewrite |
 | **Graph (ArcadeDB)** | Isolated per-workspace, per-namespace Apache 2.0 ArcadeDB databases with per-DB `_ro`/`_rw` users, read/write OpenCypher/SQL/Gremlin, structured batch upsert, schema introspection, and a reserved rebuildable `ledger` projection namespace |
 | **Traces, evals & prompts** | Agents send OTLP/HTTP traces and eval scores with their Octo key; Octo forwards them to one self-hosted Phoenix (one project per workspace) and serves workspace-fenced traces, datasets, experiments, AND versioned prompts (private per-workspace `ws_<hex>__` buckets with release tags like `production`/`staging`) |

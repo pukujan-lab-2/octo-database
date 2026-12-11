@@ -68,7 +68,8 @@ describe('loadQdrantConfigFromEnv', () => {
       OCTO_QDRANT_COLLECTION: 'custom_chunks',
       OCTO_QDRANT_TEXT_DIM: '768',
       OCTO_QDRANT_MULTIMODAL_DIM: '512',
-      OCTO_QDRANT_MULTIVECTOR_DIM: '128',
+      OCTO_QDRANT_MUVERA_DIM: '1024',
+      OCTO_QDRANT_MULTIVECTOR_DIM: '320',
       OCTO_QDRANT_TIMEOUT_MS: '9000',
     });
     expect(cfg).toEqual({
@@ -77,7 +78,8 @@ describe('loadQdrantConfigFromEnv', () => {
       collection: 'custom_chunks',
       textDimensions: 768,
       multimodalDimensions: 512,
-      multiVectorDimensions: 128,
+      muveraDimensions: 1024,
+      multiVectorDimensions: 320,
       timeoutMs: 9000,
     });
   });
@@ -158,10 +160,12 @@ describe('QdrantClient', () => {
       vectors: {
         text: { size: 1024, distance: 'Cosine', on_disk: true },
         multimodal: { size: 1024, distance: 'Cosine', on_disk: true },
+        muvera: { size: 1024, distance: 'Cosine', on_disk: true },
         multi_vector: {
           size: 128,
           distance: 'Cosine',
           on_disk: true,
+          hnsw_config: { m: 0 },
           multivector_config: { comparator: 'max_sim' },
         },
       },

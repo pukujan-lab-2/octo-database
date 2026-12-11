@@ -27,6 +27,9 @@ export const DEFAULT_QDRANT_MUVERA_DIM = 1024;
 export const DEFAULT_QDRANT_MULTIVECTOR_DIM = 320;
 export const DEFAULT_QDRANT_TIMEOUT_MS = 15_000;
 const UPSERT_BATCH_SIZE = 128;
+// Multi-vector points carry hundreds of 320d patches (~2-3 MB JSON per page),
+// so micro-batching keeps every HTTP PUT comfortably under Qdrant's 32 MB body cap.
+const MULTIVECTOR_UPSERT_BATCH_SIZE = 2;
 
 export type QdrantVectorName = 'text' | 'multimodal' | 'muvera' | 'multi_vector';
 
@@ -331,13 +334,31 @@ export class QdrantClient {
     }
   }
 
-  /** Idempotently upserts chunk points in bounded batches. */
+  /**
+   * Idempotently upserts chunk points in bounded batches. Dense-only points
+   * batch at 128/request; points carrying `multi_vector` patch matrices are
+   * micro-batched at 2/request so large multi-page PDFs never exceed Qdrant's
+   * HTTP request size limit.
+   */
   async upsertPoints(points: QdrantPointUpsert[]): Promise<number> {
     if (points.length === 0) return 0;
     await this.ensureCollection();
     const col = encodeURIComponent(this.config.collection);
-    for (let i = 0; i < points.length; i += UPSERT_BATCH_SIZE) {
-      const batch = points.slice(i, i + UPSERT_BATCH_SIZE);
+    const densePoints: QdrantPointUpsert[] = [];
+    const multiVectorPoints: QdrantPointUpsert[] = [];
+    for (const pt of points) {
+      if (pt.vector.multi_vector && pt.vector.multi_vector.length > 0) {
+        multiVectorPoints.push(pt);
+      } else {
+        densePoints.push(pt);
+      }
+    }
+    for (let i = 0; i < densePoints.length; i += UPSERT_BATCH_SIZE) {
+      const batch = densePoints.slice(i, i + UPSERT_BATCH_SIZE);
+      await this.requestJson('PUT', `/collections/${col}/points?wait=true`, { points: batch });
+    }
+    for (let i = 0; i < multiVectorPoints.length; i += MULTIVECTOR_UPSERT_BATCH_SIZE) {
+      const batch = multiVectorPoints.slice(i, i + MULTIVECTOR_UPSERT_BATCH_SIZE);
       await this.requestJson('PUT', `/collections/${col}/points?wait=true`, { points: batch });
     }
     return points.length;

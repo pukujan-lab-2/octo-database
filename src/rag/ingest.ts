@@ -12,10 +12,13 @@ import { CompressionAlgorithm, decompressFromStorage } from '../storage/compress
 import type { ObjectStore } from '../storage/object-store';
 import {
   embedMultimodalInputs,
+  embedMultiVectorInputs,
   embedTexts,
   type EmbeddingConfig,
   type MultimodalEmbeddingConfig,
   type MultimodalInput,
+  type MultiVectorEmbeddingConfig,
+  type MultiVectorEmbeddingItem,
 } from './embeddings';
 import type { ChunkModality } from './filters';
 import { passages, unknownNumbers } from './passages';
@@ -29,10 +32,13 @@ export const RAG_CHUNKER = 'paragraph-aware-v2';
 export const RAG_PDF_CHUNKER = 'page-passages-v1';
 export const RAG_MULTIMODAL_CHUNKER = 'multimodal-asset-v1';
 export const RAG_PDF_MULTIMODAL_CHUNKER = 'pdf-page-multimodal-v1';
+export const RAG_MULTIVECTOR_IMAGE_CHUNKER = 'colqwen3-muvera-image-v1';
+export const RAG_MULTIVECTOR_PDF_CHUNKER = 'colqwen3-muvera-pdf-v1';
 export const RAG_CHUNK_SIZE = 800;
 export const RAG_CHUNK_OVERLAP = 100;
 const EMBED_BATCH = 32;
 const MULTIMODAL_EMBED_BATCH = 8;
+const MULTIVECTOR_EMBED_BATCH = 4;
 const INDEXABLE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 export function ragChunkConfig(embedding: EmbeddingConfig, chunker = RAG_CHUNKER): ChunkConfig {
@@ -54,6 +60,20 @@ export function ragMultimodalChunkConfig(
     model: multimodal.model,
     modelVersion: RAG_MODEL_VERSION,
     dimensions: multimodal.dimensions,
+    chunker,
+    chunkSize: RAG_CHUNK_SIZE,
+    chunkOverlap: 0,
+  };
+}
+
+export function ragMultiVectorChunkConfig(
+  multiVector: MultiVectorEmbeddingConfig,
+  chunker = RAG_MULTIVECTOR_IMAGE_CHUNKER
+): ChunkConfig {
+  return {
+    model: multiVector.model,
+    modelVersion: RAG_MODEL_VERSION,
+    dimensions: multiVector.muveraDimensions,
     chunker,
     chunkSize: RAG_CHUNK_SIZE,
     chunkOverlap: 0,
@@ -213,6 +233,26 @@ export async function embedMultimodalInBatches(
   return vectors;
 }
 
+/**
+ * Embeds visual documents (images or rendered PDF pages) in bounded batches via
+ * ColQwen3-4B + MUVERA so GPU memory and payload sizes stay strictly bounded.
+ */
+export async function embedMultiVectorInBatches(
+  multiVector: MultiVectorEmbeddingConfig,
+  items: MultimodalInput[]
+): Promise<MultiVectorEmbeddingItem[]> {
+  const results: MultiVectorEmbeddingItem[] = [];
+  for (let i = 0; i < items.length; i += MULTIVECTOR_EMBED_BATCH) {
+    const { items: batch } = await embedMultiVectorInputs(
+      multiVector,
+      items.slice(i, i + MULTIVECTOR_EMBED_BATCH),
+      'document'
+    );
+    results.push(...batch);
+  }
+  return results;
+}
+
 export interface RagIngestOpsNote {
   workspaceId: string;
   eventType: string;
@@ -225,6 +265,7 @@ export interface RagIngestDeps {
   store: ObjectStore;
   embedding: EmbeddingConfig | null;
   multimodalEmbedding?: MultimodalEmbeddingConfig | null;
+  multiVectorEmbedding?: MultiVectorEmbeddingConfig | null;
   reader: ReaderConfig | null;
   loadFile: (
     workspaceId: string,
@@ -258,7 +299,8 @@ export interface RagIngestDeps {
     configId: string,
     chunks: IngestChunk[],
     vectors: number[][],
-    embeddingSpace?: 'text' | 'multimodal'
+    embeddingSpace?: 'text' | 'multimodal',
+    multiVectorsByChunkKey?: Map<string, number[][]>
   ) => Promise<number>;
   recordOpsNote?: (note: RagIngestOpsNote) => Promise<void>;
   /** Optional override for PDF page reading (defaults to `readPdf`). */
@@ -321,8 +363,9 @@ export async function runRagIngestJob(
   // multimodal endpoints degrade gracefully with an ops note so uploads are never
   // blocked or stranded in failure loops.
   if (isIndexableImage(file.mimeType)) {
+    const multiVector = deps.multiVectorEmbedding ?? null;
     const multimodal = deps.multimodalEmbedding ?? null;
-    if (!multimodal) {
+    if (!multiVector && !multimodal) {
       await deps.recordOpsNote?.({
         workspaceId: job.workspaceId,
         eventType: 'rag.multimodal_skipped',
@@ -332,7 +375,7 @@ export async function runRagIngestJob(
       });
       return {
         ok: true,
-        detail: `skipped multimodal image indexing for ${file.name}: OCTO_MULTIMODAL_EMBEDDING_URL is not configured`,
+        detail: `skipped multimodal image indexing for ${file.name}: neither OCTO_MULTIVECTOR_URL nor OCTO_MULTIMODAL_EMBEDDING_URL is configured`,
       };
     }
 
@@ -346,9 +389,81 @@ export async function runRagIngestJob(
         ? (job.payload['locator'] as Record<string, unknown>)
         : {};
 
+    if (multiVector) {
+      let mvItem: MultiVectorEmbeddingItem;
+      try {
+        const result = await embedMultiVectorInputs(
+          multiVector,
+          [
+            {
+              ...(payloadCaption ? { text: payloadCaption } : {}),
+              imageBase64: bytes.toString('base64'),
+              mimeType: normalizeMimeType(file.mimeType),
+            },
+          ],
+          'document'
+        );
+        mvItem = result.items[0]!;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await deps.recordOpsNote?.({
+          workspaceId: job.workspaceId,
+          eventType: 'rag.multivector_degraded',
+          errorCode: 'MULTIVECTOR_EMBEDDING_UNAVAILABLE',
+          severity: 'warning',
+          detail: { fileId, fileName: file.name, mimeType: file.mimeType, error: message },
+        });
+        return {
+          ok: true,
+          detail: `multi-vector image indexing degraded for ${file.name}: ${message}`,
+        };
+      }
+
+      const mvConfig = ragMultiVectorChunkConfig(multiVector, RAG_MULTIVECTOR_IMAGE_CHUNKER);
+      const mvConfigId = await deps.ensureConfig(job.workspaceId, mvConfig, 'multimodal');
+      const version = await deps.upsertVersion({
+        workspaceId: job.workspaceId,
+        title,
+        contentHash: contentHash(bytes),
+        mimeType: file.mimeType,
+        byteSize: bytes.byteLength,
+        extractedText: caption,
+        fileId,
+        ...docOptions,
+      });
+
+      const key = chunkKey(version.versionId, mvConfigId, 0);
+      const imageChunk: IngestChunk = {
+        chunkIndex: 0,
+        chunkKey: key,
+        content: caption,
+        startOffset: 0,
+        endOffset: caption.length,
+        tokenEstimate: estimateTokens(caption),
+        page: null,
+        modality: 'image',
+        mediaFileId: fileId,
+        locator,
+      };
+      const multiVectorsByChunkKey = new Map<string, number[][]>([[key, mvItem.multiVector]]);
+      const written = await deps.replaceChunks(
+        job.workspaceId,
+        version.versionId,
+        mvConfigId,
+        [imageChunk],
+        [mvItem.muvera],
+        'multimodal',
+        multiVectorsByChunkKey
+      );
+      return {
+        ok: true,
+        detail: `indexed image ${file.name}: ${written} multi-vector visual chunk(s) (${mvItem.multiVector.length} patches + MUVERA)`,
+      };
+    }
+
     let mmVectors: number[][];
     try {
-      const result = await embedMultimodalInputs(multimodal, [
+      const result = await embedMultimodalInputs(multimodal!, [
         {
           ...(payloadCaption ? { text: payloadCaption } : {}),
           imageBase64: bytes.toString('base64'),
@@ -371,7 +486,7 @@ export async function runRagIngestJob(
       };
     }
 
-    const mmConfig = ragMultimodalChunkConfig(multimodal, RAG_MULTIMODAL_CHUNKER);
+    const mmConfig = ragMultimodalChunkConfig(multimodal!, RAG_MULTIMODAL_CHUNKER);
     const mmConfigId = await deps.ensureConfig(job.workspaceId, mmConfig, 'multimodal');
     const version = await deps.upsertVersion({
       workspaceId: job.workspaceId,
@@ -414,9 +529,10 @@ export async function runRagIngestJob(
     return { ok: false, code: 'EMBEDDING_PROVIDER_NOT_CONFIGURED', summary: 'embeddings are not configured', retryable: false };
   }
 
+  const multiVector = deps.multiVectorEmbedding ?? null;
   const multimodal = deps.multimodalEmbedding ?? null;
   const prepared = await prepareSource(file.mimeType, bytes, deps.embedding, deps.reader, {
-    renderPages: Boolean(multimodal),
+    renderPages: Boolean(multiVector || multimodal),
     readPdfPages: deps.readPdfPages,
   });
   if (!prepared) {
@@ -442,13 +558,70 @@ export async function runRagIngestJob(
   const vectors = await embedInBatches(deps.embedding, chunks.map((c) => c.content));
   const written = await deps.replaceChunks(job.workspaceId, version.versionId, configId, chunks, vectors, 'text');
 
-  // For PDFs with rendered page PNGs and a configured multimodal embedder, also
-  // embed each page image into `embedding_space = 'multimodal'` with
-  // `modality = 'pdf_page'`, `mediaFileId = fileId`, and `locator = { page }`.
-  // Multimodal failures degrade gracefully with an ops note so text-space
-  // indexing always completes cleanly.
+  // For PDFs with rendered page PNGs, run Step 2 visual page indexing after
+  // PaddleOCR-VL + canonical text indexing completes. Prefers ColQwen3-4B +
+  // MUVERA multi-vector indexing when configured; otherwise falls back to the
+  // legacy single-vector multimodal embedder. Any visual failure degrades
+  // gracefully with an ops note so text-space indexing always completes cleanly.
   let mmSummary = '';
-  if (isPdf(file.mimeType) && multimodal && prepared.renderedPages && prepared.renderedPages.length > 0) {
+  if (isPdf(file.mimeType) && multiVector && prepared.renderedPages && prepared.renderedPages.length > 0) {
+    try {
+      const mvItems = await embedMultiVectorInBatches(
+        multiVector,
+        prepared.renderedPages.map((p) => ({
+          ...(p.text ? { text: p.text.slice(0, 1000) } : {}),
+          imageBase64: p.png.toString('base64'),
+          mimeType: 'image/png',
+        }))
+      );
+      const mvConfig = ragMultiVectorChunkConfig(multiVector, RAG_MULTIVECTOR_PDF_CHUNKER);
+      const mvConfigId = await deps.ensureConfig(job.workspaceId, mvConfig, 'multimodal');
+      const multiVectorsByChunkKey = new Map<string, number[][]>();
+      const mvChunks: IngestChunk[] = prepared.renderedPages.map((p, idx) => {
+        const content = p.text || `${title} (page ${p.page})`;
+        const key = chunkKey(version.versionId, mvConfigId, idx);
+        multiVectorsByChunkKey.set(key, mvItems[idx]!.multiVector);
+        return {
+          chunkIndex: idx,
+          chunkKey: key,
+          content,
+          startOffset: 0,
+          endOffset: content.length,
+          tokenEstimate: estimateTokens(content),
+          page: p.page,
+          modality: 'pdf_page',
+          mediaFileId: fileId,
+          locator: { page: p.page },
+        };
+      });
+      const mvWritten = await deps.replaceChunks(
+        job.workspaceId,
+        version.versionId,
+        mvConfigId,
+        mvChunks,
+        mvItems.map((it) => it.muvera),
+        'multimodal',
+        multiVectorsByChunkKey
+      );
+      mmSummary = `, ${mvWritten} multi-vector visual page chunks`;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await deps.recordOpsNote?.({
+        workspaceId: job.workspaceId,
+        eventType: 'rag.multivector_degraded',
+        errorCode: 'MULTIVECTOR_EMBEDDING_UNAVAILABLE',
+        severity: 'warning',
+        detail: {
+          fileId,
+          fileName: file.name,
+          mimeType: file.mimeType,
+          pages: prepared.renderedPages.length,
+          error: message,
+        },
+      });
+      mmSummary = ` (multi-vector page indexing degraded: ${message})`;
+    }
+  } else if (isPdf(file.mimeType) && multimodal && prepared.renderedPages && prepared.renderedPages.length > 0) {
     try {
       const mmVectors = await embedMultimodalInBatches(
         multimodal,

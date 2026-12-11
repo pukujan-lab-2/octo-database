@@ -2,11 +2,14 @@
  * Qdrant dedicated search backend client (3-Engine Architecture).
  *
  * Pure HTTP client (`fetch`, zero extra npm dependencies) targeting Qdrant's
- * REST API. Manages one tenant-fenced collection with three named vector spaces:
- *   - `text`:         dense single-vector text embeddings (default 1024d, Cosine)
- *   - `multimodal`:   dense single-vector image/PDF-page embeddings (default 1024d, Cosine)
- *   - `multi_vector`: multi-vector late-interaction MaxSim embeddings (default 128d, Cosine)
- *                     ready for ColModernVBERT / ColQwen3.5 / ColQwen-Omni
+ * REST API. Manages one tenant-fenced collection with four named vector spaces:
+ *   - `text`:         dense single-vector text embeddings (default 1024d, Cosine, HNSW + int8)
+ *   - `multimodal`:   legacy dense single-vector image/PDF-page embeddings (default 1024d, Cosine)
+ *   - `muvera`:       compact MUVERA Fixed-Dimension Encoding proxy for visual multi-vectors
+ *                     (default 1024d, Cosine, HNSW + int8) — Stage 1 fast candidate prefetch
+ *   - `multi_vector`: full-precision ColQwen3 patch/token vectors (default 320d, Cosine,
+ *                     `on_disk: true`, `hnsw_config: { m: 0 }`, `comparator: 'max_sim'`)
+ *                     — Stage 2 exact late-interaction reranking on prefetched finalists
  *
  * Security invariants:
  *   - Every query, payload update, and delete ALWAYS injects a mandatory
@@ -20,11 +23,12 @@ import type { RagQueryFilter } from './filters';
 export const DEFAULT_QDRANT_COLLECTION = 'octo_chunks_v1';
 export const DEFAULT_QDRANT_TEXT_DIM = 1024;
 export const DEFAULT_QDRANT_MULTIMODAL_DIM = 1024;
-export const DEFAULT_QDRANT_MULTIVECTOR_DIM = 128;
+export const DEFAULT_QDRANT_MUVERA_DIM = 1024;
+export const DEFAULT_QDRANT_MULTIVECTOR_DIM = 320;
 export const DEFAULT_QDRANT_TIMEOUT_MS = 15_000;
 const UPSERT_BATCH_SIZE = 128;
 
-export type QdrantVectorName = 'text' | 'multimodal' | 'multi_vector';
+export type QdrantVectorName = 'text' | 'multimodal' | 'muvera' | 'multi_vector';
 
 export interface QdrantConfig {
   url: string;
@@ -32,6 +36,7 @@ export interface QdrantConfig {
   collection: string;
   textDimensions: number;
   multimodalDimensions: number;
+  muveraDimensions?: number;
   multiVectorDimensions: number;
   timeoutMs: number;
 }
@@ -53,6 +58,7 @@ export interface QdrantPointUpsert {
   vector: {
     text?: number[];
     multimodal?: number[];
+    muvera?: number[];
     multi_vector?: number[][];
   };
   payload: QdrantPointPayload;
@@ -104,8 +110,12 @@ export function loadQdrantConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Q
     env['OCTO_QDRANT_MULTIMODAL_DIM'] ?? env['OCTO_MULTIMODAL_EMBEDDING_DIMENSIONS'],
     DEFAULT_QDRANT_MULTIMODAL_DIM
   );
+  const muveraDimensions = parsePositiveInt(
+    env['OCTO_QDRANT_MUVERA_DIM'] ?? env['OCTO_MUVERA_DIM'],
+    DEFAULT_QDRANT_MUVERA_DIM
+  );
   const multiVectorDimensions = parsePositiveInt(
-    env['OCTO_QDRANT_MULTIVECTOR_DIM'],
+    env['OCTO_QDRANT_MULTIVECTOR_DIM'] ?? env['OCTO_MULTIVECTOR_DIM'],
     DEFAULT_QDRANT_MULTIVECTOR_DIM
   );
   const timeoutMs = parsePositiveInt(env['OCTO_QDRANT_TIMEOUT_MS'], DEFAULT_QDRANT_TIMEOUT_MS);
@@ -115,6 +125,7 @@ export function loadQdrantConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Q
     collection,
     textDimensions,
     multimodalDimensions,
+    muveraDimensions,
     multiVectorDimensions,
     timeoutMs,
   };
@@ -270,6 +281,7 @@ export class QdrantClient {
       allow404: true,
     });
     if (existing.status === 404) {
+      const muveraDimensions = this.config.muveraDimensions ?? DEFAULT_QDRANT_MUVERA_DIM;
       await this.requestJson('PUT', `/collections/${col}`, {
         vectors: {
           text: {
@@ -282,10 +294,16 @@ export class QdrantClient {
             distance: 'Cosine',
             on_disk: true,
           },
+          muvera: {
+            size: muveraDimensions,
+            distance: 'Cosine',
+            on_disk: true,
+          },
           multi_vector: {
             size: this.config.multiVectorDimensions,
             distance: 'Cosine',
             on_disk: true,
+            hnsw_config: { m: 0 },
             multivector_config: { comparator: 'max_sim' },
           },
         },
@@ -490,6 +508,65 @@ export class QdrantClient {
       using: input.vectorName,
       filter: qdrantFilter,
       limit: input.limit,
+      with_payload: false,
+      with_vector: false,
+      ...(typeof input.scoreThreshold === 'number' ? { score_threshold: input.scoreThreshold } : {}),
+    };
+    const { data } = await this.requestJson<{
+      result?: { points?: Array<{ id: string | number; score: number }> } | Array<{ id: string | number; score: number }>;
+    }>('POST', `/collections/${col}/points/query`, body);
+
+    const rawPoints = Array.isArray(data?.result)
+      ? data.result
+      : Array.isArray(data?.result?.points)
+        ? data.result.points
+        : [];
+    return rawPoints.map((pt) => ({
+      chunkId: String(pt.id),
+      score: Number(pt.score),
+    }));
+  }
+
+  /**
+   * Executes Qdrant's official two-stage MUVERA + Multi-Vector late-interaction
+   * search in one round trip:
+   *   - Stage 1 (`prefetch`): fast HNSW scan over compact 1024d `muvera` vectors
+   *     strictly fenced by `workspace_id` + caller metadata filters.
+   *   - Stage 2 (`query`): exact full-precision `MaxSim` scoring over disk-backed
+   *     320d `multi_vector` patches (`hnsw_config: { m: 0 }`) on the finalists,
+   *     again fenced by `workspace_id`.
+   */
+  async queryMultiVectorTwoStage(input: {
+    workspaceId: string;
+    muveraVector: number[];
+    multiVector: number[][];
+    limit: number;
+    prefetchLimit?: number;
+    filter?: QdrantQueryFilter;
+    scoreThreshold?: number;
+  }): Promise<QdrantScoredHit[]> {
+    if (input.limit <= 0) return [];
+    await this.ensureCollection();
+    const col = encodeURIComponent(this.config.collection);
+    const qdrantFilter = buildQdrantFilter(input.workspaceId, input.filter);
+    const prefetchLimit = Math.max(
+      input.limit,
+      Math.min(input.prefetchLimit ?? Math.max(input.limit * 8, 60), 400)
+    );
+    const body: Record<string, unknown> = {
+      prefetch: [
+        {
+          query: input.muveraVector,
+          using: 'muvera',
+          filter: qdrantFilter,
+          limit: prefetchLimit,
+        },
+      ],
+      query: input.multiVector,
+      using: 'multi_vector',
+      filter: qdrantFilter,
+      limit: input.limit,
+      params: { quantization: { rescore: true } },
       with_payload: false,
       with_vector: false,
       ...(typeof input.scoreThreshold === 'number' ? { score_threshold: input.scoreThreshold } : {}),

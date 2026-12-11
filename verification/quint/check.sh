@@ -29,6 +29,7 @@ specs=(
   "RagDualSpaceRebuild.qnt:RagDualSpaceRebuild"
   "FileDataPlaneCompression.qnt:FileDataPlaneCompression"
   "QdrantSyncIsolation.qnt:QdrantSyncIsolation"
+  "MuveraMultiVectorIsolation.qnt:MuveraMultiVectorIsolation"
 )
 
 # Format: "<file> <main-module> <invariant> <expected-exit>"
@@ -63,6 +64,14 @@ expectations=(
   "QdrantSyncIsolation.qnt QdrantSkipRlsHydrationBug NoGhostDeletedChunkReturned 1"
   "QdrantSyncIsolation.qnt QdrantMissingTenantFilterBug CrossWorkspaceQdrantIsolation 1"
   "QdrantSyncIsolation.qnt QdrantStaleRenamePayloadBug CanonicalConvergenceAfterDrain 1"
+  "MuveraMultiVectorIsolation.qnt MuveraMultiVectorIsolation NoCrossWorkspacePrefetchLeak 0"
+  "MuveraMultiVectorIsolation.qnt MuveraMultiVectorIsolation NoGhostDeletedVisualChunk 0"
+  "MuveraMultiVectorIsolation.qnt MuveraMultiVectorIsolation VisualNeverSentToTextReranker 0"
+  "MuveraMultiVectorIsolation.qnt MuveraMultiVectorIsolation OfflineGpuSafeDegradation 0"
+  "MuveraMultiVectorIsolation.qnt MuveraMultiVectorIsolation MuveraMultiVectorConsistency 0"
+  "MuveraMultiVectorIsolation.qnt VisualSentToBgeRerankerBug VisualNeverSentToTextReranker 1"
+  "MuveraMultiVectorIsolation.qnt MissingPrefetchTenantFilterBug NoCrossWorkspacePrefetchLeak 1"
+  "MuveraMultiVectorIsolation.qnt SkipVisualRlsHydrationBug NoGhostDeletedVisualChunk 1"
 )
 
 tmp="$(mktemp -d)"

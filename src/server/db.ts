@@ -2529,6 +2529,8 @@ export interface RagSearchMatch {
 
 export interface QdrantSyncChunkRow {
   chunkId: string;
+  chunkKey?: string;
+  chunker?: string;
   workspaceId: string;
   documentId: string;
   documentVersionId: string;
@@ -2553,6 +2555,8 @@ export async function dbReadVersionChunksForQdrant(
 ): Promise<QdrantSyncChunkRow[]> {
   return queryService<QdrantSyncChunkRow>(
     `SELECT c.id AS "chunkId",
+            c.chunk_key AS "chunkKey",
+            ec.chunker AS "chunker",
             c.workspace_id AS "workspaceId",
             d.id AS "documentId",
             v.id AS "documentVersionId",
@@ -2572,6 +2576,7 @@ export async function dbReadVersionChunksForQdrant(
      JOIN octo.document_versions v ON v.id = c.document_version_id
      JOIN octo.documents d ON d.id = v.document_id
      JOIN octo.embeddings e ON e.chunk_id = c.id AND e.workspace_id = c.workspace_id
+     JOIN octo.embedding_configs ec ON ec.id = e.config_id
      WHERE c.workspace_id = $1 AND c.document_version_id = $2
      ORDER BY c.id ASC`,
     [workspaceId, documentVersionId]
@@ -2638,6 +2643,8 @@ export async function dbReadSpecificChunksForQdrant(
   if (chunkIds.length === 0) return [];
   return queryService<QdrantSyncChunkRow>(
     `SELECT c.id AS "chunkId",
+            c.chunk_key AS "chunkKey",
+            ec.chunker AS "chunker",
             c.workspace_id AS "workspaceId",
             d.id AS "documentId",
             v.id AS "documentVersionId",
@@ -2657,6 +2664,7 @@ export async function dbReadSpecificChunksForQdrant(
      JOIN octo.document_versions v ON v.id = c.document_version_id
      JOIN octo.documents d ON d.id = v.document_id
      JOIN octo.embeddings e ON e.chunk_id = c.id AND e.workspace_id = c.workspace_id
+     JOIN octo.embedding_configs ec ON ec.id = e.config_id
      WHERE c.workspace_id = $1 AND c.id = ANY($2::uuid[])
      ORDER BY c.id ASC`,
     [workspaceId, chunkIds]
@@ -2688,6 +2696,8 @@ export async function dbReadChunksForQdrantBatch(options: {
        LIMIT $3
      )
      SELECT c.id AS "chunkId",
+            c.chunk_key AS "chunkKey",
+            ec.chunker AS "chunker",
             c.workspace_id AS "workspaceId",
             d.id AS "documentId",
             v.id AS "documentVersionId",
@@ -2708,6 +2718,7 @@ export async function dbReadChunksForQdrantBatch(options: {
      JOIN octo.document_versions v ON v.id = c.document_version_id
      JOIN octo.documents d ON d.id = v.document_id
      JOIN octo.embeddings e ON e.chunk_id = c.id AND e.workspace_id = c.workspace_id
+     JOIN octo.embedding_configs ec ON ec.id = e.config_id
      ORDER BY c.id ASC`,
     [options.workspaceId ?? null, options.afterChunkId ?? null, limit]
   );

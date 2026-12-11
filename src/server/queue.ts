@@ -9,7 +9,11 @@ import { dbAdvanceAnalyticsExportSchedule, dbClaimJob, dbEnsureEmbeddingConfig, 
 import { writeAnalyticsSink } from './analytics-sink';
 import { runPgToParquetExportJob } from './analytics-export';
 import { checkAndRepairQdrantDrift, runQdrantSyncJob, syncVersionBestEffortOrEnqueue } from './qdrant-sync';
-import { loadEmbeddingConfigFromEnv, loadMultimodalEmbeddingConfigFromEnv } from '../rag/embeddings';
+import {
+  loadEmbeddingConfigFromEnv,
+  loadMultimodalEmbeddingConfigFromEnv,
+  loadMultiVectorEmbeddingConfigFromEnv,
+} from '../rag/embeddings';
 import { loadReaderConfigFromEnv } from '../rag/reader';
 import { ensureActiveBytes, loadArchiveRecord } from './present';
 import { archiveDeps, graphClient, objectStore, qdrantClient } from './runtime';
@@ -87,6 +91,7 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
       ragIngest: {
         embedding: loadEmbeddingConfigFromEnv(),
         multimodalEmbedding: loadMultimodalEmbeddingConfigFromEnv(),
+        multiVectorEmbedding: loadMultiVectorEmbeddingConfigFromEnv(),
         reader: loadReaderConfigFromEnv(),
         loadFile: async (workspaceId, fileId) => {
           const file = await dbGetArchiveRecord(workspaceId, fileId);
@@ -124,7 +129,15 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
             queryService,
             { collection: v.collection, metadata: v.metadata, externalId: v.externalId }
           ),
-        replaceChunks: async (workspaceId, versionId, configId, chunks, vectors, embeddingSpace) => {
+        replaceChunks: async (
+          workspaceId,
+          versionId,
+          configId,
+          chunks,
+          vectors,
+          embeddingSpace,
+          multiVectorsByChunkKey
+        ) => {
           const written = await dbReplaceChunksAndEmbeddings(
             workspaceId,
             versionId,
@@ -134,7 +147,13 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
             queryService,
             embeddingSpace ?? 'text'
           );
-          await syncVersionBestEffortOrEnqueue(qdrantClient, workspaceId, versionId, null);
+          await syncVersionBestEffortOrEnqueue(
+            qdrantClient,
+            workspaceId,
+            versionId,
+            null,
+            multiVectorsByChunkKey
+          );
           return written;
         },
       },

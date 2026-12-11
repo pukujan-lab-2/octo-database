@@ -250,3 +250,184 @@ export async function embedMultimodalInputs(
 
   throw lastError ?? new Error('MULTIMODAL_EMBEDDING_UNAVAILABLE: no multimodal embedding endpoint answered');
 }
+
+export const DEFAULT_MULTIVECTOR_MODEL = 'colqwen3-4b';
+export const DEFAULT_MULTIVECTOR_DIM = 320;
+export const DEFAULT_MUVERA_DIM = 1024;
+export const DEFAULT_MULTIVECTOR_TIMEOUT_MS = 120_000;
+
+export interface MultiVectorEmbeddingConfig {
+  apiKey: string;
+  baseUrls: string[];
+  model: string;
+  multiVectorDimensions: number;
+  muveraDimensions: number;
+  timeoutMs?: number;
+}
+
+export interface MultiVectorEmbeddingItem {
+  muvera: number[];
+  multiVector: number[][];
+  tokenCount?: number;
+}
+
+export interface MultiVectorEmbeddingResult {
+  items: MultiVectorEmbeddingItem[];
+  model: string;
+  multiVectorDimensions: number;
+  muveraDimensions: number;
+}
+
+/**
+ * Loads optional Phase 2 ColQwen3-4B + MUVERA multi-vector visual embedding config.
+ * Supports a comma-separated failover list of URLs (`OCTO_MULTIVECTOR_URL`),
+ * matching `OCTO_READER_URL` and `OCTO_RERANK_URL`.
+ */
+export function loadMultiVectorEmbeddingConfigFromEnv(
+  env: NodeJS.ProcessEnv = process.env
+): MultiVectorEmbeddingConfig | null {
+  const rawUrls = env['OCTO_MULTIVECTOR_URL'] ?? '';
+  const baseUrls = rawUrls
+    .split(',')
+    .map((u) => u.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (baseUrls.length === 0) return null;
+
+  const parsePosInt = (raw: string | undefined, fallback: number): number => {
+    if (!raw) return fallback;
+    const n = Number.parseInt(raw, 10);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
+
+  const rawTimeout = env['OCTO_MULTIVECTOR_TIMEOUT_MS'];
+  const parsedTimeout = rawTimeout !== undefined ? Number(rawTimeout) : Number.NaN;
+  const timeoutMs =
+    Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : undefined;
+
+  return {
+    apiKey: env['OCTO_MULTIVECTOR_API_KEY'] ?? '',
+    baseUrls,
+    model: (env['OCTO_MULTIVECTOR_MODEL'] ?? DEFAULT_MULTIVECTOR_MODEL).trim() || DEFAULT_MULTIVECTOR_MODEL,
+    multiVectorDimensions: parsePosInt(
+      env['OCTO_MULTIVECTOR_DIM'] ?? env['OCTO_QDRANT_MULTIVECTOR_DIM'],
+      DEFAULT_MULTIVECTOR_DIM
+    ),
+    muveraDimensions: parsePosInt(
+      env['OCTO_MUVERA_DIM'] ?? env['OCTO_QDRANT_MUVERA_DIM'],
+      DEFAULT_MUVERA_DIM
+    ),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  };
+}
+
+function validateFiniteVector(vec: unknown, expectedDim: number, label: string): number[] {
+  if (!Array.isArray(vec) || vec.length !== expectedDim) {
+    throw new Error(
+      `MULTIVECTOR_DIMENSION_MISMATCH: ${label} expected length ${expectedDim}, received ${Array.isArray(vec) ? vec.length : 'non-array'}`
+    );
+  }
+  const out = new Array<number>(expectedDim);
+  for (let i = 0; i < expectedDim; i += 1) {
+    const raw = vec[i];
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+      throw new Error(`MULTIVECTOR_INVALID_VALUE: ${label}[${i}] is not a finite number`);
+    }
+    out[i] = raw;
+  }
+  return out;
+}
+
+/**
+ * Embeds visual documents (images / PDF pages) or queries via the ColQwen3-4B +
+ * MUVERA runner, returning both the compact 1024d MUVERA vector (Stage 1 prefetch)
+ * and the N x 320d multi-vector patch embeddings (Stage 2 MaxSim).
+ *
+ * Fails closed on count/dimension mismatch; fails over across configured URLs on
+ * HTTP/network/timeout errors so an asleep primary GPU falls back cleanly.
+ */
+export async function embedMultiVectorInputs(
+  config: MultiVectorEmbeddingConfig,
+  items: MultimodalInput[],
+  inputType: 'document' | 'query',
+  fetchImpl: typeof fetch = fetch
+): Promise<MultiVectorEmbeddingResult> {
+  if (items.length === 0) {
+    return {
+      items: [],
+      model: config.model,
+      multiVectorDimensions: config.multiVectorDimensions,
+      muveraDimensions: config.muveraDimensions,
+    };
+  }
+
+  let lastError: Error | null = null;
+  const input = items.map(serializeMultimodalItem);
+  const timeoutMs = config.timeoutMs ?? DEFAULT_MULTIVECTOR_TIMEOUT_MS;
+
+  for (const baseUrl of config.baseUrls) {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${baseUrl}/embeddings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+        },
+        body: JSON.stringify({ model: config.model, input_type: inputType, input }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      continue;
+    }
+
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      lastError = new Error(`MULTIVECTOR_EMBEDDING_ERROR: ${response.status} ${detail.slice(0, 200)}`);
+      continue;
+    }
+
+    const payload = (await response.json()) as {
+      data?: Array<{
+        muvera?: unknown;
+        embedding?: unknown;
+        multi_vector?: unknown;
+        token_count?: unknown;
+      }>;
+      model?: string;
+    };
+
+    const rawData = payload.data ?? [];
+    if (rawData.length !== items.length) {
+      throw new Error(
+        `MULTIVECTOR_COUNT_MISMATCH: requested ${items.length} embeddings, received ${rawData.length}`
+      );
+    }
+
+    const parsedItems: MultiVectorEmbeddingItem[] = rawData.map((entry, idx) => {
+      const rawMuvera = entry.muvera ?? entry.embedding;
+      const muvera = validateFiniteVector(rawMuvera, config.muveraDimensions, `data[${idx}].muvera`);
+      const rawMulti = entry.multi_vector;
+      if (!Array.isArray(rawMulti) || rawMulti.length === 0) {
+        throw new Error(`MULTIVECTOR_EMPTY: data[${idx}].multi_vector must be a non-empty array of patch vectors`);
+      }
+      const multiVector = rawMulti.map((patch, pIdx) =>
+        validateFiniteVector(patch, config.multiVectorDimensions, `data[${idx}].multi_vector[${pIdx}]`)
+      );
+      return {
+        muvera,
+        multiVector,
+        ...(typeof entry.token_count === 'number' ? { tokenCount: entry.token_count } : {}),
+      };
+    });
+
+    return {
+      items: parsedItems,
+      model: payload.model ?? config.model,
+      multiVectorDimensions: config.multiVectorDimensions,
+      muveraDimensions: config.muveraDimensions,
+    };
+  }
+
+  throw lastError ?? new Error('MULTIVECTOR_EMBEDDING_UNAVAILABLE: no multi-vector embedding endpoint answered');
+}

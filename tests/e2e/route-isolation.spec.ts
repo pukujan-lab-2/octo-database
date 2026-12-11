@@ -195,6 +195,8 @@ const TOOL_ARGUMENTS: Record<string, Record<string, unknown>> = {
   ingest_document: { title: 'probe', text: 'probe' },
   link_documents: { links: [{ fromDocumentId: randomUUID(), toDocumentId: randomUUID(), relation: 'cites' }] },
   unlink_documents: { relation: 'cites' },
+  create_prompt_version: { name: 'probe', system: 'probe' },
+  get_prompt: { name: 'probe' },
 };
 
 const mcpHeaders = (token: string) => ({

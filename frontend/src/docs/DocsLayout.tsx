@@ -1,51 +1,152 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowLeft, ArrowRight, Hexagon, Menu } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronRight,
+  Menu,
+  Moon,
+  Search,
+  Sun,
+} from "lucide-react";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { ThemeControls } from "@/components/portal/ThemeControls";
 import { REPOSITORY_URL } from "@/components/landing/links";
 import { useTheme } from "@/hooks/useTheme";
 import { cn } from "@/lib/utils";
-import { DOCS_SECTIONS, docNeighbours, type DocsPageEntry } from "@/docs/nav";
+import { DOCS_SECTIONS, DOCS_TOP_TABS, docNeighbours, type DocsPageEntry } from "@/docs/nav";
+import { DocsSearchDialog } from "@/docs/DocsSearchDialog";
 
-/** The sidebar's page list, shared by the desktop rail and the phone drawer. */
-function SidebarNav({ current, onNavigate }: { current: DocsPageEntry; onNavigate?: () => void }) {
+function OctoWordmark() {
   return (
-    <nav aria-label="Documentation" className="space-y-7">
-      {DOCS_SECTIONS.map((section) => (
-        <div key={section.label}>
-          <p className="eyebrow mb-2">{section.label}</p>
-          <ul className="space-y-0.5 border-l border-border">
-            {section.pages.map((page) => {
-              const active = page.slug === current.slug;
-              return (
-                <li key={page.href}>
-                  <Link
-                    to={page.href}
-                    onClick={onNavigate}
-                    aria-current={active ? "page" : undefined}
-                    className={cn(
-                      "-ml-px block border-l py-1 pl-4 text-[13px] leading-snug transition-colors",
-                      active
-                        ? "border-primary font-medium text-foreground"
-                        : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
-                    )}
-                  >
-                    {page.title}
-                  </Link>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-      ))}
+    <span className="inline-flex items-center gap-2.5">
+      <span className="relative block h-4 w-6 shrink-0" aria-hidden="true">
+        <span
+          className="absolute inset-0 bg-foreground"
+          style={{
+            clipPath:
+              "polygon(0 0, 67% 0, 67% 39%, 58% 39%, 58% 13%, 9% 13%, 9% 87%, 58% 87%, 58% 53%, 81% 53%, 81% 66%, 67% 66%, 67% 100%, 0 100%)",
+          }}
+        />
+        <span
+          className="absolute right-0 top-[59.5%] aspect-square w-[24%] -translate-y-1/2"
+          style={{ backgroundColor: "#D5F34F", boxShadow: "inset 0 0 0 1px rgba(18, 40, 35, 0.25)" }}
+        />
+      </span>
+      <span className="font-display text-lg font-extrabold tracking-[-0.05em] text-foreground">
+        octo
+      </span>
+    </span>
+  );
+}
+
+/** The left navigation rail with collapsible sections, shared by desktop and mobile drawer. */
+function SidebarNav({
+  current,
+  onNavigate,
+}: {
+  current: DocsPageEntry;
+  onNavigate?: () => void;
+}) {
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+
+  function toggleSection(label: string) {
+    setCollapsed((prev) => ({ ...prev, [label]: !prev[label] }));
+  }
+
+  return (
+    <nav aria-label="Documentation" className="space-y-6">
+      {DOCS_SECTIONS.map((section) => {
+        const isClosed = Boolean(collapsed[section.label]);
+        return (
+          <div key={section.label}>
+            <button
+              type="button"
+              onClick={() => toggleSection(section.label)}
+              aria-expanded={!isClosed}
+              className="mb-2 flex w-full items-center justify-between text-left"
+            >
+              <span className="font-display text-xs font-semibold uppercase tracking-[0.12em] text-foreground/80">
+                {section.label}
+              </span>
+              {isClosed ? (
+                <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+              )}
+            </button>
+            {!isClosed ? (
+              <ul className="space-y-0.5 border-l border-border">
+                {section.pages.map((page) => {
+                  const active = page.slug === current.slug;
+                  return (
+                    <li key={page.href}>
+                      <Link
+                        to={page.href}
+                        onClick={onNavigate}
+                        aria-current={active ? "page" : undefined}
+                        className={cn(
+                          "-ml-px block rounded-r-md border-l-2 py-1.5 pl-3.5 pr-2 text-[13px] leading-snug transition-colors",
+                          active
+                            ? "border-primary bg-primary/10 font-medium text-foreground"
+                            : "border-transparent text-muted-foreground hover:border-border hover:bg-muted/40 hover:text-foreground",
+                        )}
+                      >
+                        {page.title}
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : null}
+          </div>
+        );
+      })}
+
+      <div className="border-t border-border pt-5">
+        <p className="mb-2 font-display text-xs font-semibold uppercase tracking-[0.12em] text-foreground/80">
+          Ecosystem
+        </p>
+        <ul className="space-y-0.5 border-l border-border">
+          <li>
+            <a
+              href="/architecture"
+              onClick={onNavigate}
+              className="-ml-px flex items-center justify-between border-l-2 border-transparent py-1.5 pl-3.5 pr-2 text-[13px] leading-snug text-muted-foreground transition-colors hover:border-border hover:text-foreground"
+            >
+              <span>Architecture &amp; Stack</span>
+              <ArrowRight className="h-3 w-3 opacity-60" />
+            </a>
+          </li>
+          <li>
+            <a
+              href="/latest"
+              onClick={onNavigate}
+              className="-ml-px flex items-center justify-between border-l-2 border-transparent py-1.5 pl-3.5 pr-2 text-[13px] leading-snug text-muted-foreground transition-colors hover:border-border hover:text-foreground"
+            >
+              <span>Latest Releases</span>
+              <ArrowRight className="h-3 w-3 opacity-60" />
+            </a>
+          </li>
+          <li>
+            <a
+              href={REPOSITORY_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="-ml-px flex items-center justify-between border-l-2 border-transparent py-1.5 pl-3.5 pr-2 text-[13px] leading-snug text-muted-foreground transition-colors hover:border-border hover:text-foreground"
+            >
+              <span>GitHub Repository</span>
+              <ArrowUpRight className="h-3 w-3 opacity-60" />
+            </a>
+          </li>
+        </ul>
+      </div>
     </nav>
   );
 }
 
-/** Headings the current page rendered, for the "on this page" rail. Read from the
- *  DOM rather than duplicated per page, so a heading can never disagree with its
- *  own anchor. */
+/** Headings the current page rendered, for the "on this page" rail. */
 function useOutline(articleRef: React.RefObject<HTMLElement | null>, pageKey: string) {
   const [headings, setHeadings] = useState<{ id: string; text: string }[]>([]);
   const [activeId, setActiveId] = useState<string>("");
@@ -80,10 +181,8 @@ function useOutline(articleRef: React.RefObject<HTMLElement | null>, pageKey: st
   return { headings, activeId };
 }
 
-/** The docs shell: header, page rail, article, right-hand outline.
- *
- *  The rail collapses into a drawer below `lg` because a 390px screen cannot hold
- *  navigation and prose side by side. */
+/** The docs portal shell: sticky top bar with tabs + instant search + theme switch,
+ *  collapsible left rail, and article canvas. */
 export function DocsLayout({
   page,
   children,
@@ -95,27 +194,32 @@ export function DocsLayout({
   const articleRef = useRef<HTMLElement | null>(null);
   const { headings, activeId } = useOutline(articleRef, page.slug);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const { previous, next } = useMemo(() => docNeighbours(page.slug), [page.slug]);
+  const isOverview = page.slug === "";
 
   useEffect(() => {
     setDrawerOpen(false);
   }, [page.slug]);
 
-  const themeControls = (
-    <ThemeControls
-      design={theme.design}
-      onDesign={theme.setDesign}
-      isDark={theme.isDark}
-      onToggle={theme.toggleVariant}
-      compact
-    />
-  );
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen((open) => !open);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   return (
     <div className="min-h-dvh bg-background text-foreground">
+      <DocsSearchDialog open={searchOpen} onOpenChange={setSearchOpen} />
+
       <header className="sticky top-0 z-30 border-b border-border bg-background/95 backdrop-blur">
-        <div className="mx-auto flex w-full max-w-[88rem] items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex min-w-0 items-center gap-3">
+        <div className="mx-auto flex h-16 w-full max-w-[90rem] items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-4 lg:gap-7">
             <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
               <SheetTrigger asChild>
                 <button
@@ -128,56 +232,113 @@ export function DocsLayout({
               </SheetTrigger>
               <SheetContent side="left" className="w-[19rem] overflow-y-auto bg-background px-5 py-6">
                 <SheetTitle className="sr-only">Documentation</SheetTitle>
-                <Link to="/app" className="mb-8 flex items-center gap-2.5">
-                  <Hexagon className="h-5 w-5 text-foreground" strokeWidth={1.5} />
-                  <span className="font-display text-sm font-semibold uppercase tracking-[0.16em]">
-                    Octo
+                <a href="/" className="mb-6 flex items-center gap-2.5">
+                  <OctoWordmark />
+                  <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-muted-foreground">
+                    Docs
                   </span>
-                  <span aria-hidden="true" className="text-muted-foreground">
-                    /
-                  </span>
-                  <span className="text-sm text-muted-foreground">Docs</span>
-                </Link>
+                </a>
                 <SidebarNav current={page} onNavigate={() => setDrawerOpen(false)} />
               </SheetContent>
             </Sheet>
 
-            <Link to="/app" className="flex min-w-0 items-center gap-2.5">
-              <Hexagon className="hidden h-5 w-5 shrink-0 text-foreground sm:block" strokeWidth={1.5} />
-              <span className="whitespace-nowrap font-display text-sm font-semibold uppercase tracking-[0.16em]">
-                Octo
-              </span>
-              <span aria-hidden="true" className="text-muted-foreground">
-                /
-              </span>
-              <span className="truncate text-sm text-muted-foreground">Docs</span>
-            </Link>
+            <a href="/" className="flex shrink-0 items-center gap-2.5">
+              <OctoWordmark />
+            </a>
+
+            <nav aria-label="Documentation sections" className="hidden items-center gap-1 md:flex">
+              {DOCS_TOP_TABS.map((tab) => {
+                const active = tab.matchTab === page.tab;
+                const classes = cn(
+                  "relative rounded-md px-3 py-2 text-[13px] font-medium transition-colors",
+                  active
+                    ? "text-primary"
+                    : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                );
+                if (tab.external) {
+                  return (
+                    <a key={tab.label} href={tab.href} className={classes}>
+                      {tab.label}
+                    </a>
+                  );
+                }
+                return (
+                  <Link key={tab.label} to={tab.href} className={classes}>
+                    {tab.label}
+                    {active ? (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-x-3 -bottom-[13px] h-0.5 rounded-full bg-primary"
+                      />
+                    ) : null}
+                  </Link>
+                );
+              })}
+            </nav>
           </div>
 
-          <div className="flex shrink-0 items-center gap-3 sm:gap-5">
-            <a
-              href={REPOSITORY_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="hidden text-xs text-muted-foreground transition-colors hover:text-foreground sm:inline"
+          <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              aria-label="Search documentation"
+              className="inline-flex h-9 items-center gap-2.5 rounded-md border border-border bg-card px-2.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground sm:w-52 sm:justify-between sm:px-3"
             >
-              GitHub
-            </a>
-            {themeControls}
+              <span className="inline-flex items-center gap-2">
+                <Search className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden sm:inline">Search docs</span>
+              </span>
+              <kbd className="hidden rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline">
+                ⌘K
+              </kbd>
+            </button>
+
+            <button
+              type="button"
+              data-testid="theme-toggle"
+              onClick={theme.toggleVariant}
+              aria-label={theme.isDark ? "Switch to light mode" : "Switch to dark mode"}
+              title={theme.isDark ? "Light mode" : "Dark mode"}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors hover:text-foreground"
+            >
+              {theme.isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+
+            <Link
+              to="/app"
+              className="hidden px-2 text-[13px] font-medium text-muted-foreground transition-colors hover:text-foreground sm:inline-flex"
+            >
+              Log in
+            </Link>
+
+            <Link
+              to="/app"
+              className="inline-flex h-9 items-center gap-1.5 rounded-md px-3.5 text-[13px] font-semibold shadow-sm transition-transform hover:brightness-95 active:scale-[0.99]"
+              style={{ backgroundColor: "#D5F34F", color: "#122823" }}
+            >
+              Try Octo
+            </Link>
           </div>
         </div>
       </header>
 
-      <div className="mx-auto w-full max-w-[88rem] px-4 sm:px-6">
-        <div className="lg:grid lg:grid-cols-[15rem_minmax(0,1fr)] xl:grid-cols-[15rem_minmax(0,1fr)_13rem] lg:gap-10">
+      <div className="mx-auto w-full max-w-[90rem] px-4 sm:px-6">
+        <div
+          className={cn(
+            "lg:grid lg:gap-10",
+            isOverview
+              ? "lg:grid-cols-[15.5rem_minmax(0,1fr)]"
+              : "lg:grid-cols-[15.5rem_minmax(0,1fr)] xl:grid-cols-[15.5rem_minmax(0,1fr)_13rem]",
+          )}
+        >
           <aside className="hidden lg:block">
-            <div className="sticky top-[4.25rem] max-h-[calc(100dvh-5.25rem)] overflow-y-auto py-8 pr-2">
+            <div className="sticky top-16 max-h-[calc(100dvh-4rem)] overflow-y-auto py-8 pr-2">
               <SidebarNav current={page} />
             </div>
           </aside>
 
           <main className="min-w-0 py-8 lg:py-10">
-            <article ref={articleRef} className="max-w-3xl">
+            <article ref={articleRef} className={isOverview ? "max-w-5xl" : "max-w-3xl"}>
               {children}
             </article>
 
@@ -209,30 +370,32 @@ export function DocsLayout({
             </nav>
           </main>
 
-          <aside className="hidden xl:block">
-            {headings.length > 1 ? (
-              <div className="sticky top-[4.25rem] max-h-[calc(100dvh-5.25rem)] overflow-y-auto py-10">
-                <p className="eyebrow mb-2">On this page</p>
-                <ul className="space-y-1 border-l border-border">
-                  {headings.map((heading) => (
-                    <li key={heading.id}>
-                      <a
-                        href={`#${heading.id}`}
-                        className={cn(
-                          "-ml-px block border-l py-0.5 pl-3 text-[12px] leading-snug transition-colors",
-                          heading.id === activeId
-                            ? "border-primary text-foreground"
-                            : "border-transparent text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {heading.text}
-                      </a>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-          </aside>
+          {!isOverview ? (
+            <aside className="hidden xl:block">
+              {headings.length > 1 ? (
+                <div className="sticky top-16 max-h-[calc(100dvh-4rem)] overflow-y-auto py-10">
+                  <p className="eyebrow mb-2">On this page</p>
+                  <ul className="space-y-1 border-l border-border">
+                    {headings.map((heading) => (
+                      <li key={heading.id}>
+                        <a
+                          href={`#${heading.id}`}
+                          className={cn(
+                            "-ml-px block border-l py-0.5 pl-3 text-[12px] leading-snug transition-colors",
+                            heading.id === activeId
+                              ? "border-primary text-foreground"
+                              : "border-transparent text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {heading.text}
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </aside>
+          ) : null}
         </div>
       </div>
     </div>

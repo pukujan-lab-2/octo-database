@@ -498,7 +498,31 @@ export const OCTO_CAPABILITIES: CapabilityDescriptor[] = [
     path: '/api/workspaces/<id>/otel/v1/datasets/upload',
     requiredScope: 'write',
     description:
-      "Keep evaluation cases and results in the workspace's Phoenix with arize-phoenix-client pointed at /api/workspaces/<id>/otel. Open routes: v1/datasets (upload, list, get, examples, versions), v1/datasets/<id>/experiments, v1/experiments/<id> (get, json, csv, runs), v1/experiment_evaluations, v1/projects. Octo records what the workspace created and answers 404 for any other id; dataset names are private to the workspace. Delete and every other Phoenix route are not open.",
+      "Keep evaluation cases and results in the workspace's Phoenix with arize-phoenix-client pointed at /api/workspaces/<id>/otel. Open routes: v1/datasets (upload, list, get, examples, versions), v1/datasets/<id>/experiments, v1/experiments/<id> (get, json, csv, runs), v1/experiment_evaluations, v1/projects. Octo records what the workspace created and answers 404 for any other id; dataset names are private to the workspace.",
+  },
+  {
+    action: 'phoenix.prompts.read',
+    method: 'GET',
+    path: '/api/workspaces/<id>/otel/v1/prompts',
+    requiredScope: 'read',
+    description:
+      "List and read versioned Phoenix prompts isolated to this workspace's private prompt bucket (v1/prompts, v1/prompts/<name>/versions, v1/prompts/<name>/latest, v1/prompts/<name>/tags/<tag>, v1/prompt_versions/<id>, v1/prompt_versions/<id>/tags). Compatible with arize-phoenix-client pointed at /api/workspaces/<id>/otel.",
+  },
+  {
+    action: 'phoenix.prompts.write',
+    method: 'POST',
+    path: '/api/workspaces/<id>/otel/v1/prompts',
+    requiredScope: 'write',
+    description:
+      "Create versioned prompts, append immutable prompt versions, update metadata (PATCH v1/prompts/<name>), and attach release tags (e.g. production, staging) inside this workspace's isolated Phoenix prompt bucket.",
+  },
+  {
+    action: 'phoenix.prompts.delete',
+    method: 'DELETE',
+    path: '/api/workspaces/<id>/otel/v1/prompts/<name>',
+    requiredScope: 'delete',
+    description:
+      "Delete a workspace-owned Phoenix prompt or remove a tag from a workspace-owned prompt version.",
   },
   {
     action: 'traces.link',

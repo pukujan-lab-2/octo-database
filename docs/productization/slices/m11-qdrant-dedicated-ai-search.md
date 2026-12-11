@@ -96,3 +96,13 @@
 
 ### Hidden Holdout Suite
 - Maintained outside `octo-database` in `octo-machinery-hidden-holdouts.md` (Section M11: `M11-H1` through `M11-H6`).
+
+---
+
+## 4. End-to-End Live Verification Record (2026-12-10 – 2026-12-11)
+
+- **CI 4-Layer Pipeline:** Passed all required checks green against live PostgreSQL 16 + ArcadeDB + Qdrant `v1.20.3` containers, including TLA+ (TLC), 30/30 Quint checks, 500-step deterministic fault-injection simulator (`tests/unit/qdrant-fault-simulation.test.ts`), `EXPLAIN` query-plan index guard (`tests/e2e/qdrant-distributed.spec.ts`), Playwright browser suite, and all hygiene gates.
+- **Production Health & Backfill:** Verified `/health` healthy with **136,835 points** in `octo_chunks_v1` (~493 MiB RAM, zero published host ports) and **227×** hybrid search speedup on the largest workspace (`43.4s → 191ms`).
+- **Zero-Drift Audit:** `npm run qdrant:drift -- --repair` scanned all **34 active workspaces** with **0 drifted workspaces, 0 missing chunks, 0 orphaned points, and 0 dead-workspace points**.
+- **Live Multimodal Visual Search Verification:** Embedded a generated PNG test image via live `Qwen3-VL-Embedding-2B` (1024d), synced to Qdrant's `multimodal` space, queried by natural-language description under live RLS, retrieved the exact image (`modality: "image"`, similarity `0.692`, search `23ms`), and cleaned up cleanly; warm inference confirmed on both primary (`404ms`) and failover (`520ms`) GPU hosts.
+- **Full Research, Tradeoffs & Risk Register:** Recorded in [`docs/research/2026-12-10-qdrant-3engine-research-tradeoffs-and-build-record.md`](../../research/2026-12-10-qdrant-3engine-research-tradeoffs-and-build-record.md).

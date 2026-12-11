@@ -424,6 +424,84 @@ export class OctoApi {
     );
   }
 
+  listPrompts(input: { workspaceId: string; name?: string; limit?: number }): Promise<unknown> {
+    const params = new URLSearchParams();
+    if (input.name !== undefined) params.set('name', input.name);
+    if (input.limit !== undefined) params.set('limit', String(input.limit));
+    const qs = params.toString();
+    return this.request(
+      'GET',
+      `/api/workspaces/${encodeURIComponent(input.workspaceId)}/otel/v1/prompts${qs ? `?${qs}` : ''}`
+    );
+  }
+
+  createPromptVersion(input: {
+    workspaceId: string;
+    name: string;
+    promptDescription?: string;
+    promptMetadata?: Record<string, unknown>;
+    version: Record<string, unknown>;
+  }): Promise<unknown> {
+    return this.request(
+      'POST',
+      `/api/workspaces/${encodeURIComponent(input.workspaceId)}/otel/v1/prompts`,
+      {
+        prompt: {
+          name: input.name,
+          ...(input.promptDescription !== undefined ? { description: input.promptDescription } : {}),
+          ...(input.promptMetadata !== undefined ? { metadata: input.promptMetadata } : {}),
+        },
+        version: input.version,
+      }
+    );
+  }
+
+  getPrompt(input: { workspaceId: string; name?: string; tag?: string; versionId?: string }): Promise<unknown> {
+    const ws = encodeURIComponent(input.workspaceId);
+    if (input.versionId) {
+      return this.request('GET', `/api/workspaces/${ws}/otel/v1/prompt_versions/${encodeURIComponent(input.versionId)}`);
+    }
+    if (!input.name) throw new Error('Provide either name or versionId');
+    if (input.tag) {
+      return this.request(
+        'GET',
+        `/api/workspaces/${ws}/otel/v1/prompts/${encodeURIComponent(input.name)}/tags/${encodeURIComponent(input.tag)}`
+      );
+    }
+    return this.request('GET', `/api/workspaces/${ws}/otel/v1/prompts/${encodeURIComponent(input.name)}/latest`);
+  }
+
+  listPromptVersions(input: { workspaceId: string; name: string; limit?: number }): Promise<unknown> {
+    const qs = input.limit !== undefined ? `?limit=${input.limit}` : '';
+    return this.request(
+      'GET',
+      `/api/workspaces/${encodeURIComponent(input.workspaceId)}/otel/v1/prompts/${encodeURIComponent(input.name)}/versions${qs}`
+    );
+  }
+
+  tagPromptVersion(input: {
+    workspaceId: string;
+    versionId: string;
+    tag: string;
+    description?: string;
+  }): Promise<unknown> {
+    return this.request(
+      'POST',
+      `/api/workspaces/${encodeURIComponent(input.workspaceId)}/otel/v1/prompt_versions/${encodeURIComponent(input.versionId)}/tags`,
+      {
+        name: input.tag,
+        ...(input.description !== undefined ? { description: input.description } : {}),
+      }
+    );
+  }
+
+  deletePrompt(input: { workspaceId: string; name: string }): Promise<unknown> {
+    return this.request(
+      'DELETE',
+      `/api/workspaces/${encodeURIComponent(input.workspaceId)}/otel/v1/prompts/${encodeURIComponent(input.name)}`
+    );
+  }
+
   getUxAnalytics(input: { workspaceId: string }): Promise<unknown> {
     return this.request('GET', `/api/workspaces/${encodeURIComponent(input.workspaceId)}/ux-analytics`);
   }

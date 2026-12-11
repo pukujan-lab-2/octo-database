@@ -359,6 +359,49 @@ describe('Slice M12 — Qdrant Two-Stage MUVERA -> MaxSim & Metamorphic Invarian
     expect(capturedBodies).toHaveLength(100);
   });
 
+  it('micro-batches multi_vector upserts at 2 points/request so multi-page PDFs stay under Qdrant body limits', async () => {
+    const upsertSizes: number[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/points?wait=true')) {
+        const body = JSON.parse(String(init?.body));
+        upsertSizes.push((body.points ?? []).length);
+        return jsonResp({ result: { status: 'completed' } });
+      }
+      return jsonResp({ result: true }, 200);
+    }) as unknown as typeof fetch;
+
+    const client = new QdrantClient(makeQdrantConfig(), { fetchImpl: fetchMock });
+    const makePayload = () => ({
+      workspace_id: WS_A,
+      document_id: DOC_1,
+      document_version_id: VER_1,
+      collection: 'default',
+      modality: 'pdf_page',
+      title: 'Pitch Deck',
+      version_number: 1,
+      is_latest: true,
+      metadata: {},
+    });
+    const points = [
+      // 3 dense-only text chunks -> 1 dense batch of 3
+      ...Array.from({ length: 3 }, (_, i) => ({
+        id: `11111111-1111-4111-8111-00000000000${i}`,
+        vector: { text: unitVec(8, i) },
+        payload: { ...makePayload(), modality: 'text' },
+      })),
+      // 7 multi-vector PDF page chunks -> 4 micro-batches: 2, 2, 2, 1
+      ...Array.from({ length: 7 }, (_, i) => ({
+        id: `22222222-2222-4222-8222-00000000000${i}`,
+        vector: { muvera: unitVec(8, i), multi_vector: [unitVec(4, i), unitVec(4, i + 1)] },
+        payload: makePayload(),
+      })),
+    ];
+
+    expect(await client.upsertPoints(points)).toBe(10);
+    expect(upsertSizes).toEqual([3, 2, 2, 2, 1]);
+  });
+
   it('M12-MR-3: buildQdrantPointsFromRows routes colqwen3-muvera rows into muvera + multi_vector invariantly under shuffling', () => {
     const key1 = 'v1:cfg:0';
     const key2 = 'v1:cfg:1';

@@ -286,7 +286,7 @@ test.describe('Slice M11 Live Qdrant Cross-Service Validation', () => {
     //    then run searchWorkspaceMultiVectorWithQdrant under live RLS and prove exact MaxSim ranking,
     //    tenant isolation, and ghost-delete immunity against real Qdrant v1.20.3!
     const patch320 = (axis: number): number[] =>
-      Array.from({ length: 320 }, (_, i) => (i === axis % 320 ? 1 : 0));
+      Array.from({ length: 320 }, (_, i) => (i === axis % 320 ? 0.999 : 0.001));
     const ghostVisualId = randomUUID();
     await qdrant.upsertPoints([
       {

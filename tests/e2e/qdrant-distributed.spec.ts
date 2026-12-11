@@ -25,6 +25,7 @@ import { QdrantClient, loadQdrantConfigFromEnv } from '../../src/rag/qdrant-clie
 import { queryService, requestIdentity } from '../../src/server/db';
 import {
   checkAndRepairQdrantDrift,
+  searchWorkspaceMultiVectorWithQdrant,
   searchWorkspaceWithQdrant,
   syncVersionToQdrant,
 } from '../../src/server/qdrant-sync';
@@ -136,10 +137,12 @@ test.describe('Slice M11 Live Qdrant Cross-Service Validation', () => {
             vectors: {
               text: { size: number; distance: string; on_disk: boolean };
               multimodal: { size: number; distance: string; on_disk: boolean };
+              muvera: { size: number; distance: string; on_disk: boolean };
               multi_vector: {
                 size: number;
                 distance: string;
                 on_disk: boolean;
+                hnsw_config?: { m: number };
                 multivector_config: { comparator: string };
               };
             };
@@ -156,10 +159,16 @@ test.describe('Slice M11 Live Qdrant Cross-Service Validation', () => {
       distance: 'Cosine',
       on_disk: true,
     });
-    expect(colInfo.result.config.params.vectors.multi_vector).toMatchObject({
-      size: 128,
+    expect(colInfo.result.config.params.vectors.muvera).toMatchObject({
+      size: 1024,
       distance: 'Cosine',
       on_disk: true,
+    });
+    expect(colInfo.result.config.params.vectors.multi_vector).toMatchObject({
+      size: 320,
+      distance: 'Cosine',
+      on_disk: true,
+      hnsw_config: { m: 0 },
       multivector_config: { comparator: 'max_sim' },
     });
     expect(colInfo.result.config.quantization_config.scalar).toMatchObject({ type: 'int8', always_ram: true });
@@ -271,5 +280,89 @@ test.describe('Slice M11 Live Qdrant Cross-Service Validation', () => {
     );
     const planText = planRows.map((r) => r['QUERY PLAN']).join('\n');
     expect(planText).not.toMatch(/Seq Scan on chunks/i);
+
+    // 6. Slice M12 live two-stage MUVERA (1024d HNSW prefetch) -> ColQwen3 multi_vector (320d MaxSim) test:
+    //    Upsert real muvera + multi_vector points into wsA, wsB, and a ghost visual chunk in wsA,
+    //    then run searchWorkspaceMultiVectorWithQdrant under live RLS and prove exact MaxSim ranking,
+    //    tenant isolation, and ghost-delete immunity against real Qdrant v1.20.3!
+    const patch320 = (axis: number): number[] =>
+      Array.from({ length: 320 }, (_, i) => (i === axis % 320 ? 1 : 0));
+    const ghostVisualId = randomUUID();
+    await qdrant.upsertPoints([
+      {
+        id: wsA.chunkId,
+        vector: {
+          text: oneHot(7),
+          muvera: oneHot(11),
+          multi_vector: [patch320(3), patch320(19), patch320(42)],
+        },
+        payload: {
+          workspace_id: wsA.workspaceId,
+          document_id: wsA.documentId,
+          document_version_id: wsA.versionId,
+          collection: 'compliance',
+          modality: 'pdf_page',
+          title: 'EU Battery Compliance Spec',
+          version_number: 1,
+          is_latest: true,
+          metadata: { region: 'EU' },
+        },
+      },
+      {
+        id: wsB.chunkId,
+        vector: {
+          text: oneHot(7),
+          muvera: oneHot(11),
+          multi_vector: [patch320(3), patch320(19), patch320(42)],
+        },
+        payload: {
+          workspace_id: wsB.workspaceId,
+          document_id: wsB.documentId,
+          document_version_id: wsB.versionId,
+          collection: 'compliance',
+          modality: 'pdf_page',
+          title: 'Secret Workspace B Chart',
+          version_number: 1,
+          is_latest: true,
+          metadata: { region: 'EU' },
+        },
+      },
+      {
+        id: ghostVisualId,
+        vector: {
+          muvera: oneHot(11),
+          multi_vector: [patch320(3), patch320(19), patch320(42)],
+        },
+        payload: {
+          workspace_id: wsA.workspaceId,
+          document_id: randomUUID(),
+          document_version_id: randomUUID(),
+          collection: 'compliance',
+          modality: 'pdf_page',
+          title: 'Deleted Visual Ghost Chart',
+          version_number: 1,
+          is_latest: true,
+          metadata: { region: 'EU' },
+        },
+      },
+    ]);
+
+    const mvHitsA = await requestIdentity.run(
+      { principalId: wsA.principalId, workspaceId: wsA.workspaceId },
+      () =>
+        searchWorkspaceMultiVectorWithQdrant(
+          qdrant,
+          wsA.workspaceId,
+          oneHot(11),
+          [patch320(3), patch320(19)],
+          10
+        )
+    );
+    expect(mvHitsA).not.toBeNull();
+    expect(mvHitsA!.map((h) => h.chunkId)).toEqual([wsA.chunkId]);
+    // 2 matching query patches with cosine 1.0 -> MaxSim score ~2.0!
+    expect(mvHitsA![0]!.score).toBeGreaterThan(1.8);
+    // Clean up ghost visual chunk before afterEach.
+    await qdrant.deleteByPointIds([ghostVisualId]);
   });
 });

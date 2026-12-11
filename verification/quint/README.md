@@ -22,6 +22,7 @@ required `gates` CI job.
 | `RagDualSpaceRebuild.qnt` | Canonical `documents`/`document_versions`/`chunks` + derived `text`/`multimodal` embeddings + in-place `reembedChunksInPlace` + pre-limit filtered hybrid retrieval (`scripts/reembed-rag.ts`, `db/migrations/20261205010000_rag_v2_bm25_fallback.sql`). |
 | `FileDataPlaneCompression.qnt` | Selective Zstd L3 compression with shrink-only invariant + real SHA-256 round-trip integrity + two-phase direct presigned R2 uploads (`src/storage/compression.ts`, `src/routes/files.ts`, `src/server/present.ts`). |
 | `QdrantSyncIsolation.qnt` | PostgreSQL <-> Qdrant dedicated AI search sync boundary: tenant-fenced queries, live RLS hydration, durable retry queue convergence across outages, and canonical title re-read on rename retries (`src/rag/qdrant-client.ts`, `src/server/qdrant-sync.ts`, `src/server/db.ts`). |
+| `MuveraMultiVectorIsolation.qnt` | ColQwen3-4B + Official MUVERA two-stage visual search (`prefetch(muvera)` -> `MaxSim(multi_vector)`): double tenant fencing, ghost-delete immunity, strict no-text-reranker-on-visual boundary, offline GPU safe degradation, and atomic `muvera` + `multi_vector` point consistency (`src/rag/qdrant-client.ts`, `src/rag/embeddings.ts`, `src/routes/rag.ts`, `src/server/qdrant-sync.ts`). |
 
 ## Run
 
@@ -77,3 +78,11 @@ one specific guard to prove the spec catches the bug.
 | `QdrantSyncIsolation.qnt` | `QdrantSkipRlsHydrationBug` | `NoGhostDeletedChunkReturned` | `1` | Negative control: trusting Qdrant hits without live RLS Postgres hydration returns ghost deleted documents. |
 | `QdrantSyncIsolation.qnt` | `QdrantMissingTenantFilterBug` | `CrossWorkspaceQdrantIsolation` | `1` | Negative control: omitting `workspace_id` from Qdrant's filter breaches workspace isolation. |
 | `QdrantSyncIsolation.qnt` | `QdrantStaleRenamePayloadBug` | `CanonicalConvergenceAfterDrain` | `1` | Negative control: replaying a stale rename job payload instead of re-reading canonical Postgres regresses a newer document title. |
+| `MuveraMultiVectorIsolation.qnt` | `MuveraMultiVectorIsolation` | `NoCrossWorkspacePrefetchLeak` | `0` | Safe: Stage 1 `muvera` prefetch and Stage 2 `multi_vector` MaxSim never leak visual chunks across workspaces. |
+| `MuveraMultiVectorIsolation.qnt` | `MuveraMultiVectorIsolation` | `NoGhostDeletedVisualChunk` | `0` | Safe: live RLS hydration drops deleted visual chunks even if stale points linger in Qdrant. |
+| `MuveraMultiVectorIsolation.qnt` | `MuveraMultiVectorIsolation` | `VisualNeverSentToTextReranker` | `0` | Safe: visual multi-vector hits are ranked natively by ColQwen3 MaxSim and never sent to `BGE-Reranker`. |
+| `MuveraMultiVectorIsolation.qnt` | `MuveraMultiVectorIsolation` | `OfflineGpuSafeDegradation` | `0` | Safe: when the visual GPU runner is offline, `space: 'both'` degrades cleanly to text and `space: 'multimodal'` fails closed. |
+| `MuveraMultiVectorIsolation.qnt` | `MuveraMultiVectorIsolation` | `MuveraMultiVectorConsistency` | `0` | Safe: every upserted Qdrant visual point carries both `muvera` and `multi_vector` atomically. |
+| `MuveraMultiVectorIsolation.qnt` | `VisualSentToBgeRerankerBug` | `VisualNeverSentToTextReranker` | `1` | Negative control: passing visual multi-vector hits into `BGE-Reranker` breaches the reranker boundary. |
+| `MuveraMultiVectorIsolation.qnt` | `MissingPrefetchTenantFilterBug` | `NoCrossWorkspacePrefetchLeak` | `1` | Negative control: omitting `workspace_id` on Stage 1 `muvera` prefetch leaks cross-workspace visual candidates. |
+| `MuveraMultiVectorIsolation.qnt` | `SkipVisualRlsHydrationBug` | `NoGhostDeletedVisualChunk` | `1` | Negative control: skipping live RLS hydration after Stage 2 MaxSim returns ghost-deleted visual chunks. |

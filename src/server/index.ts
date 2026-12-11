@@ -7,6 +7,7 @@
 
 import { handleAnalyticsRoutes } from '../routes/analytics';
 import { handlePhoenixDatasetRoutes } from '../routes/phoenix-datasets';
+import { handlePhoenixPromptRoutes } from '../routes/phoenix-prompts';
 import { handlePhoenixSessionRoutes } from '../routes/phoenix-session';
 import { handleTracesRoutes } from '../routes/traces';
 import { handleUxAnalyticsRoutes } from '../routes/ux-analytics';
@@ -84,6 +85,7 @@ const ROUTES: RouteHandler[] = [
   handleAnalyticsRoutes,
   handleTracesRoutes,
   handlePhoenixDatasetRoutes,
+  handlePhoenixPromptRoutes,
   handlePhoenixSessionRoutes,
   handleUxAnalyticsRoutes,
   handleStaticRoutes,

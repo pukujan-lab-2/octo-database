@@ -11,6 +11,12 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import {
+  buildPhoenixPromptVersionData,
+  type PhoenixModelProvider,
+  type PhoenixPromptMessage,
+  type PhoenixTemplateFormat,
+} from '../lib/phoenix-prompts';
 import { OctoApi } from './client';
 
 type ToolCallResult = {
@@ -168,6 +174,12 @@ export const TOOL_SURFACES: Record<string, McpSurface | 'core'> = {
   read_traces: 'traces',
   record_eval_scores: 'traces',
   get_trace_link: 'traces',
+  list_prompts: 'traces',
+  create_prompt_version: 'traces',
+  get_prompt: 'traces',
+  list_prompt_versions: 'traces',
+  tag_prompt_version: 'traces',
+  delete_prompt: 'traces',
   get_ux_analytics: 'ux',
   enable_ux_analytics: 'ux',
   read_ux_analytics: 'ux',
@@ -201,7 +213,7 @@ const GUIDE_TOPICS: Record<string, string> = {
   analytics:
     'register_dataset registers immutable Parquet versions (append: true adds new date partitions to the newest one). DuckLake ACID snapshots track every append/compaction: list snapshots via GET /api/workspaces/<id>/datasets/<slug>/snapshots, compact small partitions into explicit Parquet Zstd via POST /api/workspaces/<id>/datasets/<slug>/compact, and time-travel with query_dataset using snapshotId or snapshotSeq. schedule_pg_export automatically exports a table from the workspace Postgres database into a Zstd Parquet dataset on a schedule (snapshot or incremental watermark append); run_pg_export triggers it immediately. query_dataset runs a named spec: the built-in job-failures-by-type-month@1, or a workspace spec ws:<slug>@<n> registered with register_analytics_spec, with its params. Poll get_analytics_query_status, then get_analytics_result. schedule_analytics runs a spec on an interval and writes rows into analytics.<table> in the workspace database. Example: {"workspaceId":"<ws>","dataset":"events","querySpec":"ws:daily@1","snapshotSeq":2,"params":{"since":"2026-01-01"}}',
   traces:
-    'A workspace has one Phoenix project, named after its slug. Send traces to POST /api/workspaces/<id>/otel/v1/traces (OTLP/HTTP, normal Octo key) and eval annotations to POST .../otel/v1/{span_annotations,trace_annotations,session_annotations}. Read traces back via MCP read_traces or HTTP GET /api/workspaces/<id>/otel/read/<resource> (also aliased at standard Phoenix GET /api/workspaces/<id>/otel/v1/projects/<slug-or-id>/<resource>): resource is spans, traces, sessions, span_annotations, trace_annotations, session_annotations or annotation_configs, and query passes through to Phoenix (limit, cursor, start_time, end_time, trace_id, span_id, name, status_code ...). record_eval_scores attaches scores to spans by span_id. get_trace_link returns the viewer URL (owner-only login); agents should use read_traces or HTTP /otel/read/spans instead. Workspace-fenced Phoenix datasets and experiments are also exposed under /api/workspaces/<id>/otel/v1/datasets and /otel/v1/experiments (point arize-phoenix-client at /api/workspaces/<id>/otel); prompts are not exposed. Example: {"workspaceId":"<ws>","resource":"spans","query":{"limit":20}}',
+    'A workspace has one Phoenix project, named after its slug. Send traces to POST /api/workspaces/<id>/otel/v1/traces (OTLP/HTTP, normal Octo key) and eval annotations to POST .../otel/v1/{span_annotations,trace_annotations,session_annotations}. Read traces back via MCP read_traces or HTTP GET /api/workspaces/<id>/otel/read/<resource> (also aliased at standard Phoenix GET /api/workspaces/<id>/otel/v1/projects/<slug-or-id>/<resource>): resource is spans, traces, sessions, span_annotations, trace_annotations, session_annotations or annotation_configs, and query passes through to Phoenix (limit, cursor, start_time, end_time, trace_id, span_id, name, status_code ...). record_eval_scores attaches scores to spans by span_id. get_trace_link returns the viewer URL (owner-only login); agents should use read_traces or HTTP /otel/read/spans instead. Workspace-fenced Phoenix datasets, experiments, AND versioned prompts are exposed under /api/workspaces/<id>/otel/v1/{datasets,experiments,prompts,prompt_versions} (point arize-phoenix-client at /api/workspaces/<id>/otel). Manage versioned prompts directly via MCP tools list_prompts, create_prompt_version, get_prompt (latest, tag, or versionId), list_prompt_versions, tag_prompt_version, and delete_prompt. Example: {"workspaceId":"<ws>","resource":"spans","query":{"limit":20}}',
   ux:
     "UX analytics is Umami: clicks, session replays (every form field masked) and heatmaps, one website per workspace. get_ux_analytics says whether it is on. An owner or admin turns it on with enable_ux_analytics (the app's domain) and adds the returned tracking tags to the app. read_ux_analytics reads it back: resource is stats, pageviews, metrics, events, sessions, replays or active; the window defaults to the last 7 days and takes startAt and endAt in milliseconds. A person opens the Umami UI from Services in the Octo app.",
   recipes:
@@ -255,6 +267,12 @@ export const TOOL_ACTIONS: Record<string, string> = {
   read_traces: 'traces.read',
   record_eval_scores: 'traces.ingest',
   get_trace_link: 'traces.link',
+  list_prompts: 'phoenix.prompts.read',
+  create_prompt_version: 'phoenix.prompts.write',
+  get_prompt: 'phoenix.prompts.read',
+  list_prompt_versions: 'phoenix.prompts.read',
+  tag_prompt_version: 'phoenix.prompts.write',
+  delete_prompt: 'phoenix.prompts.delete',
   get_ux_analytics: 'ux_analytics.status',
   enable_ux_analytics: 'ux_analytics.enable',
   read_ux_analytics: 'ux_analytics.read',
@@ -1360,6 +1378,188 @@ export function createOctoMcpServer(api: OctoApi, options: OctoMcpServerOptions 
     async ({ workspaceId }) => {
       try {
         return asText(await api.getTraceLink({ workspaceId }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  registerTool(
+    'list_prompts',
+    'List versioned Phoenix prompts isolated to this workspace. Optionally filter by exact prompt name. Read-only.',
+    {
+      workspaceId: z.string().describe('The workspace whose private prompt bucket to list'),
+      name: z.string().optional().describe('Optional exact prompt name filter'),
+      limit: z.number().int().min(1).max(1000).optional().describe('Maximum prompts to return'),
+    },
+    { workspaceId: '<workspace-uuid>' },
+    async ({ workspaceId, name, limit }) => {
+      try {
+        return asText(await api.listPrompts({ workspaceId, name, limit }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  registerTool(
+    'create_prompt_version',
+    "Create a new versioned prompt in this workspace's private Phoenix prompt bucket (or append a new immutable version if the prompt name already exists). Optionally attach a release tag (e.g. production, staging) immediately. Requires the write scope.",
+    {
+      workspaceId: z.string().describe('The workspace owning the prompt'),
+      name: z.string().describe('Prompt slug matching ^[a-z0-9]([_a-z0-9-]*[a-z0-9])?$, e.g. rag-answer'),
+      system: z.string().optional().describe('System prompt text (shorthand if messages is omitted)'),
+      user: z.string().optional().describe('User template text, e.g. Answer: {{question}} (shorthand if messages is omitted)'),
+      messages: z
+        .array(
+          z.object({
+            role: z.enum(['system', 'developer', 'user', 'assistant', 'model', 'ai', 'tool']),
+            content: z.string(),
+          })
+        )
+        .optional()
+        .describe('Explicit chat template messages (overrides system/user shorthands)'),
+      modelProvider: z
+        .enum([
+          'OPENAI',
+          'AZURE_OPENAI',
+          'ANTHROPIC',
+          'GOOGLE',
+          'DEEPSEEK',
+          'XAI',
+          'OLLAMA',
+          'AWS',
+          'CEREBRAS',
+          'FIREWORKS',
+          'GROQ',
+          'MOONSHOT',
+          'MINIMAX',
+          'PERPLEXITY',
+          'TOGETHER',
+          'ZAI',
+          'META',
+        ])
+        .optional()
+        .describe('Model provider (default: OPENAI)'),
+      modelName: z.string().optional().describe('Model name (default: gpt-4o-mini)'),
+      templateFormat: z.enum(['MUSTACHE', 'F_STRING', 'NONE']).optional().describe('Template syntax (default: MUSTACHE)'),
+      description: z.string().optional().describe('Version notes or change description'),
+      promptDescription: z.string().optional().describe('Prompt-level description'),
+      tag: z.string().optional().describe('Optional release tag to attach to the created version (e.g. production, staging)'),
+    },
+    {
+      workspaceId: '<workspace-uuid>',
+      name: 'rag-answer',
+      system: 'You answer strictly from the provided workspace sources.',
+      user: 'Question: {{question}}',
+      tag: 'staging',
+    },
+    async ({
+      workspaceId,
+      name,
+      system,
+      user,
+      messages,
+      modelProvider,
+      modelName,
+      templateFormat,
+      description,
+      promptDescription,
+      tag,
+    }) => {
+      try {
+        const version = buildPhoenixPromptVersionData({
+          messages: messages as PhoenixPromptMessage[] | undefined,
+          system,
+          user,
+          modelProvider: modelProvider as PhoenixModelProvider | undefined,
+          modelName,
+          templateFormat: templateFormat as PhoenixTemplateFormat | undefined,
+          description,
+        });
+        const created = (await api.createPromptVersion({
+          workspaceId,
+          name,
+          promptDescription,
+          version,
+        })) as { data?: { id?: string } };
+        if (tag && created?.data?.id) {
+          await api.tagPromptVersion({ workspaceId, versionId: created.data.id, tag });
+        }
+        return asText(tag ? { ...created, appliedTag: tag } : created);
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  registerTool(
+    'get_prompt',
+    "Fetch a prompt version from this workspace's private Phoenix prompt bucket by latest version, release tag (e.g. production), or explicit versionId. Read-only.",
+    {
+      workspaceId: z.string().describe('The workspace owning the prompt'),
+      name: z.string().optional().describe('Prompt name (required unless versionId is set)'),
+      tag: z.string().optional().describe('Optional release tag (e.g. production, staging); defaults to latest when omitted'),
+      versionId: z.string().optional().describe('Specific prompt version ID owned by this workspace'),
+    },
+    { workspaceId: '<workspace-uuid>', name: 'rag-answer', tag: 'production' },
+    async ({ workspaceId, name, tag, versionId }) => {
+      try {
+        return asText(await api.getPrompt({ workspaceId, name, tag, versionId }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  registerTool(
+    'list_prompt_versions',
+    "List immutable version history for a prompt in this workspace's private Phoenix prompt bucket. Read-only.",
+    {
+      workspaceId: z.string().describe('The workspace owning the prompt'),
+      name: z.string().describe('Prompt name'),
+      limit: z.number().int().min(1).max(1000).optional().describe('Maximum versions to return'),
+    },
+    { workspaceId: '<workspace-uuid>', name: 'rag-answer', limit: 20 },
+    async ({ workspaceId, name, limit }) => {
+      try {
+        return asText(await api.listPromptVersions({ workspaceId, name, limit }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  registerTool(
+    'tag_prompt_version',
+    'Attach or move a release tag (e.g. production, staging) on a workspace-owned Phoenix prompt version. Requires the write scope.',
+    {
+      workspaceId: z.string().describe('The workspace owning the prompt version'),
+      versionId: z.string().describe('Prompt version ID returned by create_prompt_version or list_prompt_versions'),
+      tag: z.string().describe('Release tag name matching ^[a-z0-9]([_a-z0-9-]*[a-z0-9])?$, e.g. production'),
+      description: z.string().optional().describe('Optional tag description'),
+    },
+    { workspaceId: '<workspace-uuid>', versionId: '<prompt-version-id>', tag: 'production' },
+    async ({ workspaceId, versionId, tag, description }) => {
+      try {
+        return asText(await api.tagPromptVersion({ workspaceId, versionId, tag, description }));
+      } catch (error) {
+        return asError(error);
+      }
+    }
+  );
+
+  registerTool(
+    'delete_prompt',
+    "Delete a prompt and its versions from this workspace's private Phoenix prompt bucket. Requires the delete scope.",
+    {
+      workspaceId: z.string().describe('The workspace owning the prompt'),
+      name: z.string().describe('Prompt name to delete'),
+    },
+    { workspaceId: '<workspace-uuid>', name: 'old-draft-prompt' },
+    async ({ workspaceId, name }) => {
+      try {
+        return asText(await api.deletePrompt({ workspaceId, name }));
       } catch (error) {
         return asError(error);
       }

@@ -6275,9 +6275,16 @@ export async function dbRegisterAnalyticsResult(input: {
 }
 
 
-export type PhoenixResourceKind = 'dataset' | 'version' | 'example' | 'experiment' | 'run';
+export type PhoenixResourceKind =
+  | 'dataset'
+  | 'version'
+  | 'example'
+  | 'experiment'
+  | 'run'
+  | 'prompt'
+  | 'prompt_version';
 
-/** Records which workspace made each Phoenix dataset, version, experiment or run. */
+/** Records which workspace made each Phoenix dataset, version, experiment, run, prompt or prompt version. */
 export async function dbRecordPhoenixResources(
   workspaceId: string,
   resources: Array<{ kind: PhoenixResourceKind; id: string }>
@@ -6298,6 +6305,19 @@ export async function dbRecordPhoenixResources(
       params
     );
   }
+}
+
+/** Removes a Phoenix ownership record when a workspace deletes a resource (e.g. a prompt). */
+export async function dbDeletePhoenixResource(
+  workspaceId: string,
+  kind: PhoenixResourceKind,
+  phoenixId: string
+): Promise<void> {
+  await query(
+    `DELETE FROM octo.phoenix_resources
+     WHERE workspace_id = $1 AND kind = $2 AND phoenix_id = $3`,
+    [workspaceId, kind, phoenixId]
+  );
 }
 
 /** True when this workspace made the Phoenix resource. Anyone else's id is not theirs to read. */

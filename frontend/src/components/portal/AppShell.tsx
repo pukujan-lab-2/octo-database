@@ -14,28 +14,34 @@ import {
   Images,
   KeyRound,
   LayoutDashboard,
+  LayoutGrid,
   LogOut,
+  Network,
   Plus,
   Shield,
   Workflow,
 } from "lucide-react";
 
 export type ViewId =
+  | "workspaces"
   | "overview"
   | "files"
   | "gallery"
   | "operations"
   | "analytics"
+  | "graph"
   | "services"
   | "access"
   | "vault";
 
 export const VIEWS: Array<{ id: ViewId; label: string; icon: typeof LayoutDashboard }> = [
+  { id: "workspaces", label: "Workspaces", icon: LayoutGrid },
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "files", label: "Files", icon: FolderOpen },
   { id: "gallery", label: "Gallery", icon: Images },
   { id: "operations", label: "Operations", icon: Workflow },
   { id: "analytics", label: "Analytics", icon: ChartColumn },
+  { id: "graph", label: "Graph", icon: Network },
   { id: "services", label: "Services", icon: Blocks },
   { id: "access", label: "Access", icon: Shield },
   { id: "vault", label: "Keys", icon: KeyRound },
@@ -204,6 +210,18 @@ export function AppShell({
                 </select>
                 <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               </div>
+
+              <Button
+                type="button"
+                size="sm"
+                variant={activeView === "workspaces" ? "secondary" : "outline"}
+                onClick={() => onViewChange("workspaces")}
+                aria-label="Browse all workspaces"
+                className="h-9 gap-1.5"
+              >
+                <LayoutGrid className="h-4 w-4" />
+                <span className="hidden md:inline">All ({workspaces.length})</span>
+              </Button>
 
               <Button type="button" size="sm" variant="outline" onClick={onNewWorkspace} aria-label="New Workspace" className="h-9 gap-1.5">
                 <Plus className="h-4 w-4" />

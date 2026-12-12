@@ -26,7 +26,7 @@ Octo runs as a three-container Docker Compose project on gravebuster:
                                       ▼
                           ┌───────────────────────┐
                           │  octo-db              │  internal only
-                          │  PG16 ParadeDB+VChord │  volume: octo-db-data
+                          │  PG16 ParadeDB+pgvec  │  volume: octo-db-data
                           └───────────────────────┘
 
                           ┌───────────────────────┐
@@ -37,7 +37,7 @@ Octo runs as a three-container Docker Compose project on gravebuster:
 
 - **`octo-web`** (`caddy:2-alpine`): Serves Vite static production assets from `/srv`, serves `/healthz` for container liveness, and reverse-proxies `/api/*` and `/health` to `octo-api:3001`.
 - **`octo-api`** (`node:22-bookworm-slim`): Platform server running `tsx src/server/index.ts`.
-- **`octo-db`** (`deploy/gravebuster/Dockerfile.db`, PG16 with `pg_search` BM25 + `vchord` RaBitQ + `pgvector` `halfvec(1024)`): Dedicated Postgres database with Supabase auth scaffolding and canonical migrations loaded on init (`shared_preload_libraries=pg_search,vchord`).
+- **`octo-db`** (`deploy/gravebuster/Dockerfile.db`, PG16 with `pg_search` BM25 + `pgvector` `halfvec(1024)`): Dedicated Postgres database with Supabase auth scaffolding and canonical migrations loaded on init (`shared_preload_libraries=pg_search`; `vchord` was removed in Phase 3 now that Qdrant serves all vector & multi-vector search).
 - **`octo-graph`** (`arcadedata/arcadedb:26.11.1`, Apache 2.0): Per-workspace, per-namespace property graph engine on the internal network only with no published port. Agents reach a graph only through Octo's mediated API/MCP, which derives the database name from the authenticated workspace and validated namespace slug (`octo_ws_<uuid_hex>__<namespace>`) and authenticates with per-DB `_ro`/`_rw` credentials stored encrypted in Postgres. The reserved `ledger` namespace is a rebuildable projection of the canonical epistemic ledger; app-owned namespaces persist on `octo-graph-data` and are backed up online via `BACKUP DATABASE`.
 
 ---

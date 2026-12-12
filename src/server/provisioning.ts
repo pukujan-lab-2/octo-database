@@ -145,10 +145,10 @@ const MAX_NAME_ATTEMPTS = 5;
  * Enables platform search/vector extensions in a freshly created workspace database,
  * as the privileged connection.
  *
- * Extensions such as `vector`, `vchord`, and `pg_search` are not *trusted* extensions,
+ * Extensions such as `vector` and `pg_search` are not *trusted* extensions,
  * so a `NOSUPERUSER` workspace role cannot create them itself ("permission denied to
  * create extension"). Enabling them here makes every workspace database ready for
- * vectors, disk-backed quantized vector search (VectorChord), and BM25 (ParadeDB).
+ * optional app-owned `pgvector` columns and ParadeDB BM25 keyword search.
  *
  * Best effort per extension: a cluster without an optional extension (e.g., stock
  * pgvector in CI) still provisions cleanly without failing.
@@ -159,7 +159,6 @@ async function enableWorkspaceExtensions(dbName: string): Promise<void> {
   const client = new pg.Client({ connectionString: url.toString(), connectionTimeoutMillis: 5000 });
   const extensions = [
     { name: 'vector', sql: 'CREATE EXTENSION IF NOT EXISTS vector' },
-    { name: 'vchord', sql: 'CREATE EXTENSION IF NOT EXISTS vchord CASCADE' },
     { name: 'pg_search', sql: 'CREATE EXTENSION IF NOT EXISTS pg_search' },
   ];
   try {

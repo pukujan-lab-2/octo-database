@@ -105,5 +105,5 @@ OCTO_GRAPH_URL=http://root:<password>@localhost:2480 npm run backup -- --arcaded
 
 ### Restoring from backup
 
-- **PostgreSQL:** restore `octo-<timestamp>.dump` into a PG16 cluster with ParadeDB + VectorChord (`deploy/gravebuster/Dockerfile.db`) using `pg_restore -U postgres -d postgres --clean --if-exists octo-<timestamp>.dump`.
+- **PostgreSQL:** restore `octo-<timestamp>.dump` into a PG16 cluster with ParadeDB + `pgvector` (`deploy/gravebuster/Dockerfile.db`) using `pg_restore -U postgres -d postgres --clean --if-exists octo-<timestamp>.dump`.
 - **ArcadeDB:** extract `octo-graph-<timestamp>.tar.gz` into `/home/arcadedb/backups` and restore a database with ArcadeDB's console (`RESTORE DATABASE file://...`), or rebuild the reserved `ledger` namespace directly from PostgreSQL via `POST /api/graph/project`.

@@ -246,11 +246,11 @@ export function DocsLayout({
               <OctoWordmark />
             </a>
 
-            <nav aria-label="Documentation sections" className="hidden items-center gap-1 md:flex">
+            <nav aria-label="Documentation sections" className="hidden shrink-0 items-center gap-1 lg:flex">
               {DOCS_TOP_TABS.map((tab) => {
                 const active = tab.matchTab === page.tab;
                 const classes = cn(
-                  "relative rounded-md px-3 py-2 text-[13px] font-medium transition-colors",
+                  "relative shrink-0 whitespace-nowrap rounded-md px-3 py-2 text-[13px] font-medium transition-colors",
                   active
                     ? "text-primary"
                     : "text-muted-foreground hover:bg-muted/50 hover:text-foreground",
@@ -282,7 +282,7 @@ export function DocsLayout({
               type="button"
               onClick={() => setSearchOpen(true)}
               aria-label="Search documentation"
-              className="inline-flex h-9 items-center gap-2.5 rounded-md border border-border bg-card px-2.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground sm:w-52 sm:justify-between sm:px-3"
+              className="inline-flex h-9 items-center gap-2.5 rounded-md border border-border bg-card px-2.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground sm:w-44 sm:justify-between sm:px-3 xl:w-52"
             >
               <span className="inline-flex items-center gap-2">
                 <Search className="h-3.5 w-3.5 shrink-0" />

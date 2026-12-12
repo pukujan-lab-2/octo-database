@@ -28,8 +28,7 @@ workspace holds what the project and its agents need:
 
 - **Its own Postgres database**: provisioned with the workspace and owned by its
   own role. Run SQL with an Octo key and no connection string, or connect with
-  any Postgres client. `pgvector`, VectorChord (`vchord` RaBitQ), and ParadeDB
-  (`pg_search` BM25) are enabled.
+  any Postgres client. `pgvector` and ParadeDB (`pg_search` BM25) are enabled.
 - **Search, multimodal retrieval, and graph (3-Engine Architecture)**: ingest
   text, PDFs, and images into collection- and metadata-filtered hybrid search
   powered by **Qdrant (Apache 2.0)** for fast disk-backed, quantized vector and
@@ -122,7 +121,7 @@ have no MCP tools. The UI is a client of the API.
 ## Deploying and running
 
 Octo runs as Docker Compose: a Caddy frontend, a Node API, **PostgreSQL 16**
-with ParadeDB (`pg_search`), VectorChord (`vchord`), and `pgvector`, **Qdrant**
+with ParadeDB (`pg_search`) and `pgvector`, **Qdrant**
 (Apache 2.0, dedicated AI search & multi-vector engine), and **ArcadeDB**
 (Apache 2.0, per-workspace property graphs), with an optional Cloudflare Tunnel
 connector. The live instance runs on the `octo-vps` server, where the overlay

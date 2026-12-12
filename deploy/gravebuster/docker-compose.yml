@@ -117,7 +117,7 @@ services:
     image: octo-db:${IMAGE_TAG:-latest}
     container_name: octo-db
     restart: unless-stopped
-    command: ["postgres", "-c", "shared_preload_libraries=pg_search,vchord"]
+    command: ["postgres", "-c", "shared_preload_libraries=pg_search"]
     # A workspace's provisioned database is meant to be connected to by an ordinary
     # Postgres client, but publishing this port would expose the whole cluster --
     # the control plane included -- to every interface, because Docker's port rules

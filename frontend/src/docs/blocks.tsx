@@ -155,12 +155,12 @@ export interface EndpointRow {
 export function EndpointTable({ rows }: { rows: EndpointRow[] }) {
   return (
     <div className="my-5 overflow-x-auto rounded-lg border border-border">
-      <table className="w-full min-w-[46rem] table-fixed border-collapse text-left text-xs">
+      <table className="w-full min-w-[34rem] table-fixed border-collapse text-left text-xs">
         <colgroup>
-          <col className="w-[21%]" />
+          <col className="w-[20%]" />
           <col className="w-[30%]" />
-          <col className="w-[8%]" />
-          <col className="w-[41%]" />
+          <col className="w-[11%]" />
+          <col className="w-[39%]" />
         </colgroup>
         <thead>
           <tr className="border-b border-border bg-muted/60">

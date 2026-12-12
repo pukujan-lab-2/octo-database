@@ -1,20 +1,7 @@
 FROM paradedb/paradedb:latest-pg16
 
-ARG VCHORD_VERSION=1.1.1
-
-USER root
-RUN set -eux; \
-    arch="$(dpkg --print-architecture)"; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends curl ca-certificates; \
-    curl -fsSL "https://github.com/tensorchord/VectorChord/releases/download/${VCHORD_VERSION}/postgresql-16-vchord_${VCHORD_VERSION}-1_${arch}.deb" \
-      -o /tmp/vchord.deb; \
-    apt-get install -y --no-install-recommends /tmp/vchord.deb; \
-    rm -f /tmp/vchord.deb; \
-    rm -rf /var/lib/apt/lists/*
-
 COPY deploy/gravebuster/initdb/00-supabase-auth-scaffold.sql /docker-entrypoint-initdb.d/00-supabase-auth-scaffold.sql
 COPY db/migrations/*.sql /docker-entrypoint-initdb.d/
 
 USER postgres
-CMD ["postgres", "-c", "shared_preload_libraries=pg_search,vchord"]
+CMD ["postgres", "-c", "shared_preload_libraries=pg_search"]

@@ -36,9 +36,37 @@ const adminUrl = process.env['OCTO_ADMIN_URL'] || '';
 const MAX_SLUG_PART = 40;
 const IDENTIFIER_PATTERN = /^[a-z0-9_]+$/;
 
+export function normalizeSlugBase(slug: string): string {
+  return (
+    slug
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, MAX_SLUG_PART) || 'ws'
+  );
+}
+
 export function deriveDatabaseNames(slug: string, suffix: string): { dbName: string; roleName: string } {
-  const base = slug.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, MAX_SLUG_PART) || 'ws';
+  const base = normalizeSlugBase(slug);
   return { dbName: `octo_ws_${base}_${suffix}`, roleName: `octo_ws_${base}_${suffix}_rw` };
+}
+
+/**
+ * True when `CREATE DATABASE` failed because the default template (`template1`)
+ * is unavailable — for example due to a glibc/OS collation version mismatch on
+ * `template1` after a base-image upgrade, or an active session holding `template1`
+ * open (`55006` object_in_use). Retrying with `TEMPLATE template0` bypasses
+ * `template1` while inheriting `template0`'s cluster encoding and locale.
+ */
+export function isDefaultTemplateUnavailable(err: unknown): boolean {
+  const code = (err as { code?: string } | null)?.code;
+  const message = err instanceof Error ? err.message : String(err ?? '');
+  if (code === '55006') return true;
+  if (/collation version mismatch/i.test(message)) return true;
+  if (/template1/i.test(message) && /template|collation|accessed by other users|incompatible/i.test(message)) {
+    return true;
+  }
+  return false;
 }
 
 /** Doubles embedded quotes so an interpolated identifier cannot break out. */
@@ -138,6 +166,17 @@ export interface ProvisionedDatabase {
   connectionString: string;
 }
 
+export interface ClusterDatabaseInspection {
+  dbExists: boolean;
+  roleExists: boolean;
+  ownerName: string | null;
+}
+
+/** Minimal queryable admin client seam for deterministic fault-injection tests. */
+export interface AdminQueryClient {
+  query<R extends pg.QueryResultRow = any>(text: string, values?: unknown[]): Promise<{ rows: R[] }>;
+}
+
 /** How many fresh suffixes to try before giving up on a name collision. */
 const MAX_NAME_ATTEMPTS = 5;
 
@@ -183,20 +222,45 @@ async function enableWorkspaceExtensions(dbName: string): Promise<void> {
   }
 }
 
+async function createDatabaseWithFallback(
+  client: AdminQueryClient,
+  dbName: string,
+  roleName: string
+): Promise<void> {
+  try {
+    await client.query(`CREATE DATABASE ${quoteIdent(dbName)} OWNER ${quoteIdent(roleName)}`);
+  } catch (err) {
+    if (!isDefaultTemplateUnavailable(err)) {
+      throw err;
+    }
+    console.warn(
+      `[provisioning] default template unavailable for ${dbName} (${err instanceof Error ? err.message : String(err)}); retrying with TEMPLATE template0`
+    );
+    await client.query(
+      `CREATE DATABASE ${quoteIdent(dbName)} OWNER ${quoteIdent(roleName)} TEMPLATE template0`
+    );
+  }
+}
+
 /**
  * Creates the role and database for a workspace and returns the client's
  * connection string. The caller writes the catalog row afterwards.
  *
  * The role is `NOSUPERUSER NOCREATEDB NOCREATEROLE` and owns only its own
  * database. `CONNECT` on that database is revoked from PUBLIC so only its owner
- * reaches it. The role can still open a session against the control database
- * (every role inherits PUBLIC's CONNECT there), but it holds no `USAGE` on the
- * `octo` schema and no table grants, so it can read and write no control-plane
- * data -- confinement there is privilege-based, not connection-based.
+ * reaches it. If `CREATE DATABASE` or subsequent permission DDL fails after
+ * `CREATE ROLE`, any partially created database and the newly created role are
+ * dropped before rethrowing so failed attempts leave no orphaned roles behind.
  */
-export async function provisionDatabase(slug: string): Promise<ProvisionedDatabase> {
-  const pool = getAdminPool();
-  const client = await pool.connect();
+export async function provisionDatabase(
+  slug: string,
+  deps?: { client?: AdminQueryClient; enableExtensions?: (dbName: string) => Promise<void> }
+): Promise<ProvisionedDatabase> {
+  const injectedClient = deps?.client;
+  const pooledClient = injectedClient ? null : await getAdminPool().connect();
+  const client: AdminQueryClient = injectedClient ?? pooledClient!;
+  const runExtensions = deps?.enableExtensions ?? enableWorkspaceExtensions;
+
   try {
     for (let attempt = 0; attempt < MAX_NAME_ATTEMPTS; attempt += 1) {
       const suffix = randomBytes(4).toString('hex');
@@ -216,17 +280,195 @@ export async function provisionDatabase(slug: string): Promise<ProvisionedDataba
       await client.query(
         `CREATE ROLE ${quoteIdent(roleName)} LOGIN PASSWORD ${quoteLiteral(password)} NOSUPERUSER NOCREATEDB NOCREATEROLE`
       );
-      await client.query(`CREATE DATABASE ${quoteIdent(dbName)} OWNER ${quoteIdent(roleName)}`);
-      await client.query(`REVOKE CONNECT ON DATABASE ${quoteIdent(dbName)} FROM PUBLIC`);
-      await client.query(`GRANT CONNECT ON DATABASE ${quoteIdent(dbName)} TO ${quoteIdent(roleName)}`);
-      await enableWorkspaceExtensions(dbName);
+
+      let dbCreated = false;
+      try {
+        await createDatabaseWithFallback(client, dbName, roleName);
+        dbCreated = true;
+        await client.query(`REVOKE CONNECT ON DATABASE ${quoteIdent(dbName)} FROM PUBLIC`);
+        await client.query(`GRANT CONNECT ON DATABASE ${quoteIdent(dbName)} TO ${quoteIdent(roleName)}`);
+      } catch (err) {
+        if (dbCreated) {
+          await client
+            .query(`DROP DATABASE IF EXISTS ${quoteIdent(dbName)} WITH (FORCE)`)
+            .catch((cleanupErr) => {
+              console.error(
+                `[provisioning] failed to clean up partial database ${dbName}:`,
+                cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+              );
+            });
+        }
+        await client.query(`DROP ROLE IF EXISTS ${quoteIdent(roleName)}`).catch((cleanupErr) => {
+          console.error(
+            `[provisioning] failed to clean up role ${roleName} after failed database creation:`,
+            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+          );
+        });
+        throw err;
+      }
+
+      await runExtensions(dbName);
 
       return { dbName, roleName, password, connectionString: buildConnectionString(roleName, password, dbName) };
     }
 
     throw new Error(`NAME_COLLISION: could not derive a unique database name for slug '${slug}'`);
   } finally {
-    client.release();
+    pooledClient?.release();
+  }
+}
+
+/** Inspects whether a cataloged database and its role actually exist on the cluster. */
+export async function inspectClusterDatabase(
+  dbName: string,
+  roleName: string,
+  clientOverride?: AdminQueryClient
+): Promise<ClusterDatabaseInspection> {
+  assertSafeName(dbName);
+  assertSafeName(roleName);
+  const pooledClient = clientOverride ? null : await getAdminPool().connect();
+  const client: AdminQueryClient = clientOverride ?? pooledClient!;
+  try {
+    const { rows } = await client.query<{
+      dbExists: boolean;
+      roleExists: boolean;
+      ownerName: string | null;
+    }>(
+      `SELECT
+         EXISTS(SELECT 1 FROM pg_database WHERE datname = $1) AS "dbExists",
+         EXISTS(SELECT 1 FROM pg_roles WHERE rolname = $2) AS "roleExists",
+         (SELECT pg_get_userbyid(d.datdba) FROM pg_database d WHERE d.datname = $1) AS "ownerName"`,
+      [dbName, roleName]
+    );
+    return (
+      rows[0] ?? {
+        dbExists: false,
+        roleExists: false,
+        ownerName: null,
+      }
+    );
+  } finally {
+    pooledClient?.release();
+  }
+}
+
+/**
+ * Finds cluster databases matching `octo_ws_<base>_<8-hex>` (owned by `<db>_rw`)
+ * that are not yet recorded in `octo.workspace_databases`, so an interrupted
+ * provisioning attempt can be recovered instead of blindly creating another DB.
+ */
+export async function findUncatalogedWorkspaceDatabases(
+  slug: string,
+  catalogedDbNames: Iterable<string>,
+  clientOverride?: AdminQueryClient
+): Promise<Array<{ dbName: string; roleName: string }>> {
+  const base = normalizeSlugBase(slug);
+  const pattern = `^octo_ws_${base}_[0-9a-f]{8}$`;
+  const cataloged = new Set(catalogedDbNames);
+  const pooledClient = clientOverride ? null : await getAdminPool().connect();
+  const client: AdminQueryClient = clientOverride ?? pooledClient!;
+  try {
+    const { rows } = await client.query<{ dbName: string; roleName: string }>(
+      `SELECT d.datname AS "dbName", r.rolname AS "roleName"
+       FROM pg_database d
+       JOIN pg_roles r ON r.oid = d.datdba
+       WHERE d.datname ~ $1
+         AND r.rolname = d.datname || '_rw'
+       ORDER BY d.datname ASC`,
+      [pattern]
+    );
+    return rows.filter((row) => !cataloged.has(row.dbName));
+  } finally {
+    pooledClient?.release();
+  }
+}
+
+/**
+ * Completes or repairs cluster-side setup for an already-created workspace
+ * database without dropping any data: ensures the owning role exists with
+ * `NOSUPERUSER NOCREATEDB NOCREATEROLE LOGIN`, sets a fresh password, enforces
+ * database ownership and `CONNECT` ACL confinement, and enables platform extensions.
+ */
+export async function recoverProvisionedDatabase(
+  dbName: string,
+  roleName: string,
+  deps?: { client?: AdminQueryClient; enableExtensions?: (dbName: string) => Promise<void> }
+): Promise<ProvisionedDatabase> {
+  assertSafeName(dbName);
+  assertSafeName(roleName);
+  const injectedClient = deps?.client;
+  const pooledClient = injectedClient ? null : await getAdminPool().connect();
+  const client: AdminQueryClient = injectedClient ?? pooledClient!;
+  const runExtensions = deps?.enableExtensions ?? enableWorkspaceExtensions;
+
+  try {
+    const state = await inspectClusterDatabase(dbName, roleName, client);
+    if (!state.dbExists) {
+      throw new Error(`PROVISIONED_DATABASE_MISSING: database '${dbName}' does not exist in cluster`);
+    }
+
+    const password = randomBytes(24).toString('base64url');
+    if (state.roleExists) {
+      await client.query(
+        `ALTER ROLE ${quoteIdent(roleName)} LOGIN PASSWORD ${quoteLiteral(password)} NOSUPERUSER NOCREATEDB NOCREATEROLE`
+      );
+    } else {
+      await client.query(
+        `CREATE ROLE ${quoteIdent(roleName)} LOGIN PASSWORD ${quoteLiteral(password)} NOSUPERUSER NOCREATEDB NOCREATEROLE`
+      );
+    }
+
+    if (state.ownerName !== roleName) {
+      await client.query(`ALTER DATABASE ${quoteIdent(dbName)} OWNER TO ${quoteIdent(roleName)}`);
+    }
+    await client.query(`REVOKE CONNECT ON DATABASE ${quoteIdent(dbName)} FROM PUBLIC`);
+    await client.query(`GRANT CONNECT ON DATABASE ${quoteIdent(dbName)} TO ${quoteIdent(roleName)}`);
+    await runExtensions(dbName);
+
+    return {
+      dbName,
+      roleName,
+      password,
+      connectionString: buildConnectionString(roleName, password, dbName),
+    };
+  } finally {
+    pooledClient?.release();
+  }
+}
+
+/**
+ * Non-destructively verifies an existing provisioned database and repairs its
+ * ownership, `CONNECT` grants, and extensions WITHOUT rotating its password, so
+ * idempotent retries preserve existing client credentials.
+ */
+export async function ensureProvisionedDatabasePermissions(
+  dbName: string,
+  roleName: string,
+  deps?: { client?: AdminQueryClient; enableExtensions?: (dbName: string) => Promise<void> }
+): Promise<void> {
+  assertSafeName(dbName);
+  assertSafeName(roleName);
+  const injectedClient = deps?.client;
+  const pooledClient = injectedClient ? null : await getAdminPool().connect();
+  const client: AdminQueryClient = injectedClient ?? pooledClient!;
+  const runExtensions = deps?.enableExtensions ?? enableWorkspaceExtensions;
+
+  try {
+    const state = await inspectClusterDatabase(dbName, roleName, client);
+    if (!state.dbExists) {
+      throw new Error(`PROVISIONED_DATABASE_MISSING: database '${dbName}' does not exist in cluster`);
+    }
+    if (!state.roleExists) {
+      throw new Error(`PROVISIONED_ROLE_MISSING: role '${roleName}' does not exist in cluster`);
+    }
+    if (state.ownerName !== roleName) {
+      await client.query(`ALTER DATABASE ${quoteIdent(dbName)} OWNER TO ${quoteIdent(roleName)}`);
+    }
+    await client.query(`REVOKE CONNECT ON DATABASE ${quoteIdent(dbName)} FROM PUBLIC`);
+    await client.query(`GRANT CONNECT ON DATABASE ${quoteIdent(dbName)} TO ${quoteIdent(roleName)}`);
+    await runExtensions(dbName);
+  } finally {
+    pooledClient?.release();
   }
 }
 

@@ -77,6 +77,7 @@ import {
   dbRenameDocument,
   dbReplaceChunksAndEmbeddings,
   dbUpsertDocumentVersion,
+  dbWorkspaceHasAudioChunks,
   DocumentLink,
   type RagDbFilter,
 } from '../server/db';
@@ -726,8 +727,8 @@ export async function handleRagRoutes(
       resolvedModality = modCheck.value;
     }
 
-    const needsText = querySpace === 'text' || querySpace === 'both';
-    const needsMultimodal = querySpace === 'multimodal' || querySpace === 'both';
+    const needsText = querySpace === 'text' || querySpace === 'both' || querySpace === 'all';
+    const needsMultimodal = querySpace === 'multimodal' || querySpace === 'both' || querySpace === 'all';
     const needsAudio = querySpace === 'audio';
 
     const embeddingConfig = needsText ? loadEmbeddingConfigFromEnv() : null;
@@ -738,7 +739,8 @@ export async function handleRagRoutes(
       return true;
     }
 
-    const audioEmbeddingConfig = needsAudio ? loadAudioEmbeddingConfigFromEnv() : null;
+    const audioEmbeddingConfig =
+      needsAudio || querySpace === 'all' ? loadAudioEmbeddingConfigFromEnv() : null;
     if (needsAudio) {
       const ws = await dbGetWorkspaceById(workspaceId);
       if (!ws?.audioSearchEnabled) {
@@ -752,6 +754,16 @@ export async function handleRagRoutes(
           error: 'AUDIO_EMBEDDING_NOT_CONFIGURED: set OCTO_AUDIO_EMBEDDING_URL to query the audio space',
         });
         return true;
+      }
+    }
+
+    // For `space: 'all'`, only wake the on-demand audio model when this
+    // workspace has audio enabled AND actually contains at least one audio chunk.
+    let runAudioInAll = false;
+    if (querySpace === 'all' && audioEmbeddingConfig) {
+      const ws = await dbGetWorkspaceById(workspaceId);
+      if (ws?.audioSearchEnabled && (await dbWorkspaceHasAudioChunks(workspaceId))) {
+        runAudioInAll = true;
       }
     }
 
@@ -799,6 +811,7 @@ export async function handleRagRoutes(
     let results: QueryMatch[] = [];
     let primaryVector: number[] = [];
     let multimodalDegraded = false;
+    let audioDegraded = false;
     let usedMultiVectorVisual = false;
     let textBranchReranked = false;
 
@@ -870,8 +883,19 @@ export async function handleRagRoutes(
         });
       }
     } else {
-      // space === 'both': embed text (required) and visual (fail-open with
-      // multimodalDegraded: true when the visual endpoint is unset or offline).
+      // space === 'both' or 'all': embed text (required), visual (fail-open with
+      // multimodalDegraded: true when offline), and—for 'all' when the workspace
+      // actually holds audio chunks—audio in parallel (fail-open with audioDegraded: true).
+      const audioEmbedPromise: Promise<number[] | null> =
+        runAudioInAll && audioEmbeddingConfig
+          ? embedAudioInputs(audioEmbeddingConfig, [{ text: queryText }], 'query')
+              .then((r) => r.vectors[0] ?? null)
+              .catch(() => {
+                audioDegraded = true;
+                return null;
+              })
+          : Promise.resolve(null);
+
       if (multiVectorConfig) {
         const textPromise = embedTexts(embeddingConfig!, [queryText]);
         const mvPromise: Promise<MultiVectorEmbeddingItem | null> = embedMultiVectorInputs(
@@ -885,11 +909,11 @@ export async function handleRagRoutes(
             return null;
           });
 
-        const [textEmb, mvItem] = await Promise.all([textPromise, mvPromise]);
+        const [textEmb, mvItem, audioVector] = await Promise.all([textPromise, mvPromise, audioEmbedPromise]);
         primaryVector = textEmb.vectors[0]!;
         usedMultiVectorVisual = true;
 
-        const [rawTextHits, visualHits] = await Promise.all([
+        const [rawTextHits, visualHits, audioHits] = await Promise.all([
           matchChunksHybridPreferred(workspaceId, queryText, primaryVector, candidateCount, {
             ...baseFilter,
             embeddingSpace: 'text',
@@ -904,11 +928,17 @@ export async function handleRagRoutes(
                 { ...baseFilter, embeddingSpace: 'multimodal' }
               )
             : Promise.resolve([]),
+          audioVector
+            ? matchChunksHybridPreferred(workspaceId, '', audioVector, candidateCount, {
+                ...baseFilter,
+                embeddingSpace: 'audio',
+              })
+            : Promise.resolve([]),
         ]);
 
         // Critical Phase 2 routing invariant: BGE-Reranker polishes ONLY the
-        // text branch; visual multi-vector hits are already late-interaction
-        // ranked by ColQwen3 MaxSim and are NEVER passed to BGE-Reranker.
+        // text branch; visual multi-vector hits and audio hits are NEVER passed
+        // to the text-only BGE-Reranker.
         let rankedTextHits: QueryMatch[] = rawTextHits;
         if (rerankConfig && queryText && rankedTextHits.length > 0) {
           const scores = await rerankScores(
@@ -923,8 +953,8 @@ export async function handleRagRoutes(
         }
 
         results =
-          visualHits.length > 0
-            ? fuseSpaceMatches(rankedTextHits, visualHits).slice(0, candidateCount)
+          visualHits.length > 0 || audioHits.length > 0
+            ? fuseSpaceMatches(rankedTextHits, visualHits, audioHits).slice(0, candidateCount)
             : rankedTextHits.slice(0, candidateCount);
       } else {
         const textPromise = embedTexts(embeddingConfig!, [queryText]);
@@ -940,28 +970,31 @@ export async function handleRagRoutes(
               return Promise.resolve(null);
             })();
 
-        const [textEmb, mmVector] = await Promise.all([textPromise, mmPromise]);
+        const [textEmb, mmVector, audioVector] = await Promise.all([textPromise, mmPromise, audioEmbedPromise]);
         primaryVector = textEmb.vectors[0]!;
 
-        if (mmVector) {
-          const [textHits, mmHits] = await Promise.all([
-            matchChunksHybridPreferred(workspaceId, queryText, primaryVector, candidateCount, {
-              ...baseFilter,
-              embeddingSpace: 'text',
-            }),
-            matchChunksHybridPreferred(workspaceId, queryText, mmVector, candidateCount, {
-              ...baseFilter,
-              embeddingSpace: 'multimodal',
-            }),
-          ]);
-          results = fuseSpaceMatches(textHits, mmHits).slice(0, candidateCount);
-        } else {
-          const textHits = await matchChunksHybridPreferred(workspaceId, queryText, primaryVector, candidateCount, {
+        const [textHits, mmHits, audioHits] = await Promise.all([
+          matchChunksHybridPreferred(workspaceId, queryText, primaryVector, candidateCount, {
             ...baseFilter,
             embeddingSpace: 'text',
-          });
-          results = textHits.slice(0, candidateCount);
-        }
+          }),
+          mmVector
+            ? matchChunksHybridPreferred(workspaceId, queryText, mmVector, candidateCount, {
+                ...baseFilter,
+                embeddingSpace: 'multimodal',
+              })
+            : Promise.resolve([]),
+          audioVector
+            ? matchChunksHybridPreferred(workspaceId, '', audioVector, candidateCount, {
+                ...baseFilter,
+                embeddingSpace: 'audio',
+              })
+            : Promise.resolve([]),
+        ]);
+        results =
+          mmHits.length > 0 || audioHits.length > 0
+            ? fuseSpaceMatches(textHits, mmHits, audioHits).slice(0, candidateCount)
+            : textHits.slice(0, candidateCount);
       }
     }
 
@@ -990,7 +1023,8 @@ export async function handleRagRoutes(
       const hasVisualCandidates = results.some((r) => r.modality && r.modality !== 'text');
       const useMultimodalReranker = Boolean(
         multimodalRerankConfig &&
-          (querySpace === 'multimodal' || (querySpace === 'both' && (hasVisualCandidates || !rerankConfig)))
+          (querySpace === 'multimodal' ||
+            ((querySpace === 'both' || querySpace === 'all') && (hasVisualCandidates || !rerankConfig)))
       );
 
       if (useMultimodalReranker && results.length > 0) {
@@ -1058,6 +1092,7 @@ export async function handleRagRoutes(
       mode: graph ? 'hybrid+graph' : 'hybrid',
       ...(hasActiveReranker ? { reranked } : {}),
       ...(multimodalDegraded ? { multimodalDegraded: true } : {}),
+      ...(audioDegraded ? { audioDegraded: true } : {}),
       matches: results,
     });
     return true;

@@ -1,4 +1,4 @@
-FROM paradedb/paradedb:latest-pg16
+FROM paradedb/paradedb:latest-pg16@sha256:0b80ebc50044a37cc9eeb59067c68f59f8e49af3f77f9f46740ab8d837fdd3f1
 
 COPY deploy/gravebuster/initdb/00-supabase-auth-scaffold.sql /docker-entrypoint-initdb.d/00-supabase-auth-scaffold.sql
 COPY db/migrations/*.sql /docker-entrypoint-initdb.d/

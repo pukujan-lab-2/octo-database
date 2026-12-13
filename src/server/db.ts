@@ -4048,6 +4048,33 @@ export async function dbListWorkspaceDatabases(workspaceIds: string[]): Promise<
   );
 }
 
+/**
+ * Every cataloged `db_name` across all workspaces on the trusted service pool,
+ * so partial-provisioning recovery never claims a database registered to another
+ * workspace that RLS hid from the current caller.
+ */
+export async function dbListCatalogedDatabaseNames(): Promise<string[]> {
+  const rows = await queryService<{ dbName: string }>(
+    'SELECT db_name AS "dbName" FROM octo.workspace_databases'
+  );
+  return rows.map((row) => row.dbName);
+}
+
+/**
+ * Slugs of other workspaces that do not yet have a `workspace_databases` catalog
+ * row, used to detect slug-prefix collisions before adopting an uncataloged DB.
+ */
+export async function dbListUnprovisionedWorkspaceSlugs(excludeWorkspaceId: string): Promise<string[]> {
+  const rows = await queryService<{ slug: string }>(
+    `SELECT w.slug
+     FROM octo.workspaces w
+     WHERE w.id <> $1
+       AND NOT EXISTS (SELECT 1 FROM octo.workspace_databases d WHERE d.workspace_id = w.id)`,
+    [excludeWorkspaceId]
+  );
+  return rows.map((row) => row.slug);
+}
+
 /** Records a provisioned database. Written last, so a failed provision leaves no row. */
 export async function dbInsertWorkspaceDatabase(
   id: string,

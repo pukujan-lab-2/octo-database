@@ -57,9 +57,14 @@ export interface WorkspaceQueryResult {
   truncated: boolean;
 }
 
-/** True for an error the statement itself raised (syntax, constraint, ...). */
+/** True for an error the statement itself raised (syntax, constraint, ...), excluding connect-time failures. */
 export function isSqlError(err: unknown): boolean {
-  return err instanceof DatabaseError;
+  return err instanceof DatabaseError && !(err as { connectFailure?: boolean }).connectFailure;
+}
+
+/** True when opening the workspace database session itself failed before running client SQL. */
+export function isWorkspaceConnectError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { connectFailure?: boolean }).connectFailure);
 }
 
 /** The Postgres SQLSTATE for an error, when there is one. */
@@ -77,7 +82,15 @@ export async function runWorkspaceQuery(req: WorkspaceQueryRequest): Promise<Wor
     query_timeout: req.timeoutMs + 5000,
   });
 
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (err) {
+    if (err && typeof err === 'object') {
+      (err as { connectFailure?: boolean }).connectFailure = true;
+    }
+    throw err;
+  }
+
   let opened = false;
   try {
     if (req.readOnly) {

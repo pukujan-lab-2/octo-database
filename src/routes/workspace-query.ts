@@ -9,8 +9,16 @@ import { decryptSecret, encryptSecret } from '../lib/mfa';
 import { authenticateRequest, keyWorkspaceMatches, requireScope, scopeDenied } from '../server/auth-context';
 import { dbGetWorkspaceDatabase, dbGetWorkspaceDatabaseCredential, dbGetWorkspaceMembership, dbSetWorkspaceDatabaseCredential } from '../server/db';
 import { readJsonObject, sendJson } from '../server/http';
-import { rotateRolePassword } from '../server/provisioning';
-import { DEFAULT_ROW_LIMIT, DEFAULT_STATEMENT_TIMEOUT_MS, isSqlError, MAX_ROW_LIMIT, runWorkspaceQuery } from '../server/query';
+import { provisioningConfigured, rotateRolePassword } from '../server/provisioning';
+import {
+  DEFAULT_ROW_LIMIT,
+  DEFAULT_STATEMENT_TIMEOUT_MS,
+  isSqlError,
+  isWorkspaceConnectError,
+  MAX_ROW_LIMIT,
+  runWorkspaceQuery,
+  sqlState,
+} from '../server/query';
 import { UUID_PATTERN } from '../server/runtime';
 import { IncomingMessage, ServerResponse } from 'http';
 
@@ -79,9 +87,10 @@ export async function handleWorkspaceQueryRoutes(
     }
 
     // The workspace role's password is stored encrypted. Databases provisioned
-    // before this surface existed have none stored -- rotate one now, which is the
-    // same role with a fresh credential, and keep it. A credential that cannot be
-    // read (or a secret key that is unset) throws and fails the request closed.
+    // before this surface existed (or recovered via catalog registration) have
+    // none stored -- rotate one now, which is the same role with a fresh
+    // credential, and keep it. A credential that cannot be read (or a secret key
+    // that is unset) throws and fails the request closed.
     const stored = await dbGetWorkspaceDatabaseCredential(workspaceId);
     let password: string;
     if (stored) {
@@ -96,19 +105,45 @@ export async function handleWorkspaceQueryRoutes(
         ? Math.min(rowLimit, MAX_ROW_LIMIT)
         : DEFAULT_ROW_LIMIT;
 
+    const queryRequest = {
+      dbName: database.dbName,
+      roleName: database.roleName,
+      sql,
+      params: Array.isArray(params) ? params : undefined,
+      readOnly: !requireScope(auth, 'write'),
+      rowLimit: limit,
+      timeoutMs: DEFAULT_STATEMENT_TIMEOUT_MS,
+    };
+
     try {
-      const result = await runWorkspaceQuery({
-        dbName: database.dbName,
-        roleName: database.roleName,
-        password,
-        sql,
-        params: Array.isArray(params) ? params : undefined,
-        readOnly: !requireScope(auth, 'write'),
-        rowLimit: limit,
-        timeoutMs: DEFAULT_STATEMENT_TIMEOUT_MS,
-      });
+      let result;
+      try {
+        result = await runWorkspaceQuery({ ...queryRequest, password });
+      } catch (err) {
+        // If a stored credential drifted out of sync with the cluster role after
+        // an interrupted recovery, rotate once and retry transparently.
+        if (
+          stored &&
+          isWorkspaceConnectError(err) &&
+          sqlState(err) === '28P01' &&
+          provisioningConfigured()
+        ) {
+          password = await rotateRolePassword(database.roleName);
+          await dbSetWorkspaceDatabaseCredential(workspaceId, encryptSecret(password));
+          result = await runWorkspaceQuery({ ...queryRequest, password });
+        } else {
+          throw err;
+        }
+      }
       sendJson(res, 200, result);
     } catch (err) {
+      if (isWorkspaceConnectError(err) && sqlState(err) === '3D000') {
+        sendJson(res, 503, {
+          error:
+            'PROVISIONED_DATABASE_MISSING: workspace database is registered in catalog but missing from cluster',
+        });
+        return true;
+      }
       // A statement the database rejected is the caller's problem, reported with
       // Postgres's own message; anything else is ours and reaches the outer handler.
       if (isSqlError(err)) {

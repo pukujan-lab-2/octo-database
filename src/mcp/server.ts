@@ -748,7 +748,7 @@ export function createOctoMcpServer(api: OctoApi, options: OctoMcpServerOptions 
       minSimilarity: z.number().min(-1).max(1).optional().describe('Minimum cosine similarity threshold (-1..1)'),
       minScore: z.number().min(0).optional().describe('Minimum fused RRF score threshold'),
       minRerankScore: z.number().optional().describe('Minimum reranker score threshold'),
-      space: z.enum(['text', 'multimodal', 'audio', 'both']).optional().describe('Embedding space to search (default: text; audio queries raw sound/music via EmbeddingGemma 2)'),
+      space: z.enum(['text', 'multimodal', 'audio', 'both', 'all']).optional().describe('Embedding space to search (default: text; both=text+visual; audio=sound/music via EmbeddingGemma 2; all=text+visual+audio in parallel, skipping audio automatically if the workspace has no audio files)'),
       imageUrl: z.string().optional().describe('Optional image URL for multimodal search'),
       includeMediaUrls: z.boolean().optional().describe('Attach short-lived signed /api/files/content URLs for chunks with mediaFileId'),
       rerank: z

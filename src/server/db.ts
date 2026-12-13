@@ -3834,7 +3834,7 @@ export async function dbGetWorkspaceById(workspaceId: string): Promise<{
   return rows[0] ?? null;
 }
 
-/** Toggles opt-in per-workspace audio search (`EmbeddingGemma 2` lane). */
+/** Toggles per-workspace audio search (`EmbeddingGemma 2` lane). */
 export async function dbSetWorkspaceAudioSearchEnabled(
   workspaceId: string,
   enabled: boolean
@@ -3842,6 +3842,19 @@ export async function dbSetWorkspaceAudioSearchEnabled(
   const rows = await query<{ id: string }>(
     `UPDATE octo.workspaces SET audio_search_enabled = $2 WHERE id = $1 RETURNING id`,
     [workspaceId, enabled]
+  );
+  return rows.length > 0;
+}
+
+/**
+ * Fast indexed check (`idx_chunks_workspace_modality`) for whether a workspace
+ * has at least one indexed audio chunk. Used by `space: 'all'` so workspaces
+ * with zero audio files never wake the on-demand audio embedding model.
+ */
+export async function dbWorkspaceHasAudioChunks(workspaceId: string): Promise<boolean> {
+  const rows = await query<{ exists: number }>(
+    `SELECT 1 AS exists FROM octo.chunks WHERE workspace_id = $1 AND modality = 'audio' LIMIT 1`,
+    [workspaceId]
   );
   return rows.length > 0;
 }

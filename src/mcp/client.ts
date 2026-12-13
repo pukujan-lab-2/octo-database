@@ -190,7 +190,7 @@ export class OctoApi {
     minSimilarity?: number;
     minScore?: number;
     minRerankScore?: number;
-    space?: 'text' | 'multimodal' | 'audio' | 'both';
+    space?: 'text' | 'multimodal' | 'audio' | 'both' | 'all';
     imageUrl?: string;
     includeMediaUrls?: boolean;
     graph?: boolean | { relations?: string[]; seeds?: number; hops?: 1 | 2 };

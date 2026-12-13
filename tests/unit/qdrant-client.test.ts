@@ -156,12 +156,16 @@ describe('QdrantClient', () => {
     const createCall = calls.find((c) => c.method === 'PUT' && c.url.endsWith('/collections/octo_chunks_v1'));
     expect(createCall).toBeDefined();
     expect(createCall!.headers['api-key']).toBe('my-key');
+    const expectedStage1Quant = {
+      binary: { encoding: 'two_bits', query_encoding: 'scalar8bits', always_ram: true },
+    };
     expect(createCall!.body).toMatchObject({
       on_disk_payload: true,
       vectors: {
-        text: { size: 1024, distance: 'Cosine', on_disk: true },
-        multimodal: { size: 1024, distance: 'Cosine', on_disk: true },
-        muvera: { size: 1024, distance: 'Cosine', on_disk: true },
+        text: { size: 1024, distance: 'Cosine', on_disk: true, quantization_config: expectedStage1Quant },
+        multimodal: { size: 1024, distance: 'Cosine', on_disk: true, quantization_config: expectedStage1Quant },
+        muvera: { size: 1024, distance: 'Cosine', on_disk: true, quantization_config: expectedStage1Quant },
+        audio: { size: 768, distance: 'Cosine', on_disk: true, quantization_config: expectedStage1Quant },
         multi_vector: {
           size: 128,
           distance: 'Cosine',
@@ -169,9 +173,6 @@ describe('QdrantClient', () => {
           hnsw_config: { m: 0 },
           multivector_config: { comparator: 'max_sim' },
         },
-      },
-      quantization_config: {
-        scalar: { type: 'int8', quantile: 0.99, always_ram: true },
       },
     });
 

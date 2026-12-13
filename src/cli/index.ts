@@ -136,7 +136,7 @@ Commands:
   whoami                Show authenticated principal, key scopes, and bound workspace
   workspaces            list | get [ws] | brief [ws]
   files                 list | upload <path> [--mime M] | download <fileId> [-o out] [--variant V] | delete <fileId>
-  rag                   query <text> [--collection C] [--space text|multimodal|both] [--limit N] [--media]
+  rag                   query <text> [--collection C] [--space text|multimodal|audio|both] [--limit N] [--media]
                         ingest --title <t> (--text <s> | --file <path>) [--collection C]
                         docs [--collection C] | delete <docId>
   sql <statement>       Run SQL against the workspace's provisioned Postgres database [--params JSON]
@@ -357,7 +357,7 @@ export async function runOctoCli(argv: string[], deps: OctoCliDeps = {}): Promis
         const ws = await resolveWorkspaceId();
         if (sub === 'query') {
           const queryText = positionals.slice(2).join(' ').trim();
-          if (!queryText) throw new CliUsageError('Usage: octo rag query "<question>" [--collection C] [--space text|multimodal|both]');
+          if (!queryText) throw new CliUsageError('Usage: octo rag query "<question>" [--collection C] [--space text|multimodal|audio|both]');
           const collection = flagString(flags, 'collection');
           const space = flagString(flags, 'space');
           const limitRaw = flagString(flags, 'limit');

@@ -251,10 +251,14 @@ export async function embedMultimodalInputs(
   throw lastError ?? new Error('MULTIMODAL_EMBEDDING_UNAVAILABLE: no multimodal embedding endpoint answered');
 }
 
-export const DEFAULT_MULTIVECTOR_MODEL = 'colqwen3-4b';
-export const DEFAULT_MULTIVECTOR_DIM = 320;
+export const DEFAULT_MULTIVECTOR_MODEL = 'pplx-embed-v2-late-0.6b';
+export const DEFAULT_MULTIVECTOR_DIM = 128;
 export const DEFAULT_MUVERA_DIM = 1024;
 export const DEFAULT_MULTIVECTOR_TIMEOUT_MS = 120_000;
+
+export const DEFAULT_AUDIO_EMBEDDING_MODEL = 'embeddinggemma-2';
+export const DEFAULT_AUDIO_EMBEDDING_DIM = 768;
+export const DEFAULT_AUDIO_EMBEDDING_TIMEOUT_MS = 120_000;
 
 export interface MultiVectorEmbeddingConfig {
   apiKey: string;
@@ -430,4 +434,128 @@ export async function embedMultiVectorInputs(
   }
 
   throw lastError ?? new Error('MULTIVECTOR_EMBEDDING_UNAVAILABLE: no multi-vector embedding endpoint answered');
+}
+
+export interface AudioEmbeddingConfig {
+  apiKey: string;
+  baseUrls: string[];
+  model: string;
+  dimensions: number;
+  timeoutMs?: number;
+}
+
+export interface AudioEmbeddingInput {
+  text?: string;
+  audioBase64?: string;
+  audioUrl?: string;
+  mimeType?: string;
+}
+
+export interface AudioEmbeddingResult {
+  vectors: number[][];
+  model: string;
+  dimensions: number;
+}
+
+/**
+ * Loads optional per-workspace EmbeddingGemma 2 (Apache 2.0, 768d) audio embedding config.
+ * Supports a comma-separated failover list (`OCTO_AUDIO_EMBEDDING_URL`).
+ */
+export function loadAudioEmbeddingConfigFromEnv(
+  env: NodeJS.ProcessEnv = process.env
+): AudioEmbeddingConfig | null {
+  const rawUrls = env['OCTO_AUDIO_EMBEDDING_URL'] ?? '';
+  const baseUrls = rawUrls
+    .split(',')
+    .map((u) => u.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  if (baseUrls.length === 0) return null;
+
+  const rawDim = env['OCTO_AUDIO_EMBEDDING_DIM'] ?? env['OCTO_QDRANT_AUDIO_DIM'];
+  const parsedDim = rawDim ? Number.parseInt(rawDim, 10) : Number.NaN;
+  const dimensions = Number.isFinite(parsedDim) && parsedDim > 0 ? parsedDim : DEFAULT_AUDIO_EMBEDDING_DIM;
+
+  const rawTimeout = env['OCTO_AUDIO_EMBEDDING_TIMEOUT_MS'];
+  const parsedTimeout = rawTimeout !== undefined ? Number(rawTimeout) : Number.NaN;
+  const timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : undefined;
+
+  return {
+    apiKey: env['OCTO_AUDIO_EMBEDDING_API_KEY'] ?? '',
+    baseUrls,
+    model:
+      (env['OCTO_AUDIO_EMBEDDING_MODEL'] ?? DEFAULT_AUDIO_EMBEDDING_MODEL).trim() ||
+      DEFAULT_AUDIO_EMBEDDING_MODEL,
+    dimensions,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  };
+}
+
+export async function embedAudioInputs(
+  config: AudioEmbeddingConfig,
+  items: AudioEmbeddingInput[],
+  inputType: 'document' | 'query' = 'query',
+  fetchImpl: typeof fetch = fetch
+): Promise<AudioEmbeddingResult> {
+  if (items.length === 0) {
+    return { vectors: [], model: config.model, dimensions: config.dimensions };
+  }
+
+  const formattedInputs = items.map((item) => {
+    if (item.audioBase64) {
+      const mime = item.mimeType || 'audio/wav';
+      return { audio_url: `data:${mime};base64,${item.audioBase64}`, ...(item.text ? { text: item.text } : {}) };
+    }
+    if (item.audioUrl) {
+      return { audio_url: item.audioUrl, ...(item.text ? { text: item.text } : {}) };
+    }
+    return item.text ?? '';
+  });
+
+  const timeoutMs = config.timeoutMs ?? DEFAULT_AUDIO_EMBEDDING_TIMEOUT_MS;
+  let lastError: Error | null = null;
+
+  for (const baseUrl of config.baseUrls) {
+    const endpoint = baseUrl.endsWith('/embeddings') ? baseUrl : `${baseUrl}/embeddings`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (config.apiKey) headers['Authorization'] = `Bearer ${config.apiKey}`;
+
+    let response: Response;
+    try {
+      response = await fetchImpl(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ model: config.model, input: formattedInputs, input_type: inputType }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      continue;
+    }
+
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '');
+      lastError = new Error(`AUDIO_EMBEDDING_ERROR: ${response.status} ${detail.slice(0, 200)}`);
+      continue;
+    }
+
+    const payload = (await response.json()) as {
+      data?: Array<{ embedding?: unknown }>;
+      model?: string;
+    };
+    const rawData = payload.data ?? [];
+    if (rawData.length !== items.length) {
+      throw new Error(`AUDIO_EMBEDDING_COUNT_MISMATCH: requested ${items.length}, received ${rawData.length}`);
+    }
+
+    const vectors = rawData.map((entry, idx) =>
+      validateFiniteVector(entry.embedding, config.dimensions, `audio[${idx}]`)
+    );
+    return {
+      vectors,
+      model: payload.model ?? config.model,
+      dimensions: config.dimensions,
+    };
+  }
+
+  throw lastError ?? new Error('AUDIO_EMBEDDING_UNAVAILABLE: no audio embedding endpoint answered');
 }

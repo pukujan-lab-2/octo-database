@@ -11,7 +11,7 @@ import { deleteUmamiWebsite, umamiConfigured } from '../lib/umami';
 import { authenticateRequest, effectiveWorkspaceRole, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
 import { autoProvisionWorkspaceDatabase, ensureWorkspaceDatabase } from '../server/auto-provision';
 import { confirmGate } from '../server/confirm';
-import { dbCountTransientFiles, dbCreateWorkspaceAtomic, dbDeleteWorkspaceAtomic, dbGetAuthorizedWorkspaces, dbGetWorkspaceBrief, dbGetWorkspaceById, dbGetWorkspaceDatabase, dbGetWorkspaceMembership, dbGetWorkspaceUmami, dbListGraphNamespaces, dbListWorkspaceDatabases, dbListWorkspaceStorageKeys, dbRecordActivity, dbRecordOpsEvent, dbSetWorkspaceBrief, query } from '../server/db';
+import { dbCountTransientFiles, dbCreateWorkspaceAtomic, dbDeleteWorkspaceAtomic, dbGetAuthorizedWorkspaces, dbGetWorkspaceBrief, dbGetWorkspaceById, dbGetWorkspaceDatabase, dbGetWorkspaceMembership, dbGetWorkspaceUmami, dbListGraphNamespaces, dbListWorkspaceDatabases, dbListWorkspaceStorageKeys, dbRecordActivity, dbRecordOpsEvent, dbSetWorkspaceAudioSearchEnabled, dbSetWorkspaceBrief, query } from '../server/db';
 import { readJsonObject, sendJson } from '../server/http';
 import { databaseSizes, dropProvisionedDatabase, provisioningConfigured } from '../server/provisioning';
 import { graphClient, qdrantClient, UUID_PATTERN } from '../server/runtime';
@@ -311,32 +311,63 @@ export async function handleWorkspacesRoutes(
       return true;
     }
     const parsed = await readJsonObject(req);
-    if (parsed.brief !== null && typeof parsed.brief !== 'string') {
-      sendJson(res, 400, { error: 'BAD_REQUEST: brief must be a string, or null to clear it' });
+    const hasBrief = Object.prototype.hasOwnProperty.call(parsed, 'brief');
+    const hasAudioToggle = Object.prototype.hasOwnProperty.call(parsed, 'audioSearchEnabled');
+    if (!hasBrief && !hasAudioToggle) {
+      sendJson(res, 400, { error: 'BAD_REQUEST: provide brief and/or audioSearchEnabled' });
       return true;
     }
-    const text = typeof parsed.brief === 'string' ? parsed.brief.trim() : '';
-    if (text.length > BRIEF_MAX_CHARS) {
-      sendJson(res, 400, {
-        error: `BRIEF_TOO_LONG: the brief is ${text.length} characters; the limit is ${BRIEF_MAX_CHARS}`,
-      });
+    if (hasAudioToggle && typeof parsed.audioSearchEnabled !== 'boolean') {
+      sendJson(res, 400, { error: 'BAD_REQUEST: audioSearchEnabled must be a boolean' });
       return true;
     }
     const keyName = auth.apiKey?.name ?? null;
-    const saved = await dbSetWorkspaceBrief(workspaceId, text || null, auth.principal.id, keyName);
-    if (!saved) {
-      sendJson(res, 404, { error: 'WORKSPACE_NOT_FOUND' });
-      return true;
+    let briefPayload: Record<string, unknown> = {};
+    if (hasBrief) {
+      if (parsed.brief !== null && typeof parsed.brief !== 'string') {
+        sendJson(res, 400, { error: 'BAD_REQUEST: brief must be a string, or null to clear it' });
+        return true;
+      }
+      const text = typeof parsed.brief === 'string' ? parsed.brief.trim() : '';
+      if (text.length > BRIEF_MAX_CHARS) {
+        sendJson(res, 400, {
+          error: `BRIEF_TOO_LONG: the brief is ${text.length} characters; the limit is ${BRIEF_MAX_CHARS}`,
+        });
+        return true;
+      }
+      const saved = await dbSetWorkspaceBrief(workspaceId, text || null, auth.principal.id, keyName);
+      if (!saved) {
+        sendJson(res, 404, { error: 'WORKSPACE_NOT_FOUND' });
+        return true;
+      }
+      await dbRecordActivity(
+        workspaceId,
+        'workspace.brief_updated',
+        text ? 'Room brief updated' : 'Room brief cleared',
+        null,
+        auth.principal.id,
+        { keyName, length: text.length }
+      );
+      briefPayload = { ...saved };
     }
-    await dbRecordActivity(
-      workspaceId,
-      'workspace.brief_updated',
-      text ? 'Room brief updated' : 'Room brief cleared',
-      null,
-      auth.principal.id,
-      { keyName, length: text.length }
-    );
-    sendJson(res, 200, { workspaceId, ...saved });
+    if (hasAudioToggle) {
+      const enabled = parsed.audioSearchEnabled as boolean;
+      const updated = await dbSetWorkspaceAudioSearchEnabled(workspaceId, enabled);
+      if (!updated) {
+        sendJson(res, 404, { error: 'WORKSPACE_NOT_FOUND' });
+        return true;
+      }
+      await dbRecordActivity(
+        workspaceId,
+        'workspace.audio_search_updated',
+        enabled ? 'Opt-in audio search enabled' : 'Opt-in audio search disabled',
+        null,
+        auth.principal.id,
+        { keyName, audioSearchEnabled: enabled }
+      );
+      briefPayload = { ...briefPayload, audioSearchEnabled: enabled };
+    }
+    sendJson(res, 200, { workspaceId, ...briefPayload });
     return true;
   }
 

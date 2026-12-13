@@ -261,9 +261,10 @@ describe('Slice M12 — Multi-Vector + MUVERA Client & Failover', () => {
       multiVectorDimensions: DEFAULT_MULTIVECTOR_DIM,
       muveraDimensions: DEFAULT_MUVERA_DIM,
     });
-    expect(DEFAULT_MULTIVECTOR_DIM).toBe(320);
+    expect(DEFAULT_MULTIVECTOR_MODEL).toBe('pplx-embed-v2-late-0.6b');
+    expect(DEFAULT_MULTIVECTOR_DIM).toBe(128);
     expect(DEFAULT_MUVERA_DIM).toBe(1024);
-    expect(DEFAULT_QDRANT_MULTIVECTOR_DIM).toBe(320);
+    expect(DEFAULT_QDRANT_MULTIVECTOR_DIM).toBe(128);
     expect(DEFAULT_QDRANT_MUVERA_DIM).toBe(1024);
     expect(DEFAULT_MULTIVECTOR_TIMEOUT_MS).toBe(120_000);
   });

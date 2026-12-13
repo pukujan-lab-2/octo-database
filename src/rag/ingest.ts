@@ -11,9 +11,11 @@
 import { CompressionAlgorithm, decompressFromStorage } from '../storage/compression';
 import type { ObjectStore } from '../storage/object-store';
 import {
+  embedAudioInputs,
   embedMultimodalInputs,
   embedMultiVectorInputs,
   embedTexts,
+  type AudioEmbeddingConfig,
   type EmbeddingConfig,
   type MultimodalEmbeddingConfig,
   type MultimodalInput,
@@ -32,14 +34,27 @@ export const RAG_CHUNKER = 'paragraph-aware-v2';
 export const RAG_PDF_CHUNKER = 'page-passages-v1';
 export const RAG_MULTIMODAL_CHUNKER = 'multimodal-asset-v1';
 export const RAG_PDF_MULTIMODAL_CHUNKER = 'pdf-page-multimodal-v1';
-export const RAG_MULTIVECTOR_IMAGE_CHUNKER = 'colqwen3-muvera-image-v1';
-export const RAG_MULTIVECTOR_PDF_CHUNKER = 'colqwen3-muvera-pdf-v1';
+export const RAG_MULTIVECTOR_IMAGE_CHUNKER = 'pplx-v2-late-muvera-image-v1';
+export const RAG_MULTIVECTOR_PDF_CHUNKER = 'pplx-v2-late-muvera-pdf-v1';
+export const RAG_AUDIO_CHUNKER = 'embeddinggemma2-audio-v1';
 export const RAG_CHUNK_SIZE = 800;
 export const RAG_CHUNK_OVERLAP = 100;
 const EMBED_BATCH = 32;
 const MULTIMODAL_EMBED_BATCH = 8;
 const MULTIVECTOR_EMBED_BATCH = 4;
 const INDEXABLE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const INDEXABLE_AUDIO_MIMES = new Set([
+  'audio/wav',
+  'audio/x-wav',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/flac',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/x-m4a',
+  'audio/m4a',
+  'audio/webm',
+]);
 
 export function ragChunkConfig(embedding: EmbeddingConfig, chunker = RAG_CHUNKER): ChunkConfig {
   return {
@@ -74,6 +89,20 @@ export function ragMultiVectorChunkConfig(
     model: multiVector.model,
     modelVersion: RAG_MODEL_VERSION,
     dimensions: multiVector.muveraDimensions,
+    chunker,
+    chunkSize: RAG_CHUNK_SIZE,
+    chunkOverlap: 0,
+  };
+}
+
+export function ragAudioChunkConfig(
+  audio: AudioEmbeddingConfig,
+  chunker = RAG_AUDIO_CHUNKER
+): ChunkConfig {
+  return {
+    model: audio.model,
+    modelVersion: RAG_MODEL_VERSION,
+    dimensions: audio.dimensions,
     chunker,
     chunkSize: RAG_CHUNK_SIZE,
     chunkOverlap: 0,
@@ -116,6 +145,11 @@ export function isPdf(mimeType: string): boolean {
 /** Whether a file of this type is an image supported for multimodal indexing. */
 export function isIndexableImage(mimeType: string): boolean {
   return INDEXABLE_IMAGE_MIMES.has(normalizeMimeType(mimeType));
+}
+
+/** Whether a file of this type is an audio file supported for opt-in audio indexing. */
+export function isIndexableAudio(mimeType: string): boolean {
+  return INDEXABLE_AUDIO_MIMES.has(normalizeMimeType(mimeType));
 }
 
 /** Whether a file of this type can be indexed for text document search. */
@@ -266,6 +300,8 @@ export interface RagIngestDeps {
   embedding: EmbeddingConfig | null;
   multimodalEmbedding?: MultimodalEmbeddingConfig | null;
   multiVectorEmbedding?: MultiVectorEmbeddingConfig | null;
+  audioEmbedding?: AudioEmbeddingConfig | null;
+  isAudioSearchEnabled?: (workspaceId: string) => Promise<boolean>;
   reader: ReaderConfig | null;
   loadFile: (
     workspaceId: string,
@@ -279,7 +315,7 @@ export interface RagIngestDeps {
   ensureConfig: (
     workspaceId: string,
     config: ChunkConfig,
-    embeddingSpace?: 'text' | 'multimodal'
+    embeddingSpace?: 'text' | 'multimodal' | 'audio'
   ) => Promise<string>;
   upsertVersion: (input: {
     workspaceId: string;
@@ -299,7 +335,7 @@ export interface RagIngestDeps {
     configId: string,
     chunks: IngestChunk[],
     vectors: number[][],
-    embeddingSpace?: 'text' | 'multimodal',
+    embeddingSpace?: 'text' | 'multimodal' | 'audio',
     multiVectorsByChunkKey?: Map<string, number[][]>
   ) => Promise<number>;
   recordOpsNote?: (note: RagIngestOpsNote) => Promise<void>;
@@ -357,6 +393,94 @@ export async function runRagIngestJob(
   const title =
     typeof job.payload['title'] === 'string' && job.payload['title'] ? job.payload['title'] : file.name;
   const docOptions = extractPayloadDocOptions(job.payload);
+
+  // Audio files (WAV, MP3, FLAC, OGG, M4A, WebM) index into the opt-in `audio`
+  // lane (`EmbeddingGemma 2`, 768d) ONLY when the workspace opted in.
+  if (isIndexableAudio(file.mimeType)) {
+    const audioEnabled = deps.isAudioSearchEnabled ? await deps.isAudioSearchEnabled(job.workspaceId) : false;
+    if (!audioEnabled) {
+      return {
+        ok: true,
+        detail: `skipped audio indexing for ${file.name}: opt-in audio search is disabled for this workspace`,
+      };
+    }
+    const audioCfg = deps.audioEmbedding ?? null;
+    if (!audioCfg) {
+      await deps.recordOpsNote?.({
+        workspaceId: job.workspaceId,
+        eventType: 'rag.audio_skipped',
+        errorCode: 'AUDIO_EMBEDDING_NOT_CONFIGURED',
+        severity: 'warning',
+        detail: { fileId, fileName: file.name, mimeType: file.mimeType },
+      });
+      return {
+        ok: true,
+        detail: `skipped audio indexing for ${file.name}: OCTO_AUDIO_EMBEDDING_URL is not configured`,
+      };
+    }
+    const payloadCaption =
+      typeof job.payload['caption'] === 'string' && job.payload['caption'].trim()
+        ? job.payload['caption'].trim()
+        : null;
+    const caption = payloadCaption ?? title;
+    const locator =
+      job.payload['locator'] && typeof job.payload['locator'] === 'object' && !Array.isArray(job.payload['locator'])
+        ? (job.payload['locator'] as Record<string, unknown>)
+        : {};
+    let audioVectors: number[][];
+    try {
+      const res = await embedAudioInputs(
+        audioCfg,
+        [{ audioBase64: bytes.toString('base64'), mimeType: normalizeMimeType(file.mimeType) }],
+        'document'
+      );
+      audioVectors = res.vectors;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await deps.recordOpsNote?.({
+        workspaceId: job.workspaceId,
+        eventType: 'rag.audio_degraded',
+        errorCode: 'AUDIO_EMBEDDING_UNAVAILABLE',
+        severity: 'warning',
+        detail: { fileId, fileName: file.name, mimeType: file.mimeType, error: message },
+      });
+      return { ok: true, detail: `audio indexing degraded for ${file.name}: ${message}` };
+    }
+    const audioChunkCfg = ragAudioChunkConfig(audioCfg);
+    const audioConfigId = await deps.ensureConfig(job.workspaceId, audioChunkCfg, 'audio');
+    const version = await deps.upsertVersion({
+      workspaceId: job.workspaceId,
+      title,
+      contentHash: contentHash(bytes),
+      mimeType: file.mimeType,
+      byteSize: bytes.byteLength,
+      extractedText: caption,
+      fileId,
+      ...docOptions,
+    });
+    const key = chunkKey(version.versionId, audioConfigId, 0);
+    const audioChunk: IngestChunk = {
+      chunkIndex: 0,
+      chunkKey: key,
+      content: caption,
+      startOffset: 0,
+      endOffset: caption.length,
+      tokenEstimate: estimateTokens(caption),
+      page: null,
+      modality: 'audio',
+      mediaFileId: fileId,
+      locator,
+    };
+    const written = await deps.replaceChunks(
+      job.workspaceId,
+      version.versionId,
+      audioConfigId,
+      [audioChunk],
+      audioVectors,
+      'audio'
+    );
+    return { ok: true, detail: `indexed audio ${file.name}: ${written} audio chunk(s) (${audioCfg.model})` };
+  }
 
   // Image files (PNG, JPEG, WebP) index directly into the `multimodal` space with
   // `modality = 'image'` and `media_file_id = fileId`. Unreachable or unset

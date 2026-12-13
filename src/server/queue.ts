@@ -10,6 +10,7 @@ import { writeAnalyticsSink } from './analytics-sink';
 import { runPgToParquetExportJob } from './analytics-export';
 import { checkAndRepairQdrantDrift, runQdrantSyncJob, syncVersionBestEffortOrEnqueue } from './qdrant-sync';
 import {
+  loadAudioEmbeddingConfigFromEnv,
   loadEmbeddingConfigFromEnv,
   loadMultimodalEmbeddingConfigFromEnv,
   loadMultiVectorEmbeddingConfigFromEnv,
@@ -92,6 +93,14 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
         embedding: loadEmbeddingConfigFromEnv(),
         multimodalEmbedding: loadMultimodalEmbeddingConfigFromEnv(),
         multiVectorEmbedding: loadMultiVectorEmbeddingConfigFromEnv(),
+        audioEmbedding: loadAudioEmbeddingConfigFromEnv(),
+        isAudioSearchEnabled: async (workspaceId) => {
+          const rows = await queryService<{ enabled: boolean }>(
+            'SELECT COALESCE(audio_search_enabled, false) AS enabled FROM octo.workspaces WHERE id = $1',
+            [workspaceId]
+          );
+          return Boolean(rows[0]?.enabled);
+        },
         reader: loadReaderConfigFromEnv(),
         loadFile: async (workspaceId, fileId) => {
           const file = await dbGetArchiveRecord(workspaceId, fileId);

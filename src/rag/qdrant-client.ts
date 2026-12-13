@@ -293,22 +293,32 @@ export class QdrantClient {
     });
     if (existing.status === 404) {
       const muveraDimensions = this.config.muveraDimensions ?? DEFAULT_QDRANT_MUVERA_DIM;
+      const stage1Quantization = {
+        binary: {
+          encoding: 'two_bits',
+          query_encoding: 'scalar8bits',
+          always_ram: true,
+        },
+      };
       await this.requestJson('PUT', `/collections/${col}`, {
         vectors: {
           text: {
             size: this.config.textDimensions,
             distance: 'Cosine',
             on_disk: true,
+            quantization_config: stage1Quantization,
           },
           multimodal: {
             size: this.config.multimodalDimensions,
             distance: 'Cosine',
             on_disk: true,
+            quantization_config: stage1Quantization,
           },
           muvera: {
             size: muveraDimensions,
             distance: 'Cosine',
             on_disk: true,
+            quantization_config: stage1Quantization,
           },
           multi_vector: {
             size: this.config.multiVectorDimensions,
@@ -321,16 +331,10 @@ export class QdrantClient {
             size: this.config.audioDimensions ?? DEFAULT_QDRANT_AUDIO_DIM,
             distance: 'Cosine',
             on_disk: true,
+            quantization_config: stage1Quantization,
           },
         },
         on_disk_payload: true,
-        quantization_config: {
-          scalar: {
-            type: 'int8',
-            quantile: 0.99,
-            always_ram: true,
-          },
-        },
       });
     }
 

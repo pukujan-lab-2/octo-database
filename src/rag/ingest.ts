@@ -394,10 +394,10 @@ export async function runRagIngestJob(
     typeof job.payload['title'] === 'string' && job.payload['title'] ? job.payload['title'] : file.name;
   const docOptions = extractPayloadDocOptions(job.payload);
 
-  // Audio files (WAV, MP3, FLAC, OGG, M4A, WebM) index into the opt-in `audio`
-  // lane (`EmbeddingGemma 2`, 768d) ONLY when the workspace opted in.
+  // Audio files (WAV, MP3, FLAC, OGG, M4A, WebM) index into the `audio`
+  // lane (`EmbeddingGemma 2`, 768d) whenever audio search is enabled (on by default).
   if (isIndexableAudio(file.mimeType)) {
-    const audioEnabled = deps.isAudioSearchEnabled ? await deps.isAudioSearchEnabled(job.workspaceId) : false;
+    const audioEnabled = deps.isAudioSearchEnabled ? await deps.isAudioSearchEnabled(job.workspaceId) : true;
     if (!audioEnabled) {
       return {
         ok: true,

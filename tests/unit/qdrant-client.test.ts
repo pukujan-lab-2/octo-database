@@ -80,6 +80,7 @@ describe('loadQdrantConfigFromEnv', () => {
       multimodalDimensions: 512,
       muveraDimensions: 1024,
       multiVectorDimensions: 320,
+      audioDimensions: 768,
       timeoutMs: 9000,
     });
   });

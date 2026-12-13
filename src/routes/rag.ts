@@ -12,9 +12,11 @@
 
 import { signMediaUrl } from '../media/media-token';
 import {
+  embedAudioInputs,
   embedMultimodalInputs,
   embedMultiVectorInputs,
   embedTexts,
+  loadAudioEmbeddingConfigFromEnv,
   loadEmbeddingConfigFromEnv,
   loadMultimodalEmbeddingConfigFromEnv,
   loadMultiVectorEmbeddingConfigFromEnv,
@@ -42,6 +44,7 @@ import {
   RAG_CHUNK_SIZE,
   RAG_MODEL_VERSION,
   embedInBatches,
+  isIndexableAudio,
   isIndexableImage,
   ragChunkConfig,
 } from '../rag/ingest';
@@ -64,6 +67,7 @@ import {
   dbGetArchiveRecord,
   dbGetDocument,
   dbGetFileStorageStates,
+  dbGetWorkspaceById,
   dbGetWorkspaceMembership,
   dbListDocumentLinks,
   dbListDocuments,
@@ -297,11 +301,12 @@ export async function handleRagRoutes(
     const embeddingConfig = loadEmbeddingConfigFromEnv();
     const multimodalConfig = loadMultimodalEmbeddingConfigFromEnv();
     const multiVectorConfig = loadMultiVectorEmbeddingConfigFromEnv();
+    const audioEmbeddingConfig = loadAudioEmbeddingConfigFromEnv();
     const hasVisualEmbedding = Boolean(multiVectorConfig || multimodalConfig);
 
-    // An uploaded file (PDF, text, or image) is indexed by the queue worker.
+    // An uploaded file (PDF, text, image, or opt-in audio) is indexed by the queue worker.
     if (fileId && !isBatch) {
-      if (!embeddingConfig && !hasVisualEmbedding) {
+      if (!embeddingConfig && !hasVisualEmbedding && !audioEmbeddingConfig) {
         sendJson(res, 503, {
           error: 'EMBEDDING_PROVIDER_NOT_CONFIGURED: set OCTO_EMBEDDING_BASE_URL and OCTO_EMBEDDING_MODEL to ingest documents',
         });
@@ -313,13 +318,29 @@ export async function handleRagRoutes(
         return true;
       }
       const imageFile = isIndexableImage(file.mimeType);
+      const audioFile = isIndexableAudio(file.mimeType);
+      if (audioFile) {
+        const ws = await dbGetWorkspaceById(workspaceId);
+        if (!ws?.audioSearchEnabled) {
+          sendJson(res, 403, {
+            error: 'AUDIO_SEARCH_NOT_ENABLED: enable audioSearchEnabled on this workspace (PATCH /api/workspaces/:id) to index audio files',
+          });
+          return true;
+        }
+        if (!audioEmbeddingConfig) {
+          sendJson(res, 503, {
+            error: 'AUDIO_EMBEDDING_NOT_CONFIGURED: set OCTO_AUDIO_EMBEDDING_URL to index audio files',
+          });
+          return true;
+        }
+      }
       if (imageFile && !hasVisualEmbedding) {
         sendJson(res, 503, {
           error: 'MULTIMODAL_EMBEDDING_NOT_CONFIGURED: set OCTO_MULTIVECTOR_URL or OCTO_MULTIMODAL_EMBEDDING_URL to index image files',
         });
         return true;
       }
-      if (!imageFile && !embeddingConfig) {
+      if (!imageFile && !audioFile && !embeddingConfig) {
         sendJson(res, 503, {
           error: 'EMBEDDING_PROVIDER_NOT_CONFIGURED: set OCTO_EMBEDDING_BASE_URL and OCTO_EMBEDDING_MODEL to ingest documents',
         });
@@ -707,6 +728,7 @@ export async function handleRagRoutes(
 
     const needsText = querySpace === 'text' || querySpace === 'both';
     const needsMultimodal = querySpace === 'multimodal' || querySpace === 'both';
+    const needsAudio = querySpace === 'audio';
 
     const embeddingConfig = needsText ? loadEmbeddingConfigFromEnv() : null;
     if (needsText && !embeddingConfig) {
@@ -714,6 +736,23 @@ export async function handleRagRoutes(
         error: 'EMBEDDING_PROVIDER_NOT_CONFIGURED: set OCTO_EMBEDDING_BASE_URL and OCTO_EMBEDDING_MODEL to query documents',
       });
       return true;
+    }
+
+    const audioEmbeddingConfig = needsAudio ? loadAudioEmbeddingConfigFromEnv() : null;
+    if (needsAudio) {
+      const ws = await dbGetWorkspaceById(workspaceId);
+      if (!ws?.audioSearchEnabled) {
+        sendJson(res, 403, {
+          error: 'AUDIO_SEARCH_NOT_ENABLED: enable audioSearchEnabled on this workspace (PATCH /api/workspaces/:id) to query the audio space',
+        });
+        return true;
+      }
+      if (!audioEmbeddingConfig) {
+        sendJson(res, 503, {
+          error: 'AUDIO_EMBEDDING_NOT_CONFIGURED: set OCTO_AUDIO_EMBEDDING_URL to query the audio space',
+        });
+        return true;
+      }
     }
 
     const multiVectorConfig = needsMultimodal ? loadMultiVectorEmbeddingConfigFromEnv() : null;
@@ -769,6 +808,24 @@ export async function handleRagRoutes(
       results = await matchChunksHybridPreferred(workspaceId, queryText, primaryVector, candidateCount, {
         ...baseFilter,
         embeddingSpace: 'text',
+      });
+    } else if (querySpace === 'audio') {
+      let audioVectors: number[][];
+      try {
+        ({ vectors: audioVectors } = await embedAudioInputs(
+          audioEmbeddingConfig!,
+          [{ text: queryText }],
+          'query'
+        ));
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        sendJson(res, 503, { error: `AUDIO_EMBEDDING_UNAVAILABLE: ${detail}` });
+        return true;
+      }
+      primaryVector = audioVectors[0]!;
+      results = await matchChunksHybridPreferred(workspaceId, '', primaryVector, candidateCount, {
+        ...baseFilter,
+        embeddingSpace: 'audio',
       });
     } else if (querySpace === 'multimodal') {
       if (multiVectorConfig) {

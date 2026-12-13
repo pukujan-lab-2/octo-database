@@ -2295,7 +2295,7 @@ export async function dbEnsureEmbeddingConfig(
   chunkSize: number,
   chunkOverlap: number,
   run: typeof query = query,
-  embeddingSpace: 'text' | 'multimodal' = 'text'
+  embeddingSpace: 'text' | 'multimodal' | 'audio' = 'text'
 ): Promise<string> {
   const sql = `
     INSERT INTO octo.embedding_configs
@@ -2437,7 +2437,7 @@ export async function dbReplaceChunksAndEmbeddings(
   }>,
   vectors: number[][],
   run: typeof query = query,
-  embeddingSpace: 'text' | 'multimodal' = 'text'
+  embeddingSpace: 'text' | 'multimodal' | 'audio' = 'text'
 ): Promise<number> {
   // Derived artifacts are rebuilt as a unit so a partial run cannot leave a
   // half-indexed version.
@@ -2502,7 +2502,7 @@ export interface RagDbFilter {
   modality?: string;
   minSimilarity?: number;
   minScore?: number;
-  embeddingSpace?: 'text' | 'multimodal';
+  embeddingSpace?: 'text' | 'multimodal' | 'audio';
 }
 
 export interface RagSearchMatch {
@@ -2540,7 +2540,7 @@ export interface QdrantSyncChunkRow {
   versionNumber: number;
   isLatest: boolean;
   modality: string;
-  embeddingSpace: 'text' | 'multimodal';
+  embeddingSpace: 'text' | 'multimodal' | 'audio';
   embeddingText: string;
 }
 
@@ -3816,6 +3816,7 @@ export async function dbGetWorkspaceById(workspaceId: string): Promise<{
   name: string;
   description: string | null;
   retentionDays: number | null;
+  audioSearchEnabled: boolean;
 } | null> {
   const rows = await query<{
     id: string;
@@ -3823,12 +3824,26 @@ export async function dbGetWorkspaceById(workspaceId: string): Promise<{
     name: string;
     description: string | null;
     retentionDays: number | null;
+    audioSearchEnabled: boolean;
   }>(
-    `SELECT id, slug, name, description, retention_days AS "retentionDays"
+    `SELECT id, slug, name, description, retention_days AS "retentionDays",
+            COALESCE(audio_search_enabled, false) AS "audioSearchEnabled"
      FROM octo.workspaces WHERE id = $1`,
     [workspaceId]
   );
   return rows[0] ?? null;
+}
+
+/** Toggles opt-in per-workspace audio search (`EmbeddingGemma 2` lane). */
+export async function dbSetWorkspaceAudioSearchEnabled(
+  workspaceId: string,
+  enabled: boolean
+): Promise<boolean> {
+  const rows = await query<{ id: string }>(
+    `UPDATE octo.workspaces SET audio_search_enabled = $2 WHERE id = $1 RETURNING id`,
+    [workspaceId, enabled]
+  );
+  return rows.length > 0;
 }
 
 /** The workspace's Umami team and website (#400), or nulls when UX analytics is off. */

@@ -9,7 +9,7 @@ export const COLLECTION_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const VALID_MODALITIES = ['text', 'image', 'pdf_page', 'audio', 'video'] as const;
 export type ChunkModality = (typeof VALID_MODALITIES)[number];
 
-export const VALID_EMBEDDING_SPACES = ['text', 'multimodal'] as const;
+export const VALID_EMBEDDING_SPACES = ['text', 'multimodal', 'audio'] as const;
 export type EmbeddingSpace = (typeof VALID_EMBEDDING_SPACES)[number];
 
 export type QuerySpace = EmbeddingSpace | 'both';
@@ -78,8 +78,8 @@ export function validateQuerySpace(value: unknown): { ok: true; value: QuerySpac
   if (value === undefined || value === null || value === '') {
     return { ok: true, value: 'text' };
   }
-  if (value !== 'text' && value !== 'multimodal' && value !== 'both') {
-    return { ok: false, error: 'space must be one of text, multimodal, both' };
+  if (value !== 'text' && value !== 'multimodal' && value !== 'audio' && value !== 'both') {
+    return { ok: false, error: 'space must be one of text, multimodal, audio, both' };
   }
   return { ok: true, value };
 }

@@ -233,7 +233,7 @@ describe('Multimodal file/image/PDF-page ingest (runRagIngestJob)', () => {
       })
     );
 
-    const ensuredSpaces: Array<'text' | 'multimodal' | undefined> = [];
+    const ensuredSpaces: Array<'text' | 'multimodal' | 'audio' | undefined> = [];
     const writtenCalls: Array<{ space: string | undefined; chunks: IngestChunk[]; vectors: number[][] }> = [];
     const opsNotes: RagIngestOpsNote[] = [];
 

@@ -123,30 +123,35 @@ curl -s ${BASE}/api/workspaces/$OCTO_WORKSPACE_ID/query \\
 
       <H2 id="where-to-go-next">Where to go next</H2>
       <P>
-        The four calls below cover most of what a project needs on day one. Each links to a page
-        with the full request and response.
+        The four calls below cover most of what a project needs on day one. Each call name matches
+        an entry in the <Link to="/docs/api">API reference</Link>, which lists its full path, scope
+        and role.
       </P>
       <EndpointTable
         rows={[
           {
+            action: "workspaces.query",
             method: "POST",
             path: "/api/workspaces/<id>/query",
             scope: "read",
             summary: "Run SQL against the workspace database. Write scope to mutate.",
           },
           {
+            action: "files.upload",
             method: "POST",
             path: "/api/files/upload",
             scope: "write",
             summary: "Upload bytes into the workspace.",
           },
           {
+            action: "files.publish",
             method: "POST",
             path: "/api/files/<fileId>/publish",
             scope: "write",
             summary: "Copy one file to the public bucket and get a stable URL.",
           },
           {
+            action: "capabilities",
             method: "GET",
             path: "/api/capabilities",
             scope: "any key",

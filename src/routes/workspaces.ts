@@ -7,14 +7,13 @@
  */
 
 import { hashApiKeySecret } from '../api/keys';
-import { encryptSecret } from '../lib/mfa';
 import { deleteUmamiWebsite, umamiConfigured } from '../lib/umami';
 import { authenticateRequest, effectiveWorkspaceRole, keyWorkspaceMatches, requireScope, roleAllows, scopeDenied } from '../server/auth-context';
-import { autoProvisionWorkspaceDatabase } from '../server/auto-provision';
+import { autoProvisionWorkspaceDatabase, ensureWorkspaceDatabase } from '../server/auto-provision';
 import { confirmGate } from '../server/confirm';
-import { dbCountTransientFiles, dbCreateWorkspaceAtomic, dbDeleteWorkspaceAtomic, dbGetAuthorizedWorkspaces, dbGetWorkspaceBrief, dbGetWorkspaceById, dbGetWorkspaceDatabase, dbGetWorkspaceMembership, dbGetWorkspaceUmami, dbInsertWorkspaceDatabase, dbListGraphNamespaces, dbListWorkspaceDatabases, dbListWorkspaceStorageKeys, dbRecordActivity, dbSetWorkspaceBrief, dbSetWorkspaceDatabaseCredential, query } from '../server/db';
+import { dbCountTransientFiles, dbCreateWorkspaceAtomic, dbDeleteWorkspaceAtomic, dbGetAuthorizedWorkspaces, dbGetWorkspaceBrief, dbGetWorkspaceById, dbGetWorkspaceDatabase, dbGetWorkspaceMembership, dbGetWorkspaceUmami, dbListGraphNamespaces, dbListWorkspaceDatabases, dbListWorkspaceStorageKeys, dbRecordActivity, dbRecordOpsEvent, dbSetWorkspaceBrief, query } from '../server/db';
 import { readJsonObject, sendJson } from '../server/http';
-import { databaseSizes, dropProvisionedDatabase, provisionDatabase, provisioningConfigured } from '../server/provisioning';
+import { databaseSizes, dropProvisionedDatabase, provisioningConfigured } from '../server/provisioning';
 import { graphClient, qdrantClient, UUID_PATTERN } from '../server/runtime';
 import { randomUUID } from 'crypto';
 import { IncomingMessage, ServerResponse } from 'http';
@@ -209,17 +208,24 @@ export async function handleWorkspacesRoutes(
       );
 
       // Auto-provision the workspace's own database so it is usable without a
-      // second call. A failure here does not fail the request: the workspace
-      // exists, and the manual provisioning route remains the retry.
+      // second call. A failure here does not roll back the already-committed
+      // workspace, and is reported accurately in both the response and ops_events.
       let databaseProvisioned = false;
+      let databaseProvisioningError: string | null = null;
       try {
         databaseProvisioned = await autoProvisionWorkspaceDatabase(workspace, auth.principal.id);
       } catch (err) {
-        console.warn(
-          '[provisioning] auto-provision failed for workspace',
+        databaseProvisioningError = err instanceof Error ? err.message : String(err);
+        console.error('[provisioning] auto-provision failed for workspace', workspaceId, databaseProvisioningError);
+        await dbRecordOpsEvent({
           workspaceId,
-          err instanceof Error ? err.message : String(err)
-        );
+          source: 'api',
+          eventType: 'workspace.auto_provision_failed',
+          errorCode: 'DATABASE_PROVISIONING_FAILED',
+          severity: 'error',
+          route: 'POST /api/workspaces',
+          detail: { slug: workspace.slug, message: databaseProvisioningError },
+        }).catch(() => undefined);
       }
 
       sendJson(res, 201, {
@@ -234,6 +240,7 @@ export async function handleWorkspacesRoutes(
         },
         rawSecret,
         databaseProvisioned,
+        ...(databaseProvisioningError ? { databaseProvisioningError } : {}),
       });
     } catch (err) {
       // A slug collision raises the unique-violation code from the plain INSERT.
@@ -530,56 +537,36 @@ export async function handleWorkspacesRoutes(
       return true;
     }
 
-    if (await dbGetWorkspaceDatabase(workspaceId)) {
-      sendJson(res, 409, {
-        error: 'DATABASE_EXISTS: this workspace already has a provisioned database',
-      });
-      return true;
-    }
-
     if (!provisioningConfigured()) {
       // Thrown so the outer handler captures it as an ops event like any other
       // 500, rather than inventing a second failure path.
       throw new Error('PROVISIONING_NOT_CONFIGURED: OCTO_ADMIN_URL is not set');
     }
 
-    const provisioned = await provisionDatabase(workspace.slug);
-    const database = await dbInsertWorkspaceDatabase(
-      randomUUID(),
-      workspaceId,
-      provisioned.dbName,
-      provisioned.roleName,
-      auth.principal.id
-    );
-
-    await dbRecordActivity(
-      workspaceId,
-      'workspace.database_provisioned',
-      `Database '${database.dbName}' provisioned for workspace '${workspace.name}'`,
-      null,
-      auth.principal.id
-    );
-
-    // Keep the role's password so the SQL surface (POST /api/workspaces/:id/query)
-    // can authenticate as the workspace's own role without a connection string from
-    // the caller. Stored encrypted, on the service pool only. Best effort: if the
-    // encryption key is unset, provisioning still succeeds and the query surface
-    // rotates a fresh password on first use (which invalidates the string returned
-    // here, so the key belongs in the deployment).
-    try {
-      await dbSetWorkspaceDatabaseCredential(workspaceId, encryptSecret(provisioned.password));
-    } catch (err) {
-      console.warn(
-        '[provisioning] database credential not stored:',
-        err instanceof Error ? err.message : String(err)
-      );
+    const outcome = await ensureWorkspaceDatabase(workspace, auth.principal.id);
+    if (outcome.status === 'unconfigured') {
+      throw new Error('PROVISIONING_NOT_CONFIGURED: OCTO_ADMIN_URL is not set');
     }
 
-    // The connection string is returned here and nowhere else: it is not stored,
-    // not logged, and not repeated in the activity event above.
-    sendJson(res, 201, {
-      database,
-      connectionString: provisioned.connectionString,
+    if (outcome.status === 'already_provisioned') {
+      sendJson(res, 200, {
+        database: outcome.database,
+        connectionString: null,
+        alreadyProvisioned: true,
+        recovered: false,
+        credentialStored: outcome.credentialStored,
+      });
+      return true;
+    }
+
+    // New creation (201) or partial-provisioning recovery (200): the connection
+    // string is returned once here and never stored or logged in plaintext.
+    sendJson(res, outcome.status === 'created' ? 201 : 200, {
+      database: outcome.database,
+      connectionString: outcome.connectionString,
+      alreadyProvisioned: false,
+      recovered: outcome.status === 'recovered',
+      credentialStored: outcome.credentialStored,
     });
     return true;
   }

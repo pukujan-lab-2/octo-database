@@ -6,7 +6,7 @@ import {
   loadAudioEmbeddingConfigFromEnv,
 } from '../../src/rag/embeddings';
 import { isIndexableAudio, RAG_AUDIO_CHUNKER, runRagIngestJob } from '../../src/rag/ingest';
-import { validateQuerySpace } from '../../src/rag/filters';
+import { fuseSpaceMatches, validateQuerySpace } from '../../src/rag/filters';
 import { buildQdrantPointsFromRows } from '../../src/server/qdrant-sync';
 
 describe('Opt-in Per-Workspace Audio Lane (EmbeddingGemma 2)', () => {
@@ -25,12 +25,23 @@ describe('Opt-in Per-Workspace Audio Lane (EmbeddingGemma 2)', () => {
     expect(DEFAULT_AUDIO_EMBEDDING_DIM).toBe(768);
   });
 
-  it('validates audio query space and audio MIME types', () => {
+  it('validates audio and all query spaces and audio MIME types', () => {
     expect(validateQuerySpace('audio')).toEqual({ ok: true, value: 'audio' });
+    expect(validateQuerySpace('all')).toEqual({ ok: true, value: 'all' });
     expect(isIndexableAudio('audio/wav')).toBe(true);
     expect(isIndexableAudio('audio/mpeg; charset=binary')).toBe(true);
     expect(isIndexableAudio('audio/flac')).toBe(true);
     expect(isIndexableAudio('image/png')).toBe(false);
+  });
+
+  it('fuses text, visual, and audio matches cleanly by RRF for space="all"', () => {
+    const fused = fuseSpaceMatches(
+      [{ chunkId: 'txt-1', similarity: 0.88, lexicalScore: 0.5, score: 0.9 }],
+      [{ chunkId: 'vis-1', similarity: 0.91, lexicalScore: null, score: 0.91 }],
+      [{ chunkId: 'aud-1', similarity: 0.85, lexicalScore: null, score: 0.85 }]
+    );
+    expect(fused.map((m) => m.chunkId)).toEqual(['aud-1', 'txt-1', 'vis-1']);
+    expect(fused[0]!.score).toBeCloseTo(1 / 61, 6);
   });
 
   it('fails over across endpoints and rejects dimension mismatches', async () => {

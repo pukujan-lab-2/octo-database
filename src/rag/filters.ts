@@ -12,7 +12,7 @@ export type ChunkModality = (typeof VALID_MODALITIES)[number];
 export const VALID_EMBEDDING_SPACES = ['text', 'multimodal', 'audio'] as const;
 export type EmbeddingSpace = (typeof VALID_EMBEDDING_SPACES)[number];
 
-export type QuerySpace = EmbeddingSpace | 'both';
+export type QuerySpace = EmbeddingSpace | 'both' | 'all';
 
 const METADATA_OPERATORS = new Set(['$in', '$ne', '$gt', '$gte', '$lt', '$lte', '$exists']);
 const MAX_METADATA_BYTES = 16_384;
@@ -78,8 +78,8 @@ export function validateQuerySpace(value: unknown): { ok: true; value: QuerySpac
   if (value === undefined || value === null || value === '') {
     return { ok: true, value: 'text' };
   }
-  if (value !== 'text' && value !== 'multimodal' && value !== 'audio' && value !== 'both') {
-    return { ok: false, error: 'space must be one of text, multimodal, audio, both' };
+  if (value !== 'text' && value !== 'multimodal' && value !== 'audio' && value !== 'both' && value !== 'all') {
+    return { ok: false, error: 'space must be one of text, multimodal, audio, both, all' };
   }
   return { ok: true, value };
 }
@@ -304,31 +304,35 @@ export function applyScoreThresholds<
 }
 
 /**
- * Fuses matches from the `text` and `multimodal` embedding spaces by RRF (k=60),
- * keeping the highest similarity and merging provenance cleanly.
+ * Fuses matches from two or more embedding spaces (`text`, `multimodal`, `audio`)
+ * by RRF (k=60), keeping the highest similarity and merging provenance cleanly.
  */
 export function fuseSpaceMatches<
   T extends { chunkId: string; similarity: number | null; lexicalScore: number | null; score: number }
->(textMatches: T[], multimodalMatches: T[]): T[] {
+>(textMatches: T[], multimodalMatches: T[], ...extraMatches: T[][]): T[] {
   const fused = new Map<string, T>();
-  textMatches.forEach((m, i) => {
-    fused.set(m.chunkId, { ...m, score: 1 / (60 + i + 1) });
-  });
-  multimodalMatches.forEach((m, i) => {
-    const bonus = 1 / (60 + i + 1);
-    const existing = fused.get(m.chunkId);
-    if (existing) {
-      const bestSim =
-        existing.similarity === null
-          ? m.similarity
-          : m.similarity === null
-            ? existing.similarity
-            : Math.max(existing.similarity, m.similarity);
-      fused.set(m.chunkId, { ...existing, similarity: bestSim, score: existing.score + bonus });
-    } else {
-      fused.set(m.chunkId, { ...m, score: bonus });
-    }
-  });
+  const addList = (list: T[]) => {
+    list.forEach((m, i) => {
+      const bonus = 1 / (60 + i + 1);
+      const existing = fused.get(m.chunkId);
+      if (existing) {
+        const bestSim =
+          existing.similarity === null
+            ? m.similarity
+            : m.similarity === null
+              ? existing.similarity
+              : Math.max(existing.similarity, m.similarity);
+        fused.set(m.chunkId, { ...existing, similarity: bestSim, score: existing.score + bonus });
+      } else {
+        fused.set(m.chunkId, { ...m, score: bonus });
+      }
+    });
+  };
+  addList(textMatches);
+  addList(multimodalMatches);
+  for (const list of extraMatches) {
+    addList(list);
+  }
   return Array.from(fused.values()).sort(
     (a, b) => b.score - a.score || (a.chunkId < b.chunkId ? -1 : a.chunkId > b.chunkId ? 1 : 0)
   );

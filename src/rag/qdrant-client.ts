@@ -24,14 +24,15 @@ export const DEFAULT_QDRANT_COLLECTION = 'octo_chunks_v1';
 export const DEFAULT_QDRANT_TEXT_DIM = 1024;
 export const DEFAULT_QDRANT_MULTIMODAL_DIM = 1024;
 export const DEFAULT_QDRANT_MUVERA_DIM = 1024;
-export const DEFAULT_QDRANT_MULTIVECTOR_DIM = 320;
+export const DEFAULT_QDRANT_MULTIVECTOR_DIM = 128;
+export const DEFAULT_QDRANT_AUDIO_DIM = 768;
 export const DEFAULT_QDRANT_TIMEOUT_MS = 15_000;
 const UPSERT_BATCH_SIZE = 128;
-// Multi-vector points carry hundreds of 320d patches (~2-3 MB JSON per page),
+// Multi-vector points carry hundreds of patch vectors per page,
 // so micro-batching keeps every HTTP PUT comfortably under Qdrant's 32 MB body cap.
 const MULTIVECTOR_UPSERT_BATCH_SIZE = 2;
 
-export type QdrantVectorName = 'text' | 'multimodal' | 'muvera' | 'multi_vector';
+export type QdrantVectorName = 'text' | 'multimodal' | 'muvera' | 'multi_vector' | 'audio';
 
 export interface QdrantConfig {
   url: string;
@@ -41,6 +42,7 @@ export interface QdrantConfig {
   multimodalDimensions: number;
   muveraDimensions?: number;
   multiVectorDimensions: number;
+  audioDimensions?: number;
   timeoutMs: number;
 }
 
@@ -63,6 +65,7 @@ export interface QdrantPointUpsert {
     multimodal?: number[];
     muvera?: number[];
     multi_vector?: number[][];
+    audio?: number[];
   };
   payload: QdrantPointPayload;
 }
@@ -121,6 +124,10 @@ export function loadQdrantConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Q
     env['OCTO_QDRANT_MULTIVECTOR_DIM'] ?? env['OCTO_MULTIVECTOR_DIM'],
     DEFAULT_QDRANT_MULTIVECTOR_DIM
   );
+  const audioDimensions = parsePositiveInt(
+    env['OCTO_QDRANT_AUDIO_DIM'] ?? env['OCTO_AUDIO_EMBEDDING_DIM'],
+    DEFAULT_QDRANT_AUDIO_DIM
+  );
   const timeoutMs = parsePositiveInt(env['OCTO_QDRANT_TIMEOUT_MS'], DEFAULT_QDRANT_TIMEOUT_MS);
   return {
     url: rawUrl,
@@ -130,6 +137,7 @@ export function loadQdrantConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Q
     multimodalDimensions,
     muveraDimensions,
     multiVectorDimensions,
+    audioDimensions,
     timeoutMs,
   };
 }
@@ -308,6 +316,11 @@ export class QdrantClient {
             on_disk: true,
             hnsw_config: { m: 0 },
             multivector_config: { comparator: 'max_sim' },
+          },
+          audio: {
+            size: this.config.audioDimensions ?? DEFAULT_QDRANT_AUDIO_DIM,
+            distance: 'Cosine',
+            on_disk: true,
           },
         },
         on_disk_payload: true,

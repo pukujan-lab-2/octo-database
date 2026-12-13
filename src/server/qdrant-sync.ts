@@ -100,9 +100,13 @@ export function buildQdrantPointsFromRows(
       };
       byChunk.set(row.chunkId, point);
     }
-    if (row.embeddingSpace === 'multimodal') {
+    if (row.embeddingSpace === 'audio') {
+      point.vector.audio = vec;
+    } else if (row.embeddingSpace === 'multimodal') {
       const multiVec = row.chunkKey ? multiVectorsByChunkKey?.get(row.chunkKey) : undefined;
-      const isMuveraRow = Boolean(multiVec) || Boolean(row.chunker && row.chunker.startsWith('colqwen3-muvera'));
+      const isMuveraRow =
+        Boolean(multiVec) ||
+        Boolean(row.chunker && (row.chunker.startsWith('colqwen3-muvera') || row.chunker.includes('-muvera-')));
       if (isMuveraRow) {
         point.vector.muvera = vec;
         if (multiVec && multiVec.length > 0) {
@@ -293,7 +297,12 @@ export async function searchWorkspaceWithQdrant(
   matchCount = 10,
   filter: RagDbFilter = {}
 ): Promise<RagSearchMatch[] | null> {
-  const vectorName: QdrantVectorName = filter.embeddingSpace === 'multimodal' ? 'multimodal' : 'text';
+  const vectorName: QdrantVectorName =
+    filter.embeddingSpace === 'audio'
+      ? 'audio'
+      : filter.embeddingSpace === 'multimodal'
+        ? 'multimodal'
+        : 'text';
   const oversample = Math.min(Math.max(matchCount * 4, 40), 200);
   const runLexical = Boolean(queryText.trim()) && vectorName === 'text';
 

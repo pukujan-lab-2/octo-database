@@ -96,10 +96,10 @@ export async function drainQueueOnce(targetWorkspaceId?: string, maxJobs = 10): 
         audioEmbedding: loadAudioEmbeddingConfigFromEnv(),
         isAudioSearchEnabled: async (workspaceId) => {
           const rows = await queryService<{ enabled: boolean }>(
-            'SELECT COALESCE(audio_search_enabled, false) AS enabled FROM octo.workspaces WHERE id = $1',
+            'SELECT COALESCE(audio_search_enabled, true) AS enabled FROM octo.workspaces WHERE id = $1',
             [workspaceId]
           );
-          return Boolean(rows[0]?.enabled);
+          return rows[0]?.enabled ?? true;
         },
         reader: loadReaderConfigFromEnv(),
         loadFile: async (workspaceId, fileId) => {

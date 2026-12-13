@@ -3827,7 +3827,7 @@ export async function dbGetWorkspaceById(workspaceId: string): Promise<{
     audioSearchEnabled: boolean;
   }>(
     `SELECT id, slug, name, description, retention_days AS "retentionDays",
-            COALESCE(audio_search_enabled, false) AS "audioSearchEnabled"
+            COALESCE(audio_search_enabled, true) AS "audioSearchEnabled"
      FROM octo.workspaces WHERE id = $1`,
     [workspaceId]
   );

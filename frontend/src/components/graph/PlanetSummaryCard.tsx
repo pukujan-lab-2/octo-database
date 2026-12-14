@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ExternalLink, RefreshCw, Sparkles, X } from "lucide-react";
+import { ExternalLink, Pin, RefreshCw, Sparkles, X } from "lucide-react";
 import type { UniverseNode } from "@/lib/graph-universe";
 import { cn } from "@/lib/utils";
 
@@ -14,6 +14,10 @@ interface PlanetSummaryCardProps {
   summaryLoading: boolean;
   summaryModel?: string | null;
   related: RelatedPlanetLink[];
+  twoHopPaths: string[];
+  isPinned: boolean;
+  pinnedCount: number;
+  onTogglePin: () => void;
   onSelectRelated: (node: UniverseNode) => void;
   onRefreshSummary: () => void;
   onClose: () => void;
@@ -137,6 +141,10 @@ export function PlanetSummaryCard({
   summaryLoading,
   summaryModel,
   related,
+  twoHopPaths,
+  isPinned,
+  pinnedCount,
+  onTogglePin,
   onSelectRelated,
   onRefreshSummary,
   onClose,
@@ -180,14 +188,30 @@ export function PlanetSummaryCard({
             </p>
           ) : null}
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close planet card"
-          className="shrink-0 rounded-full border border-white/10 p-1.5 text-slate-400 transition hover:border-white/25 hover:text-white"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onTogglePin}
+            title={isPinned ? "Remove from multi-planet brief" : "Pin to compare multiple planets"}
+            className={cn(
+              "inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[10px] font-medium transition",
+              isPinned
+                ? "border-amber-300/60 bg-amber-400/20 text-amber-200"
+                : "border-white/15 bg-white/5 text-slate-300 hover:border-amber-300/40 hover:text-white",
+            )}
+          >
+            <Pin className="h-2.5 w-2.5" />
+            {isPinned ? `Pinned (${pinnedCount})` : "Pin"}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close planet card"
+            className="rounded-full border border-white/10 p-1.5 text-slate-400 transition hover:border-white/25 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* Automated Agent-Written Prose Summary */}
@@ -287,6 +311,22 @@ export function PlanetSummaryCard({
           </div>
         )}
       </div>
+
+      {/* 2-Hop Extended Context */}
+      {twoHopPaths.length > 0 ? (
+        <div className="mt-3 space-y-1 border-t border-white/10 pt-2.5">
+          <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400">
+            2-Hop Connections
+          </div>
+          <ul className="space-y-1">
+            {twoHopPaths.slice(0, 4).map((path, idx) => (
+              <li key={idx} className="text-[11px] leading-snug text-slate-300">
+                <span className="text-amber-300/80">✦</span> {path}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
 
       {/* Collapsed Technical Details (hidden by default!) */}
       <div className="mt-3 border-t border-white/10 pt-2">

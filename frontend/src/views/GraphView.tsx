@@ -11,6 +11,7 @@ import {
   type OrbitViewPreset,
   type PlanetAnchor,
 } from "@/components/graph/OrbitSolarScene";
+import { PlanetDossierDrawer, type RelatedWorkspaceNote } from "@/components/graph/PlanetDossierDrawer";
 import { PlanetSummaryCard, type RelatedPlanetLink } from "@/components/graph/PlanetSummaryCard";
 import { UniverseCanvas, type UniverseCanvasHandle } from "@/components/graph/UniverseCanvas";
 import { api, errorMessage } from "@/lib/api";
@@ -96,6 +97,7 @@ interface GraphSummaryResponse {
 interface NodeSummaryResponse {
   nodeId: string;
   summary: string;
+  relatedNotes?: RelatedWorkspaceNote[];
   model: string;
   updatedAt: string;
   cached: boolean;
@@ -168,6 +170,8 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
   const [selectedGalaxyId, setSelectedGalaxyId] = useState<string | null>(null);
   const [pinnedNodeIds, setPinnedNodeIds] = useState<Set<string>>(() => new Set());
   const [collapsedGalaxies, setCollapsedGalaxies] = useState<Set<string>>(() => new Set());
+  const [dossierOpen, setDossierOpen] = useState<boolean>(false);
+  const [extraRows, setExtraRows] = useState<Array<Record<string, unknown>>>([]);
 
   const [customRows, setCustomRows] = useState<Array<Record<string, unknown>> | null>(null);
   const [customError, setCustomError] = useState<string | null>(null);
@@ -200,6 +204,8 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     setActiveGalaxyId(null);
     setSelectedGalaxyId(null);
     setPinnedNodeIds(new Set());
+    setDossierOpen(false);
+    setExtraRows([]);
     setExcludedTypes(new Set());
     setExcludedRels(new Set());
     setCollapsedGalaxies(new Set());
@@ -268,11 +274,61 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     },
   });
 
+  const expandNodeMutation = useMutation({
+    mutationFn: async (node: UniverseNode) => {
+      const safeLabel = node.label.replace(/'/g, "\\'");
+      const keyVal = typeof node.properties.key === "string" ? node.properties.key.replace(/'/g, "\\'") : "";
+      const whereClause = keyVal
+        ? `a.key = '${keyVal}' OR a.name = '${safeLabel}' OR a.title = '${safeLabel}'`
+        : `a.name = '${safeLabel}' OR a.title = '${safeLabel}'`;
+      return api.post<GraphQueryResponse>("/api/graph/query", {
+        workspaceId,
+        namespace: selectedNs,
+        language: "cypher",
+        query: `MATCH (a)-[r]-(b) WHERE ${whereClause} RETURN a, type(r) AS rel, b LIMIT 80`,
+      });
+    },
+    onSuccess: (res) => {
+      if (res.rows.length > 0) {
+        setExtraRows((prev) => [...prev, ...res.rows]);
+        toast.success(`Loaded ${res.rows.length} connections from database`);
+      } else {
+        toast.success("All connections for this planet are already loaded");
+      }
+    },
+    onError: (err) => {
+      toast.error(errorMessage(err));
+    },
+  });
+
+  const searchDbMutation = useMutation({
+    mutationFn: async (term: string) => {
+      const clean = term.trim().replace(/'/g, "\\'");
+      return api.post<GraphQueryResponse>("/api/graph/query", {
+        workspaceId,
+        namespace: selectedNs,
+        language: "cypher",
+        query: `MATCH (a)-[r]-(b) WHERE toLower(coalesce(a.name, a.title, '')) CONTAINS toLower('${clean}') RETURN a, type(r) AS rel, b LIMIT 100`,
+      });
+    },
+    onSuccess: (res) => {
+      if (res.rows.length > 0) {
+        setExtraRows((prev) => [...prev, ...res.rows]);
+        toast.success(`Found ${res.rows.length} matching links across the full database`);
+      } else {
+        toast.error("No matching entities found in the full database");
+      }
+    },
+    onError: (err) => {
+      toast.error(errorMessage(err));
+    },
+  });
+
   const activeRows = useMemo(
-    () => customRows ?? sampleQuery.data?.rows ?? [],
-    [customRows, sampleQuery.data?.rows],
+    () => [...(customRows ?? sampleQuery.data?.rows ?? []), ...extraRows],
+    [customRows, sampleQuery.data?.rows, extraRows],
   );
-  const rawVisualGraph = useMemo(() => extractVisualGraphFromRows(activeRows, 220), [activeRows]);
+  const rawVisualGraph = useMemo(() => extractVisualGraphFromRows(activeRows, 300), [activeRows]);
 
   const allVertexTypes = useMemo(() => {
     const set = new Set<string>();
@@ -877,9 +933,24 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                     <Input
                       value={searchTerm}
                       onChange={(e) => setSearchTerm(e.target.value)}
-                      placeholder="Search people, companies, projects, or opportunities…"
-                      className="h-8 pl-8 text-xs"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && searchTerm.trim().length >= 2) {
+                          searchDbMutation.mutate(searchTerm.trim());
+                        }
+                      }}
+                      placeholder="Search people, companies, projects… (Enter to search full DB)"
+                      className="h-8 pl-8 pr-24 text-xs"
                     />
+                    {searchTerm.trim().length >= 2 ? (
+                      <button
+                        type="button"
+                        disabled={searchDbMutation.isPending}
+                        onClick={() => searchDbMutation.mutate(searchTerm.trim())}
+                        className="absolute right-1.5 top-1 rounded bg-primary/15 px-2 py-1 text-[10px] font-medium text-primary hover:bg-primary/25"
+                      >
+                        {searchDbMutation.isPending ? "Searching…" : "Search DB"}
+                      </button>
+                    ) : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-1">
                     <button
@@ -1066,7 +1137,7 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                         }
                         summaryModel={nodeSummaryQuery.data?.model ?? null}
                         related={selectedRelated}
-                        twoHopPaths={selectedTwoHopPaths}
+                        relatedNotes={nodeSummaryQuery.data?.relatedNotes ?? []}
                         isPinned={pinnedNodeIds.has(selectedNode.id)}
                         pinnedCount={pinnedNodeIds.size}
                         onTogglePin={() => {
@@ -1077,6 +1148,7 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                             return next;
                           });
                         }}
+                        onOpenDossier={() => setDossierOpen(true)}
                         onSelectRelated={(target) => {
                           setSelectedNodeId(target.id);
                           if (activeGalaxyId && target.galaxyId !== activeGalaxyId) {
@@ -1087,7 +1159,10 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                           }
                         }}
                         onRefreshSummary={() => refreshNodeSummaryMutation.mutate()}
-                        onClose={() => setSelectedNodeId(null)}
+                        onClose={() => {
+                          setSelectedNodeId(null);
+                          setDossierOpen(false);
+                        }}
                       />
                     </div>
                   ) : null}
@@ -1397,6 +1472,42 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
               ) : null}
             </div>
           </Panel>
+          {/* Full-Height Slide-Over Dossier Drawer for huge nodes & workspace notes */}
+          {dossierOpen && selectedNode ? (
+            <PlanetDossierDrawer
+              node={selectedNode}
+              proseSummary={
+                nodeSummaryQuery.data?.summary ??
+                buildNodeStory(selectedNode, universe.edges, nodeMap)
+              }
+              summaryLoading={
+                nodeSummaryQuery.isFetching || refreshNodeSummaryMutation.isPending
+              }
+              summaryModel={nodeSummaryQuery.data?.model ?? null}
+              related={selectedRelated}
+              twoHopPaths={selectedTwoHopPaths}
+              relatedNotes={nodeSummaryQuery.data?.relatedNotes ?? []}
+              isPinned={pinnedNodeIds.has(selectedNode.id)}
+              expanding={expandNodeMutation.isPending}
+              onTogglePin={() => {
+                setPinnedNodeIds((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(selectedNode.id)) next.delete(selectedNode.id);
+                  else next.add(selectedNode.id);
+                  return next;
+                });
+              }}
+              onExpandFromDb={() => expandNodeMutation.mutate(selectedNode)}
+              onSelectRelated={(target) => {
+                setSelectedNodeId(target.id);
+                if (activeGalaxyId && target.galaxyId !== activeGalaxyId) {
+                  setActiveGalaxyId(target.galaxyId);
+                }
+              }}
+              onRefreshSummary={() => refreshNodeSummaryMutation.mutate()}
+              onClose={() => setDossierOpen(false)}
+            />
+          ) : null}
         </>
       )}
     </div>

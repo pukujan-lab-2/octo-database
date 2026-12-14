@@ -34,6 +34,7 @@ import {
 } from '../server/auth-context';
 import {
   dbEpistemicWatermark,
+  dbFindRelatedNotesForEntity,
   dbGetGraphProjection,
   dbGetGraphSummary,
   dbGetWorkspaceMembership,
@@ -844,11 +845,18 @@ export async function handleGraphRoutes(
     }
 
     const cacheKey = `${namespace}::node::${nodeId}`.slice(0, 160);
+    const isMultiNode = Array.isArray(body.pinnedNodes) && body.pinnedNodes.length >= 2;
+    const relatedNotes = !isMultiNode
+      ? await dbFindRelatedNotesForEntity(workspaceId, label, 5).catch(() => [])
+      : [];
+
+    const fullFingerprint = `${fingerprint}::notes:${relatedNotes.length}`.slice(0, 128);
     const existing = await dbGetGraphSummary(workspaceId, cacheKey).catch(() => null);
-    if (existing && existing.fingerprint === fingerprint && !forceRefresh) {
+    if (existing && existing.fingerprint === fullFingerprint && !forceRefresh) {
       sendJson(res, 200, {
         nodeId,
         summary: existing.overview,
+        relatedNotes,
         model: existing.model,
         updatedAt: existing.updatedAt,
         cached: true,
@@ -897,7 +905,6 @@ export async function handleGraphRoutes(
     const status = typeof cleanProps.opportunity_status === 'string' ? cleanProps.opportunity_status.replace(/_/g, ' ') : typeof cleanProps.status === 'string' ? cleanProps.status.replace(/_/g, ' ') : null;
     const relSample = relatedClean.slice(0, 3).map((r) => `${r.label} (${r.relation})`).join(', ');
 
-    const isMultiNode = rawPinned.length >= 2;
     let summary = isMultiNode
       ? `Comparing ${rawPinned.map((p) => p.label).join(', ')}${rawTwoHop.length > 0 ? ` — linked via ${rawTwoHop.slice(0, 2).join('; ')}` : ''}.`
       : `${label} is a ${nodeType.toLowerCase()}${company ? ` at ${company}` : ''}${status ? ` — currently marked as ${status}` : ''}.${relSample ? ` Connected to ${relSample}.` : ''}${rawTwoHop.length > 0 ? ` Broader 2-hop reach: ${rawTwoHop.slice(0, 2).join('; ')}.` : ''}`;
@@ -925,7 +932,7 @@ export async function handleGraphRoutes(
                 role: 'system',
                 content: isMultiNode
                   ? 'Write a clear 3-sentence plain-English synthesis explaining how these selected people, companies, projects, or opportunities relate to each other across 1-hop and 2-hop connections. Highlight shared bridges, people, or themes. Never mention database IDs, technical keys, or JSON. Only use facts provided.'
-                  : 'Write a warm, concise 2-3 sentence plain-English summary of this person, company, project, event, or opportunity in the user\'s personal knowledge graph. Focus on who/what it is, where they work or what it relates to, current status, and both direct and 2-hop connected people/projects. Never mention database IDs, technical keys, or JSON. Only use facts provided.',
+                  : 'Write a warm, insightful 2-4 sentence plain-English summary of this person, company, project, event, or opportunity in the user\'s personal knowledge graph. Prioritize facts from the user\'s saved workspace notes/documents if present, along with where they work or what it relates to, current status, and direct + 2-hop connected people/projects. Never mention database IDs, technical keys, or JSON.',
               },
               {
                 role: 'user',
@@ -942,6 +949,10 @@ export async function handleGraphRoutes(
                         details: cleanProps,
                         directConnections: relatedClean,
                         twoHopConnections: rawTwoHop,
+                        workspaceNotes: relatedNotes.map((n) => ({
+                          title: n.title,
+                          excerpt: n.snippet,
+                        })),
                       }
                 ),
               },
@@ -968,7 +979,7 @@ export async function handleGraphRoutes(
 
     try {
       const saved = await dbUpsertGraphSummary(workspaceId, cacheKey, {
-        fingerprint,
+        fingerprint: fullFingerprint,
         overview: summary,
         galaxies: [],
         model: modelUsed,
@@ -976,6 +987,7 @@ export async function handleGraphRoutes(
       sendJson(res, 200, {
         nodeId,
         summary: saved.overview,
+        relatedNotes,
         model: saved.model,
         updatedAt: saved.updatedAt,
         cached: false,
@@ -984,6 +996,7 @@ export async function handleGraphRoutes(
       sendJson(res, 200, {
         nodeId,
         summary,
+        relatedNotes,
         model: modelUsed,
         updatedAt: new Date().toISOString(),
         cached: false,

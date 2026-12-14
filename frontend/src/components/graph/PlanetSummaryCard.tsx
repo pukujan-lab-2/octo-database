@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { ExternalLink, Pin, RefreshCw, Sparkles, X } from "lucide-react";
+import { BookOpen, ExternalLink, Pin, RefreshCw, Sparkles, X } from "lucide-react";
 import type { UniverseNode } from "@/lib/graph-universe";
+import type { RelatedWorkspaceNote } from "./PlanetDossierDrawer";
 import { cn } from "@/lib/utils";
 
 export interface RelatedPlanetLink {
@@ -14,10 +15,11 @@ interface PlanetSummaryCardProps {
   summaryLoading: boolean;
   summaryModel?: string | null;
   related: RelatedPlanetLink[];
-  twoHopPaths: string[];
+  relatedNotes: RelatedWorkspaceNote[];
   isPinned: boolean;
   pinnedCount: number;
   onTogglePin: () => void;
+  onOpenDossier: () => void;
   onSelectRelated: (node: UniverseNode) => void;
   onRefreshSummary: () => void;
   onClose: () => void;
@@ -141,10 +143,11 @@ export function PlanetSummaryCard({
   summaryLoading,
   summaryModel,
   related,
-  twoHopPaths,
+  relatedNotes,
   isPinned,
   pinnedCount,
   onTogglePin,
+  onOpenDossier,
   onSelectRelated,
   onRefreshSummary,
   onClose,
@@ -278,55 +281,71 @@ export function PlanetSummaryCard({
         </div>
       ) : null}
 
-      {/* Clickable Related Planets (People, Companies, Projects, etc.) */}
-      <div className="mt-3.5 space-y-2 border-t border-white/10 pt-3">
-        <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400">
-          Connected Planets ({related.length})
+      {/* Compact Connected Planets preview (cap at 5 so card stays crisp & scannable) */}
+      <div className="mt-3 space-y-1.5 border-t border-white/10 pt-2.5">
+        <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400">
+          <span>Connected ({related.length})</span>
+          {related.length > 5 ? (
+            <button
+              type="button"
+              onClick={onOpenDossier}
+              className="text-amber-300/90 hover:underline"
+            >
+              +{related.length - 5} more
+            </button>
+          ) : null}
         </div>
         {groupedEntries.length === 0 ? (
           <p className="text-xs text-slate-400">No direct connections in this view.</p>
         ) : (
-          <div className="space-y-2">
-            {groupedEntries.map(([rel, targets]) => (
-              <div key={rel} className="space-y-1">
-                <p className="text-[10px] font-medium capitalize text-slate-400">{rel}</p>
-                <div className="flex flex-wrap gap-1.5">
-                  {targets.slice(0, 8).map((target) => (
-                    <button
-                      key={target.id}
-                      type="button"
-                      onClick={() => onSelectRelated(target)}
-                      className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-left text-xs text-slate-100 transition hover:border-amber-300/45 hover:bg-white/10"
-                    >
-                      <span
-                        className="h-2 w-2 shrink-0 rounded-full"
-                        style={{ backgroundColor: target.color }}
-                      />
-                      <span className="truncate">{target.label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
+          <div className="flex flex-wrap gap-1.5">
+            {related.slice(0, 5).map((item, idx) => (
+              <button
+                key={`${item.node.id}-${idx}`}
+                type="button"
+                onClick={() => onSelectRelated(item.node)}
+                className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-left text-[11px] text-slate-100 transition hover:border-amber-300/45 hover:bg-white/10"
+                title={item.relation.replace(/_/g, " ").toLowerCase()}
+              >
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: item.node.color }}
+                />
+                <span className="truncate">{item.node.label}</span>
+              </button>
             ))}
           </div>
         )}
       </div>
 
-      {/* 2-Hop Extended Context */}
-      {twoHopPaths.length > 0 ? (
-        <div className="mt-3 space-y-1 border-t border-white/10 pt-2.5">
-          <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-400">
-            2-Hop Connections
+      {/* Matching Workspace Notes preview (if any) */}
+      {relatedNotes.length > 0 ? (
+        <div className="mt-2.5 space-y-1 border-t border-white/10 pt-2.5">
+          <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-indigo-300">
+            <BookOpen className="h-3 w-3" />
+            Workspace Notes ({relatedNotes.length})
           </div>
-          <ul className="space-y-1">
-            {twoHopPaths.slice(0, 4).map((path, idx) => (
-              <li key={idx} className="text-[11px] leading-snug text-slate-300">
-                <span className="text-amber-300/80">✦</span> {path}
-              </li>
-            ))}
-          </ul>
+          {relatedNotes.slice(0, 2).map((doc) => (
+            <button
+              key={doc.documentId}
+              type="button"
+              onClick={onOpenDossier}
+              className="block w-full truncate rounded-md border border-indigo-400/20 bg-indigo-500/10 px-2.5 py-1 text-left text-[11px] text-indigo-100 transition hover:bg-indigo-500/20"
+            >
+              {doc.title}
+            </button>
+          ))}
         </div>
       ) : null}
+
+      {/* Open Full Dossier button (Orbitgraph style) */}
+      <button
+        type="button"
+        onClick={onOpenDossier}
+        className="mt-3 w-full rounded-xl border border-amber-300/35 bg-amber-400/12 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.16em] text-amber-200 transition hover:bg-amber-400/22"
+      >
+        Open full dossier ↗
+      </button>
 
       {/* Collapsed Technical Details (hidden by default!) */}
       <div className="mt-3 border-t border-white/10 pt-2">

@@ -1,10 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Panel, StatusPill } from "@/components/portal/Panel";
 import { StatTile } from "@/components/portal/StatTile";
 import { EmptyState, ErrorState } from "@/components/portal/EmptyState";
+import {
+  OrbitSolarScene,
+  type OrbitSolarHandle,
+  type OrbitViewPreset,
+  type PlanetAnchor,
+} from "@/components/graph/OrbitSolarScene";
+import { PlanetSummaryCard, type RelatedPlanetLink } from "@/components/graph/PlanetSummaryCard";
 import { UniverseCanvas, type UniverseCanvasHandle } from "@/components/graph/UniverseCanvas";
 import { api, errorMessage } from "@/lib/api";
 import { formatCount } from "@/lib/format";
@@ -12,29 +19,24 @@ import { extractVisualGraphFromRows } from "@/lib/graph-layout";
 import {
   buildNodeStory,
   computeUniverseLayout,
-  type GraphViewMode,
   type UniverseNode,
 } from "@/lib/graph-universe";
 import { cn } from "@/lib/utils";
 import { toast } from "@/utils/toast";
 import {
-  ArrowLeft,
   Compass,
   Database,
-  Eye,
-  EyeOff,
   GitBranch,
-  Globe2,
   Layers,
   Maximize2,
   Minimize2,
   Orbit,
+  Pause,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
-  Waypoints,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -88,6 +90,14 @@ interface GraphSummaryResponse {
   cached: boolean;
 }
 
+interface NodeSummaryResponse {
+  nodeId: string;
+  summary: string;
+  model: string;
+  updatedAt: string;
+  cached: boolean;
+}
+
 const DEFAULT_EDGE_QUERY = "MATCH (a)-[r]->(b) RETURN a, type(r) AS rel, b LIMIT 220";
 const DEFAULT_NODE_QUERY = "MATCH (n) RETURN n LIMIT 220";
 
@@ -97,12 +107,44 @@ const QUERY_PRESETS: Array<{ label: string; language: "cypher" | "sql"; query: s
   { label: "Counts by type", language: "cypher", query: "MATCH (n) RETURN labels(n) AS type, count(n) AS count LIMIT 50" },
 ];
 
-const VIEW_MODES: Array<{ id: GraphViewMode; label: string; icon: typeof Sparkles; hint: string }> = [
-  { id: "universe", label: "Universe", icon: Sparkles, hint: "Glowing 2D galaxies & constellations" },
-  { id: "orbit3d", label: "3D Orbit", icon: Globe2, hint: "Drag to rotate in 3D starfield" },
-  { id: "skilltree", label: "Skill Tree", icon: Waypoints, hint: "Branching paths across galaxies" },
-  { id: "rings", label: "Orbit Rings", icon: Orbit, hint: "Concentric rings around selected star" },
+const ORBIT_PRESETS: Array<{ id: OrbitViewPreset; label: string }> = [
+  { id: "angle", label: "Orbit" },
+  { id: "top", label: "Plan" },
+  { id: "edge", label: "Edge" },
 ];
+
+/** Ported from Orbitgraph's anchor.ts: keeps the floating PlanetCard beside its planet without clipping. */
+function placeBeside(
+  anchor: PlanetAnchor,
+  card: { w: number; h: number },
+  view: { w: number; h: number },
+): { left: number; top: number } {
+  const GAP = 18;
+  const MARGIN = 14;
+  const lo = MARGIN;
+  const hi = Math.max(lo, view.h - MARGIN - card.h);
+  const clampTop = (t: number) => Math.min(Math.max(t, lo), hi);
+  const clampLeft = (l: number) => Math.min(Math.max(l, MARGIN), Math.max(MARGIN, view.w - MARGIN - card.w));
+
+  const right = anchor.x + anchor.radiusPx + GAP;
+  if (right + card.w <= view.w - MARGIN) return { left: right, top: clampTop(anchor.y - card.h / 2) };
+
+  const left = anchor.x - anchor.radiusPx - GAP - card.w;
+  if (left >= MARGIN) return { left, top: clampTop(anchor.y - card.h / 2) };
+
+  const above = anchor.y > view.h / 2;
+  const top = above ? anchor.y - anchor.radiusPx - GAP - card.h : anchor.y + anchor.radiusPx + GAP;
+  return { left: clampLeft(anchor.x - card.w / 2), top: clampTop(top) };
+}
+
+function pickBestDefaultNamespace(namespaces: string[]): string {
+  if (namespaces.length === 0) return "default";
+  for (const preferred of ["relationships", "default", "knowledge", "main"]) {
+    if (namespaces.includes(preferred)) return preferred;
+  }
+  const nonEval = namespaces.find((ns) => !ns.toLowerCase().includes("eval") && ns !== "ledger");
+  return nonEval ?? namespaces[0]!;
+}
 
 export function GraphView({ workspaceId, role }: { workspaceId: string; role?: string }) {
   const [selectedNs, setSelectedNs] = useState<string>("default");
@@ -114,18 +156,22 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
   const [excludedTypes, setExcludedTypes] = useState<Set<string>>(() => new Set());
   const [excludedRels, setExcludedRels] = useState<Set<string>>(() => new Set());
 
-  // Universe view & interaction states
-  const [viewMode, setViewMode] = useState<GraphViewMode>("universe");
-  const [showNebula, setShowNebula] = useState<boolean>(true);
-  const [focusHops, setFocusHops] = useState<0 | 1 | 2>(0);
+  // Orbitgraph 3D Solar System vs 2D Galaxies Map
+  const [sceneMode, setSceneMode] = useState<"orbit3d" | "galaxies2d">("orbit3d");
+  const [orbitPreset, setOrbitPreset] = useState<OrbitViewPreset>("angle");
+  const [orbitPaused, setOrbitPaused] = useState<boolean>(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedGalaxyId, setSelectedGalaxyId] = useState<string | null>(null);
   const [collapsedGalaxies, setCollapsedGalaxies] = useState<Set<string>>(() => new Set());
-  const [showRawProperties, setShowRawProperties] = useState<boolean>(true);
 
   const [customRows, setCustomRows] = useState<Array<Record<string, unknown>> | null>(null);
   const [customError, setCustomError] = useState<string | null>(null);
-  const canvasRef = useRef<UniverseCanvasHandle | null>(null);
+
+  const solarRef = useRef<OrbitSolarHandle | null>(null);
+  const canvas2dRef = useRef<UniverseCanvasHandle | null>(null);
+  const floatingCardRef = useRef<HTMLDivElement | null>(null);
+  const lastAnchorRef = useRef<PlanetAnchor | null>(null);
+  const cardSizeRef = useRef({ w: 350, h: 360 });
 
   const healthQuery = useQuery({
     queryKey: ["graph-health", workspaceId],
@@ -138,7 +184,7 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
   useEffect(() => {
     if (namespaces.length === 0) return;
     if (!namespaces.includes(selectedNs)) {
-      setSelectedNs(namespaces[0]!);
+      setSelectedNs(pickBestDefaultNamespace(namespaces));
     }
   }, [namespaces, selectedNs]);
 
@@ -150,7 +196,6 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     setExcludedTypes(new Set());
     setExcludedRels(new Set());
     setCollapsedGalaxies(new Set());
-    setFocusHops(0);
   }, [workspaceId, selectedNs]);
 
   const configured = healthQuery.data?.configured ?? false;
@@ -251,10 +296,9 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     return { nodes: keptNodes, edges: keptEdges };
   }, [rawVisualGraph.nodes, rawVisualGraph.edges, excludedTypes, excludedRels, searchTerm]);
 
-  // Compute full multi-view Universe + Galaxies layout
   const universe = useMemo(
-    () => computeUniverseLayout(filteredBase.nodes, filteredBase.edges, viewMode, selectedNodeId),
-    [filteredBase.nodes, filteredBase.edges, viewMode, selectedNodeId],
+    () => computeUniverseLayout(filteredBase.nodes, filteredBase.edges, "universe", selectedNodeId),
+    [filteredBase.nodes, filteredBase.edges, selectedNodeId],
   );
 
   const nodeMap = useMemo(
@@ -263,8 +307,63 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
   );
   const selectedNode = selectedNodeId ? nodeMap.get(selectedNodeId) ?? null : null;
 
-  // Compute a deterministic fingerprint for the current namespace graph so the
-  // Living Universe Brief loads instantly from cache and auto-updates on changes
+  // Connected planets for the clicked planet
+  const selectedRelated: RelatedPlanetLink[] = useMemo(() => {
+    if (!selectedNode) return [];
+    const out: RelatedPlanetLink[] = [];
+    for (const e of universe.edges) {
+      if (e.source === selectedNode.id) {
+        const other = nodeMap.get(e.target);
+        if (other) out.push({ relation: e.label, node: other });
+      } else if (e.target === selectedNode.id) {
+        const other = nodeMap.get(e.source);
+        if (other) out.push({ relation: e.label, node: other });
+      }
+    }
+    return out;
+  }, [selectedNode, universe.edges, nodeMap]);
+
+  // Direct DOM positioning of floating anchored PlanetSummaryCard (Orbitgraph style)
+  const positionFloatingCard = useCallback(() => {
+    const el = floatingCardRef.current;
+    const parent = el?.parentElement;
+    if (!el || !parent) return;
+    const anchor = lastAnchorRef.current;
+    if (!anchor) {
+      // Fallback placement (e.g., in 2D Galaxies mode): top-right floating glass card
+      el.style.transform = `translate3d(${Math.max(14, parent.clientWidth - cardSizeRef.current.w - 16)}px, 16px, 0)`;
+      return;
+    }
+    const { left, top } = placeBeside(
+      anchor,
+      cardSizeRef.current,
+      { w: parent.clientWidth, h: parent.clientHeight },
+    );
+    el.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+  }, []);
+
+  const handleAnchor = useCallback(
+    (anchor: PlanetAnchor | null) => {
+      lastAnchorRef.current = anchor;
+      if (anchor) positionFloatingCard();
+    },
+    [positionFloatingCard],
+  );
+
+  useEffect(() => {
+    const el = floatingCardRef.current;
+    if (!el || !selectedNode) return;
+    const measure = () => {
+      cardSizeRef.current = { w: el.offsetWidth || 350, h: el.offsetHeight || 340 };
+      positionFloatingCard();
+    };
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    measure();
+    return () => ro.disconnect();
+  }, [selectedNode, positionFloatingCard, sceneMode]);
+
+  // Overall Universe & Galaxies Living Brief
   const totalVertices = (schemaQuery.data?.vertexTypes ?? []).reduce((sum, t) => sum + (t.records || 0), 0);
   const totalEdges = (schemaQuery.data?.edgeTypes ?? []).reduce((sum, t) => sum + (t.records || 0), 0);
   const schemaTypeCount = (schemaQuery.data?.vertexTypes.length ?? 0) + (schemaQuery.data?.edgeTypes.length ?? 0);
@@ -339,6 +438,45 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     },
   });
 
+  // Per-Planet Automated AI Prose Summary (cached in Postgres by node fingerprint)
+  const nodeSummaryPayload = useMemo(() => {
+    if (!selectedNode) return null;
+    const rels = selectedRelated.slice(0, 16).map((r) => ({
+      relation: r.relation,
+      label: r.node.label,
+      type: r.node.type,
+    }));
+    const fp = `${selectedNode.label}::${selectedNode.type}::${rels.length}::${Object.keys(selectedNode.properties).length}`.slice(0, 120);
+    return {
+      workspaceId,
+      namespace: selectedNs,
+      nodeId: selectedNode.id,
+      label: selectedNode.label,
+      nodeType: selectedNode.type,
+      fingerprint: fp,
+      properties: selectedNode.properties,
+      related: rels,
+    };
+  }, [workspaceId, selectedNs, selectedNode, selectedRelated]);
+
+  const nodeSummaryQuery = useQuery({
+    queryKey: ["graph-node-summary", workspaceId, selectedNs, nodeSummaryPayload?.nodeId, nodeSummaryPayload?.fingerprint],
+    enabled: Boolean(nodeSummaryPayload && configured),
+    staleTime: 120_000,
+    queryFn: () => api.post<NodeSummaryResponse>("/api/graph/node-summary", nodeSummaryPayload!),
+  });
+
+  const refreshNodeSummaryMutation = useMutation({
+    mutationFn: () =>
+      api.post<NodeSummaryResponse>("/api/graph/node-summary", {
+        ...nodeSummaryPayload!,
+        forceRefresh: true,
+      }),
+    onSuccess: () => {
+      void nodeSummaryQuery.refetch();
+    },
+  });
+
   const galaxySummaryMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const g of summaryQuery.data?.galaxies ?? []) {
@@ -346,30 +484,6 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     }
     return map;
   }, [summaryQuery.data?.galaxies]);
-
-  // Grouped connections for the selected star
-  const selectedConnections = useMemo(() => {
-    if (!selectedNode) return [];
-    const groups = new Map<string, Array<{ rel: string; direction: "out" | "in"; other: UniverseNode }>>();
-    for (const e of universe.edges) {
-      if (e.source === selectedNode.id) {
-        const other = nodeMap.get(e.target);
-        if (!other) continue;
-        const key = e.label.replace(/_/g, " ");
-        const arr = groups.get(key) ?? [];
-        arr.push({ rel: e.label, direction: "out", other });
-        groups.set(key, arr);
-      } else if (e.target === selectedNode.id) {
-        const other = nodeMap.get(e.source);
-        if (!other) continue;
-        const key = e.label.replace(/_/g, " ");
-        const arr = groups.get(key) ?? [];
-        arr.push({ rel: e.label, direction: "in", other });
-        groups.set(key, arr);
-      }
-    }
-    return Array.from(groups.entries()).sort((a, b) => b[1].length - a[1].length);
-  }, [selectedNode, universe.edges, nodeMap]);
 
   const canProject = role === "owner" || role === "admin" || role === "operator";
   const refreshing = healthQuery.isFetching || schemaQuery.isFetching || sampleQuery.isFetching;
@@ -409,29 +523,17 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     });
   }
 
-  function jumpToStar(node: UniverseNode) {
-    setSelectedNodeId(node.id);
-    setSelectedGalaxyId(null);
-    setCollapsedGalaxies((prev) => {
-      if (!prev.has(node.galaxyId)) return prev;
-      const next = new Set(prev);
-      next.delete(node.galaxyId);
-      return next;
-    });
-    canvasRef.current?.flyTo(node.x, node.y, 1.35);
-  }
-
   return (
     <div data-testid="view-graph" className="animate-fade-rise space-y-6">
       {/* Engine status & namespace switcher strip */}
       <div className="panel flex flex-wrap items-center justify-between gap-4 px-5 py-4">
         <div className="flex flex-wrap items-center gap-3">
-          <span className="flex h-9 w-9 items-center justify-center rounded-md bg-primary/12 text-primary ring-1 ring-primary/30">
-            <Sparkles className="h-4 w-4" />
+          <span className="flex h-9 w-9 items-center justify-center rounded-md bg-amber-400/15 text-amber-300 ring-1 ring-amber-400/35">
+            <Orbit className="h-4 w-4" />
           </span>
           <div>
             <div className="flex items-center gap-2">
-              <p className="font-display text-sm font-semibold">Octo Universe · Graph Explorer</p>
+              <p className="font-display text-sm font-semibold">Octo Orbitgraph</p>
               <StatusPill tone={configured ? "success" : "warning"} dot>
                 {healthQuery.isPending ? "checking" : configured ? "connected" : "not configured"}
               </StatusPill>
@@ -442,7 +544,7 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
               ) : null}
             </div>
             <p className="text-xs text-muted-foreground">
-              Explore workspaces as glowing galaxies, 3D starfields, branching skill trees, or concentric orbit rings with living briefs.
+              3D solar-system explorer with orbiting planets, anchored summary cards, and self-updating galaxy briefs.
             </p>
           </div>
         </div>
@@ -510,76 +612,113 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
               value={formatCount(universe.galaxies.length)}
               tone="primary"
               icon={<Sparkles className="h-4 w-4" />}
-              detail={`Auto-grouped themes in "${selectedNs}"`}
+              detail={`Themes detected in "${selectedNs}"`}
             />
             <StatTile
-              label="Stars (Vertices)"
+              label="Planets"
               value={schemaQuery.data?.provisioned ? formatCount(totalVertices) : "0"}
               tone="info"
               icon={<Database className="h-4 w-4" />}
-              detail={`Showing ${formatCount(universe.nodes.length)} visible stars`}
+              detail={`Showing ${formatCount(universe.nodes.length)} active planets`}
             />
             <StatTile
-              label="Threads (Edges)"
+              label="Connections"
               value={schemaQuery.data?.provisioned ? formatCount(totalEdges) : "0"}
               tone="default"
               icon={<GitBranch className="h-4 w-4" />}
-              detail={`Directed links in "${selectedNs}"`}
+              detail={`Relationships in "${selectedNs}"`}
             />
             <StatTile
-              label="Schema types"
+              label="Categories"
               value={schemaQuery.data?.provisioned ? formatCount(schemaTypeCount) : "0"}
               tone="default"
               icon={<Layers className="h-4 w-4" />}
-              detail={`${schemaQuery.data?.vertexTypes.length ?? 0} star · ${schemaQuery.data?.edgeTypes.length ?? 0} link types`}
+              detail={`${schemaQuery.data?.vertexTypes.length ?? 0} planet · ${schemaQuery.data?.edgeTypes.length ?? 0} link types`}
             />
           </div>
 
-          {/* Interactive Universe Canvas + Living Summary / Star Reader */}
-          <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_360px]">
+          {/* Main 3D Orbitgraph Solar System + Living Brief Sidebar */}
+          <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_340px]">
             <Panel
-              eyebrow={`Interactive universe · ${selectedNs}`}
-              title="Constellation Explorer"
+              eyebrow={`Orbitgraph · ${selectedNs}`}
+              title={sceneMode === "orbit3d" ? "3D Solar System" : "2D Galaxies Map"}
               action={
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {/* View Mode Switcher */}
+                  {/* 3D Solar vs 2D Galaxies switch */}
                   <div className="mr-1 flex items-center rounded-md border border-border/80 bg-muted/40 p-0.5">
-                    {VIEW_MODES.map((m) => {
-                      const Icon = m.icon;
-                      const active = viewMode === m.id;
-                      return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          title={m.hint}
-                          onClick={() => setViewMode(m.id)}
-                          className={cn(
-                            "flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors",
-                            active
-                              ? "bg-primary text-primary-foreground shadow-sm"
-                              : "text-muted-foreground hover:text-foreground",
-                          )}
-                        >
-                          <Icon className="h-3 w-3" />
-                          <span className="hidden sm:inline">{m.label}</span>
-                        </button>
-                      );
-                    })}
+                    <button
+                      type="button"
+                      onClick={() => setSceneMode("orbit3d")}
+                      className={cn(
+                        "flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors",
+                        sceneMode === "orbit3d"
+                          ? "bg-primary text-primary-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <Orbit className="h-3 w-3" /> 3D Orbit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSceneMode("galaxies2d");
+                        lastAnchorRef.current = null;
+                      }}
+                      className={cn(
+                        "flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors",
+                        sceneMode === "galaxies2d"
+                          ? "bg-primary text-primary-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <Sparkles className="h-3 w-3" /> Galaxies
+                    </button>
                   </div>
+
+                  {/* Orbitgraph Camera Presets (Orbit / Plan / Edge) + Pause */}
+                  {sceneMode === "orbit3d" ? (
+                    <>
+                      <div className="flex items-center rounded-md border border-border/80 bg-muted/40 p-0.5">
+                        {ORBIT_PRESETS.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => {
+                              setOrbitPreset(p.id);
+                              solarRef.current?.setView(p.id);
+                            }}
+                            className={cn(
+                              "rounded px-2 py-1 text-[11px] font-medium transition-colors",
+                              orbitPreset === p.id
+                                ? "bg-amber-400/20 text-amber-300"
+                                : "text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                      <Button
+                        size="sm"
+                        variant={orbitPaused ? "secondary" : "ghost"}
+                        onClick={() => setOrbitPaused((v) => !v)}
+                        aria-label={orbitPaused ? "Resume orbits" : "Pause orbits"}
+                        title={orbitPaused ? "Resume orbiting" : "Pause orbiting"}
+                        className="h-7 w-7 p-0"
+                      >
+                        {orbitPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+                      </Button>
+                    </>
+                  ) : null}
 
                   <Button
                     size="sm"
-                    variant={showNebula ? "secondary" : "ghost"}
-                    onClick={() => setShowNebula((v) => !v)}
-                    className="h-7 px-2 text-[11px]"
-                    title="Toggle glowing galaxy nebula clouds"
-                  >
-                    {showNebula ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                  </Button>
-                  <Button
-                    size="sm"
                     variant="ghost"
-                    onClick={() => canvasRef.current?.zoomBy(1.22)}
+                    onClick={() =>
+                      sceneMode === "orbit3d"
+                        ? solarRef.current?.zoomBy(1.22)
+                        : canvas2dRef.current?.zoomBy(1.22)
+                    }
                     aria-label="Zoom in"
                     className="h-7 w-7 p-0"
                   >
@@ -588,7 +727,11 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                   <Button
                     size="sm"
                     variant="ghost"
-                    onClick={() => canvasRef.current?.zoomBy(0.82)}
+                    onClick={() =>
+                      sceneMode === "orbit3d"
+                        ? solarRef.current?.zoomBy(0.82)
+                        : canvas2dRef.current?.zoomBy(0.82)
+                    }
                     aria-label="Zoom out"
                     className="h-7 w-7 p-0"
                   >
@@ -600,12 +743,13 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                     onClick={() => {
                       setSelectedNodeId(null);
                       setSelectedGalaxyId(null);
-                      setFocusHops(0);
                       setCollapsedGalaxies(new Set());
                       setExcludedTypes(new Set());
                       setExcludedRels(new Set());
                       setSearchTerm("");
-                      canvasRef.current?.resetCamera();
+                      setOrbitPreset("angle");
+                      solarRef.current?.resetCamera();
+                      canvas2dRef.current?.resetCamera();
                     }}
                     aria-label="Reset view"
                     className="h-7 w-7 p-0"
@@ -623,7 +767,7 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                     <Input
                       value={searchTerm}
                       onChange={(e) => setSearchTerm(e.target.value)}
-                      placeholder="Search stars by name, category, or saved note…"
+                      placeholder="Search people, companies, projects, or opportunities…"
                       className="h-8 pl-8 text-xs"
                     />
                   </div>
@@ -670,7 +814,6 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                   </div>
                 </div>
 
-                {/* Optional Relationship Filter Row */}
                 {allRelTypes.length > 1 ? (
                   <div className="flex flex-wrap items-center gap-1 pt-0.5">
                     <span className="mr-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -714,316 +857,210 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                 />
               ) : universe.nodes.length === 0 ? (
                 <EmptyState
-                  title={sampleQuery.isPending ? "Loading universe…" : "No matching stars"}
+                  title={sampleQuery.isPending ? "Loading solar system…" : "No matching planets"}
                   description={
                     sampleQuery.isPending
-                      ? "Mapping vertices, relationships, and galaxies from ArcadeDB."
+                      ? "Plotting planets, orbits, and relationships from ArcadeDB."
                       : "Try clearing a filter or running a custom read-only query below."
                   }
                 />
               ) : (
-                <div className="relative h-[560px] w-full overflow-hidden bg-[#050814]">
-                  <UniverseCanvas
-                    ref={canvasRef}
-                    nodes={universe.nodes}
-                    edges={universe.edges}
-                    galaxies={universe.galaxies}
-                    viewMode={viewMode}
-                    showNebula={showNebula}
-                    focusHops={focusHops}
-                    selectedNodeId={selectedNodeId}
-                    selectedGalaxyId={selectedGalaxyId}
-                    collapsedGalaxies={collapsedGalaxies}
-                    onSelectNode={(id) => {
-                      setSelectedNodeId(id);
-                      if (id) setSelectedGalaxyId(null);
-                    }}
-                    onSelectGalaxy={(gid) => setSelectedGalaxyId(gid)}
-                    onToggleCollapseGalaxy={toggleCollapseGalaxy}
-                  />
+                <div className="relative h-[600px] w-full overflow-hidden bg-[#05071a]">
+                  {sceneMode === "orbit3d" ? (
+                    <OrbitSolarScene
+                      ref={solarRef}
+                      nodes={universe.nodes}
+                      edges={universe.edges}
+                      selectedNodeId={selectedNodeId}
+                      paused={orbitPaused}
+                      sunLabel={selectedNs}
+                      onSelect={(id) => {
+                        setSelectedNodeId(id);
+                        if (id) setSelectedGalaxyId(null);
+                      }}
+                      onAnchor={handleAnchor}
+                    />
+                  ) : (
+                    <UniverseCanvas
+                      ref={canvas2dRef}
+                      nodes={universe.nodes}
+                      edges={universe.edges}
+                      galaxies={universe.galaxies}
+                      viewMode="universe"
+                      showNebula
+                      focusHops={0}
+                      selectedNodeId={selectedNodeId}
+                      selectedGalaxyId={selectedGalaxyId}
+                      collapsedGalaxies={collapsedGalaxies}
+                      onSelectNode={(id) => {
+                        setSelectedNodeId(id);
+                        if (id) setSelectedGalaxyId(null);
+                      }}
+                      onSelectGalaxy={(gid) => setSelectedGalaxyId(gid)}
+                      onToggleCollapseGalaxy={toggleCollapseGalaxy}
+                    />
+                  )}
 
-                  {/* Subtle bottom-left interaction guide */}
-                  <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2 rounded-lg border border-indigo-400/20 bg-slate-950/75 px-3 py-1.5 text-[11px] text-slate-300 backdrop-blur-md">
-                    <Compass className="h-3.5 w-3.5 text-indigo-400" />
+                  {/* Floating Translucent Glass Planet Card anchored right beside the clicked planet! */}
+                  {selectedNode ? (
+                    <div
+                      ref={floatingCardRef}
+                      className="absolute left-0 top-0 z-20 will-change-transform"
+                    >
+                      <PlanetSummaryCard
+                        node={selectedNode}
+                        proseSummary={
+                          nodeSummaryQuery.data?.summary ??
+                          buildNodeStory(selectedNode, universe.edges, nodeMap)
+                        }
+                        summaryLoading={
+                          nodeSummaryQuery.isFetching || refreshNodeSummaryMutation.isPending
+                        }
+                        summaryModel={nodeSummaryQuery.data?.model ?? null}
+                        related={selectedRelated}
+                        onSelectRelated={(target) => {
+                          setSelectedNodeId(target.id);
+                          if (sceneMode === "galaxies2d") {
+                            canvas2dRef.current?.flyTo(target.x, target.y, 1.3);
+                          }
+                        }}
+                        onRefreshSummary={() => refreshNodeSummaryMutation.mutate()}
+                        onClose={() => setSelectedNodeId(null)}
+                      />
+                    </div>
+                  ) : null}
+
+                  {/* Bottom-left navigation hint */}
+                  <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2 rounded-lg border border-indigo-300/20 bg-[#070b1e]/80 px-3 py-1.5 text-[11px] text-slate-300 backdrop-blur-md">
+                    <Compass className="h-3.5 w-3.5 text-amber-300" />
                     <span>
-                      {viewMode === "orbit3d"
-                        ? "Drag to orbit 3D · Scroll to zoom · Click any star"
-                        : "Drag to pan · Scroll to zoom · Click any star or galaxy orb"}
+                      {sceneMode === "orbit3d"
+                        ? "Drag to orbit · Scroll to zoom · Click any planet to open its summary card right beside it"
+                        : "Drag to pan · Scroll to zoom · Click any planet or collapsed galaxy orb"}
                     </span>
                   </div>
                 </div>
               )}
             </Panel>
 
-            {/* Right-hand Living Brief & Star Story Reader */}
+            {/* Right-hand Living Universe Brief & Galaxies Panel */}
             <div className="space-y-6">
               <Panel
-                eyebrow={selectedNode ? "Star Inspector" : "Living Universe Brief"}
-                title={selectedNode ? selectedNode.label : `What "${selectedNs}" Is About`}
+                eyebrow="Living Brief"
+                title={`About "${selectedNs}"`}
                 action={
-                  selectedNode ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 gap-1 px-2 text-xs"
-                      onClick={() => {
-                        setSelectedNodeId(null);
-                        setFocusHops(0);
-                      }}
-                    >
-                      <ArrowLeft className="h-3.5 w-3.5" /> Brief
-                    </Button>
-                  ) : (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-7 gap-1 px-2 text-xs"
-                      disabled={!summaryPayload || refreshSummaryMutation.isPending}
-                      onClick={() => refreshSummaryMutation.mutate()}
-                      title="Refresh living summary"
-                    >
-                      <RefreshCw className={cn("h-3 w-3", refreshSummaryMutation.isPending && "animate-spin")} />
-                      Refresh
-                    </Button>
-                  )
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 gap-1 px-2 text-xs"
+                    disabled={!summaryPayload || refreshSummaryMutation.isPending}
+                    onClick={() => refreshSummaryMutation.mutate()}
+                    title="Refresh automated brief"
+                  >
+                    <RefreshCw className={cn("h-3 w-3", refreshSummaryMutation.isPending && "animate-spin")} />
+                    Refresh
+                  </Button>
                 }
               >
-                <div className="max-h-[560px] space-y-4 overflow-y-auto p-4">
-                  {selectedNode ? (
-                    <>
-                      {/* Star header & category badge */}
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span
-                          className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
-                          style={{
-                            color: selectedNode.color,
-                            borderColor: `${selectedNode.color}55`,
-                            backgroundColor: `${selectedNode.color}18`,
-                          }}
-                        >
-                          <span className="h-2 w-2 rounded-full" style={{ backgroundColor: selectedNode.color }} />
-                          {selectedNode.type}
-                        </span>
-                        <span className="text-[11px] text-muted-foreground">
-                          {selectedNode.degree} {selectedNode.degree === 1 ? "connection" : "connections"}
-                        </span>
-                      </div>
+                <div className="max-h-[600px] space-y-4 overflow-y-auto p-4">
+                  <div className="space-y-2 rounded-lg border border-amber-400/25 bg-amber-400/5 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                        Automated Summary
+                      </span>
+                      <StatusPill tone="success" dot>
+                        {summaryQuery.isFetching
+                          ? "writing"
+                          : summaryQuery.data?.cached
+                            ? "synced"
+                            : "fresh"}
+                      </StatusPill>
+                    </div>
+                    <p className="text-xs leading-relaxed text-foreground">
+                      {summaryQuery.data?.overview ??
+                        (universe.nodes.length > 0
+                          ? `This solar system maps ${universe.nodes.length} planets and ${universe.edges.length} connections across ${universe.galaxies.length} themes. Click any planet to open its summary card right beside it.`
+                          : "Select a namespace with graph data to read its living brief.")}
+                    </p>
+                  </div>
 
-                      {/* Instant plain-English story */}
-                      <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
-                        <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-primary">
-                          Story & Context
-                        </p>
-                        <p className="text-xs leading-relaxed text-foreground">
-                          {buildNodeStory(selectedNode, universe.edges, nodeMap)}
-                        </p>
-                      </div>
-
-                      {/* Focus & Orbit Quick Actions */}
-                      <div className="grid grid-cols-2 gap-2">
-                        <Button
-                          size="sm"
-                          variant={focusHops > 0 ? "default" : "outline"}
-                          className="h-8 text-xs"
-                          onClick={() => setFocusHops((h) => (h === 0 ? 1 : h === 1 ? 2 : 0))}
-                        >
-                          {focusHops === 0 ? "Focus 1-Hop" : focusHops === 1 ? "1-Hop (Tap for 2)" : "2-Hop Focus"}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant={viewMode === "rings" ? "default" : "outline"}
-                          className="h-8 gap-1.5 text-xs"
-                          onClick={() => {
-                            setViewMode(viewMode === "rings" ? "universe" : "rings");
-                            canvasRef.current?.flyTo(0, 0, 1);
-                          }}
-                        >
-                          <Orbit className="h-3.5 w-3.5" />
-                          {viewMode === "rings" ? "Back to Universe" : "Orbit Rings"}
-                        </Button>
-                      </div>
-
-                      {/* Grouped Clickable Connections */}
-                      <div className="space-y-2.5">
-                        <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                          Connections ({selectedConnections.reduce((acc, [, arr]) => acc + arr.length, 0)})
-                        </p>
-                        {selectedConnections.length === 0 ? (
-                          <p className="text-xs text-muted-foreground">No visible links in the current filter.</p>
-                        ) : (
-                          selectedConnections.map(([relLabel, items]) => (
-                            <div key={relLabel} className="space-y-1">
-                              <p className="text-[11px] font-medium capitalize text-muted-foreground">
-                                {relLabel.toLowerCase()} ({items.length})
-                              </p>
-                              <div className="space-y-1">
-                                {items.slice(0, 12).map((item, idx) => (
-                                  <button
-                                    key={`${item.other.id}-${idx}`}
-                                    type="button"
-                                    onClick={() => jumpToStar(item.other)}
-                                    className="flex w-full items-center justify-between gap-2 rounded-md border border-border/60 bg-card/70 px-2.5 py-1.5 text-left transition-colors hover:border-primary/40 hover:bg-muted/60"
-                                  >
-                                    <span className="flex min-w-0 items-center gap-2">
-                                      <span
-                                        className="h-2 w-2 shrink-0 rounded-full"
-                                        style={{ backgroundColor: item.other.color }}
-                                      />
-                                      <span className="truncate text-xs font-medium text-foreground">
-                                        {item.other.label}
-                                      </span>
-                                    </span>
-                                    <span className="shrink-0 text-[10px] text-muted-foreground">
-                                      {item.other.type}
-                                    </span>
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                          ))
-                        )}
-                      </div>
-
-                      {/* Expandable Actual Saved Properties */}
-                      <div className="space-y-1.5 border-t border-border/60 pt-3">
-                        <button
-                          type="button"
-                          onClick={() => setShowRawProperties((v) => !v)}
-                          className="flex w-full items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground"
-                        >
-                          <span>Saved Facts ({Object.keys(selectedNode.properties).length})</span>
-                          <span>{showRawProperties ? "Hide" : "Show"}</span>
-                        </button>
-                        {showRawProperties ? (
-                          <div className="space-y-1.5 rounded-md border border-border bg-muted/35 p-3 text-xs">
-                            {Object.entries(selectedNode.properties).map(([key, val]) => (
-                              <div
-                                key={key}
-                                className="flex flex-col border-b border-border/50 pb-1 last:border-b-0 last:pb-0"
-                              >
-                                <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
-                                  {key}
-                                </span>
-                                <span className="num break-all text-foreground">
-                                  {typeof val === "object" && val !== null ? JSON.stringify(val) : String(val ?? "—")}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        ) : null}
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      {/* Living Universe Brief */}
-                      <div className="space-y-2 rounded-lg border border-primary/25 bg-primary/5 p-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10px] font-semibold uppercase tracking-wider text-primary">
-                            Self-Updating Brief
-                          </span>
-                          <StatusPill tone="success" dot>
-                            {summaryQuery.isFetching
-                              ? "updating"
-                              : summaryQuery.data?.cached
-                                ? "cached · synced"
-                                : "fresh"}
-                          </StatusPill>
-                        </div>
-                        <p className="text-xs leading-relaxed text-foreground">
-                          {summaryQuery.data?.overview ??
-                            (universe.nodes.length > 0
-                              ? `Showing ${universe.nodes.length} stars and ${universe.edges.length} connections across ${universe.galaxies.length} galaxies. Click any galaxy below to zoom straight to it.`
-                              : "Select a namespace with graph data to generate its living universe brief.")}
-                        </p>
-                      </div>
-
-                      {/* Clickable Galaxy Cards */}
-                      {universe.galaxies.length > 0 ? (
-                        <div className="space-y-2">
-                          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                            Galaxies ({universe.galaxies.length}) — click to fly there
-                          </p>
-                          <div className="space-y-2">
-                            {universe.galaxies.map((g) => {
-                              const isSel = selectedGalaxyId === g.id;
-                              const isCollapsed = collapsedGalaxies.has(g.id);
-                              const summaryText = galaxySummaryMap.get(g.id) ?? g.summary;
-                              return (
-                                <div
-                                  key={g.id}
-                                  className={cn(
-                                    "rounded-lg border p-3 transition-colors",
-                                    isSel
-                                      ? "border-primary/60 bg-primary/10"
-                                      : "border-border/80 bg-card/70 hover:border-primary/35",
-                                  )}
+                  {universe.galaxies.length > 0 ? (
+                    <div className="space-y-2">
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        Themes & Galaxies ({universe.galaxies.length})
+                      </p>
+                      <div className="space-y-2">
+                        {universe.galaxies.map((g) => {
+                          const isSel = selectedGalaxyId === g.id;
+                          const isCollapsed = collapsedGalaxies.has(g.id);
+                          const summaryText = galaxySummaryMap.get(g.id) ?? g.summary;
+                          return (
+                            <div
+                              key={g.id}
+                              className={cn(
+                                "rounded-lg border p-3 transition-colors",
+                                isSel
+                                  ? "border-amber-400/55 bg-amber-400/10"
+                                  : "border-border/80 bg-card/70 hover:border-amber-400/35",
+                              )}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const nextSel = isSel ? null : g.id;
+                                    setSelectedGalaxyId(nextSel);
+                                    if (nextSel) {
+                                      setSelectedNodeId(g.hubNodeId);
+                                      if (sceneMode === "galaxies2d") {
+                                        canvas2dRef.current?.flyTo(g.cx, g.cy, 1.15);
+                                      }
+                                    }
+                                  }}
+                                  className="flex min-w-0 flex-1 items-center gap-2 text-left"
                                 >
-                                  <div className="flex items-start justify-between gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        const nextSel = isSel ? null : g.id;
-                                        setSelectedGalaxyId(nextSel);
-                                        if (nextSel) {
-                                          canvasRef.current?.flyTo(g.cx, g.cy, 1.15);
-                                        }
-                                      }}
-                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                                    >
-                                      <span
-                                        className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                        style={{
-                                          backgroundColor: g.color,
-                                          boxShadow: `0 0 10px ${g.color}`,
-                                        }}
-                                      />
-                                      <span className="truncate text-xs font-semibold text-foreground">{g.name}</span>
-                                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
-                                        {g.nodeIds.length}
-                                      </span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => toggleCollapseGalaxy(g.id)}
-                                      title={isCollapsed ? "Expand galaxy stars" : "Collapse galaxy into orb"}
-                                      className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-                                    >
-                                      {isCollapsed ? (
-                                        <Maximize2 className="h-3 w-3" />
-                                      ) : (
-                                        <Minimize2 className="h-3 w-3" />
-                                      )}
-                                    </button>
-                                  </div>
-
-                                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{summaryText}</p>
-
-                                  {isSel && g.highlights.length > 0 ? (
-                                    <ul className="mt-2 space-y-1 border-t border-border/60 pt-2">
-                                      {g.highlights.map((h, i) => (
-                                        <li key={i} className="flex gap-1.5 text-[11px] text-foreground/90">
-                                          <span style={{ color: g.color }}>✦</span>
-                                          <span>{h}</span>
-                                        </li>
-                                      ))}
-                                    </ul>
-                                  ) : null}
-                                </div>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      ) : null}
-                    </>
-                  )}
+                                  <span
+                                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                    style={{
+                                      backgroundColor: g.color,
+                                      boxShadow: `0 0 10px ${g.color}`,
+                                    }}
+                                  />
+                                  <span className="truncate text-xs font-semibold text-foreground">{g.name}</span>
+                                  <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                                    {g.nodeIds.length}
+                                  </span>
+                                </button>
+                                {sceneMode === "galaxies2d" ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleCollapseGalaxy(g.id)}
+                                    title={isCollapsed ? "Expand galaxy" : "Collapse galaxy into orb"}
+                                    className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                                  >
+                                    {isCollapsed ? (
+                                      <Maximize2 className="h-3 w-3" />
+                                    ) : (
+                                      <Minimize2 className="h-3 w-3" />
+                                    )}
+                                  </button>
+                                ) : null}
+                              </div>
+                              <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{summaryText}</p>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               </Panel>
 
-              <Panel eyebrow={`Schema · ${selectedNs}`} title="Vertex & Edge Types">
-                <div className="max-h-56 space-y-3 overflow-y-auto p-4 text-xs">
+              <Panel eyebrow={`Schema · ${selectedNs}`} title="Planet & Link Types">
+                <div className="max-h-52 space-y-3 overflow-y-auto p-4 text-xs">
                   {schemaQuery.data?.vertexTypes.length ? (
                     <div>
-                      <p className="eyebrow mb-1.5">Vertex types</p>
+                      <p className="eyebrow mb-1.5">Planet types</p>
                       <ul className="space-y-1">
                         {schemaQuery.data.vertexTypes.map((vt) => (
                           <li key={vt.name} className="flex items-center justify-between rounded bg-muted/35 px-2.5 py-1.5">
@@ -1042,7 +1079,7 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                   ) : null}
                   {schemaQuery.data?.edgeTypes.length ? (
                     <div>
-                      <p className="eyebrow mb-1.5">Edge types</p>
+                      <p className="eyebrow mb-1.5">Link types</p>
                       <ul className="space-y-1">
                         {schemaQuery.data.edgeTypes.map((et) => (
                           <li key={et.name} className="flex items-center justify-between rounded bg-muted/35 px-2.5 py-1.5">
@@ -1052,9 +1089,6 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                         ))}
                       </ul>
                     </div>
-                  ) : null}
-                  {!schemaQuery.data?.vertexTypes.length && !schemaQuery.data?.edgeTypes.length ? (
-                    <p className="text-muted-foreground">No vertex or edge types defined in this namespace yet.</p>
                   ) : null}
                 </div>
               </Panel>

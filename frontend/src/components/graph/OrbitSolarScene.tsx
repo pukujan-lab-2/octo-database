@@ -2,7 +2,7 @@ import { useEffect, useImperativeHandle, useRef, forwardRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { VisualGraphEdge } from "@/lib/graph-layout";
-import type { UniverseNode } from "@/lib/graph-universe";
+import type { GalaxyCluster, UniverseNode } from "@/lib/graph-universe";
 
 export type OrbitViewPreset = "angle" | "top" | "edge";
 
@@ -22,19 +22,21 @@ export interface OrbitSolarHandle {
 interface OrbitSolarSceneProps {
   nodes: UniverseNode[];
   edges: VisualGraphEdge[];
+  galaxies: GalaxyCluster[];
+  activeGalaxyId: string | null;
   selectedNodeId: string | null;
+  pinnedNodeIds: Set<string>;
   paused: boolean;
-  sunLabel: string;
-  onSelect: (nodeId: string | null) => void;
-  onHover?: (nodeId: string | null) => void;
+  onSelectNode: (nodeId: string | null) => void;
+  onEnterGalaxy: (galaxyId: string) => void;
   onAnchor?: (anchor: PlanetAnchor | null) => void;
 }
 
 const GOLD = "#FFC145";
 const VIEW_VECTORS: Record<OrbitViewPreset, [number, number, number]> = {
-  angle: [0, 15.5, 27],
-  top: [0, 34, 0.01],
-  edge: [0.01, 1.8, 30],
+  angle: [0, 18, 32],
+  top: [0, 42, 0.01],
+  edge: [0.01, 2.2, 36],
 };
 
 let cachedGlow: THREE.Texture | null = null;
@@ -47,9 +49,9 @@ function glowTexture(): THREE.Texture {
   const ctx = canvas.getContext("2d")!;
   const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
   g.addColorStop(0, "rgba(255,255,255,1)");
-  g.addColorStop(0.12, "rgba(255,244,214,0.92)");
-  g.addColorStop(0.32, "rgba(255,193,69,0.42)");
-  g.addColorStop(0.62, "rgba(139,123,255,0.12)");
+  g.addColorStop(0.14, "rgba(255,244,214,0.92)");
+  g.addColorStop(0.35, "rgba(255,193,69,0.4)");
+  g.addColorStop(0.65, "rgba(139,123,255,0.12)");
   g.addColorStop(1, "rgba(0,0,0,0)");
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, size, size);
@@ -103,7 +105,7 @@ function buildStarfield(count: number, inner: number, outer: number, size: numbe
   return new THREE.Points(geometry, material);
 }
 
-function ringGeometry(radius: number, tilt: number, segments = 180) {
+function ringGeometry(radius: number, tilt: number, segments = 128) {
   const pts: THREE.Vector3[] = [];
   for (let i = 0; i <= segments; i++) {
     const a = (i / segments) * Math.PI * 2;
@@ -130,9 +132,18 @@ function createRenderer(): THREE.WebGLRenderer | null {
   }
 }
 
+interface GalaxySystem {
+  galaxy: GalaxyCluster;
+  center: THREE.Vector3;
+  sunMesh: THREE.Mesh;
+  sunHalo: THREE.Sprite;
+  labelEl: HTMLDivElement;
+}
+
 interface Body {
   nodeId: string;
   node: UniverseNode;
+  galaxyCenter: THREE.Vector3;
   ringRadius: number;
   tilt: number;
   planetRadius: number;
@@ -142,22 +153,39 @@ interface Body {
   saturnRing?: THREE.Mesh;
   speed: number;
   angle: number;
+  labelEl: HTMLDivElement;
 }
 
 export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps>(
   function OrbitSolarScene(
-    { nodes, edges, selectedNodeId, paused, sunLabel, onSelect, onHover, onAnchor },
+    {
+      nodes,
+      edges,
+      galaxies,
+      activeGalaxyId,
+      selectedNodeId,
+      pinnedNodeIds,
+      paused,
+      onSelectNode,
+      onEnterGalaxy,
+      onAnchor,
+    },
     ref,
   ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const labelLayerRef = useRef<HTMLDivElement | null>(null);
 
-    const callbacksRef = useRef({ onSelect, onHover, onAnchor });
-    callbacksRef.current = { onSelect, onHover, onAnchor };
+    const callbacksRef = useRef({ onSelectNode, onEnterGalaxy, onAnchor });
+    callbacksRef.current = { onSelectNode, onEnterGalaxy, onAnchor };
 
     const engineRef = useRef<{
-      setData: (n: UniverseNode[], e: VisualGraphEdge[], sun: string) => void;
-      setSelected: (id: string | null) => void;
+      setData: (
+        n: UniverseNode[],
+        e: VisualGraphEdge[],
+        g: GalaxyCluster[],
+        activeGalId: string | null,
+      ) => void;
+      setSelection: (id: string | null, pinned: Set<string>) => void;
       setPaused: (p: boolean) => void;
       setView: (preset: OrbitViewPreset) => void;
       resetCamera: () => void;
@@ -186,13 +214,13 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
       if (!renderer) return;
 
       const scene = new THREE.Scene();
-      scene.fog = new THREE.FogExp2(0x05071a, 0.0068);
+      scene.fog = new THREE.FogExp2(0x05071a, 0.0042);
 
       const camera = new THREE.PerspectiveCamera(
         42,
         container.clientWidth / Math.max(1, container.clientHeight),
         0.1,
-        500,
+        650,
       );
       camera.position.set(...VIEW_VECTORS.angle);
 
@@ -207,27 +235,27 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
       controls.enableDamping = true;
       controls.dampingFactor = 0.06;
       controls.rotateSpeed = 0.55;
-      controls.zoomSpeed = 0.72;
-      controls.minDistance = 8;
-      controls.maxDistance = 95;
+      controls.zoomSpeed = 0.78;
+      controls.minDistance = 7;
+      controls.maxDistance = 165;
       controls.maxPolarAngle = Math.PI * 0.92;
       controls.minPolarAngle = Math.PI * 0.04;
       controls.autoRotate = true;
-      controls.autoRotateSpeed = 0.22;
+      controls.autoRotateSpeed = 0.18;
       controls.target.set(0, 0, 0);
 
-      // Environment lighting + 3,500 multi-tinted stars + 3 nebulae
-      scene.add(new THREE.AmbientLight(0x5560a8, 0.65));
-      scene.add(new THREE.PointLight(0xffc145, 340, 140, 1.65));
+      // Ambient + subtle hemisphere light so planets in ALL galaxies are nicely shaded
+      scene.add(new THREE.AmbientLight(0x7c8bd6, 0.9));
+      scene.add(new THREE.DirectionalLight(0xffe7b3, 1.35));
 
-      const farStars = buildStarfield(2400, 120, 240, 1.5, 0.75);
-      const midStars = buildStarfield(900, 60, 120, 2.1, 0.6);
+      const farStars = buildStarfield(2400, 140, 320, 1.6, 0.75);
+      const midStars = buildStarfield(900, 75, 160, 2.2, 0.58);
       scene.add(farStars, midStars);
 
       for (const [color, pos, scale, opacity] of [
-        ["#8b7bff", [-70, 24, -110], 150, 0.1],
-        ["#4fd8e8", [86, -18, -120], 130, 0.075],
-        ["#ff6f9c", [40, 55, 130], 110, 0.05],
+        ["#8b7bff", [-90, 28, -130], 170, 0.09],
+        ["#4fd8e8", [100, -22, -140], 150, 0.07],
+        ["#ff6f9c", [45, 65, 150], 130, 0.05],
       ] as [string, [number, number, number], number, number][]) {
         const sprite = new THREE.Sprite(
           new THREE.SpriteMaterial({
@@ -244,36 +272,13 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
         scene.add(sprite);
       }
 
-      // Golden central sun
-      const starGroup = new THREE.Group();
-      const starBody = new THREE.Mesh(
-        new THREE.SphereGeometry(1.15, 48, 32),
-        new THREE.MeshBasicMaterial({ color: new THREE.Color("#ffe6a8") }),
-      );
-      const starHalo = new THREE.Sprite(
-        new THREE.SpriteMaterial({
-          map: glowTexture(),
-          color: new THREE.Color(GOLD),
-          transparent: true,
-          opacity: 0.85,
-          depthWrite: false,
-          blending: THREE.AdditiveBlending,
-        }),
-      );
-      starHalo.scale.setScalar(9);
-      const starCorona = starHalo.clone();
-      (starCorona.material as THREE.SpriteMaterial).opacity = 0.28;
-      starCorona.scale.setScalar(20);
-      starGroup.add(starBody, starHalo, starCorona);
-      scene.add(starGroup);
-
-      // Selection golden targeting reticle + beam to sun
+      // Selection golden targeting reticle + beam to its galaxy sun
       const reticle = new THREE.Mesh(
-        new THREE.RingGeometry(1.38, 1.48, 64),
+        new THREE.RingGeometry(1.42, 1.54, 64),
         new THREE.MeshBasicMaterial({
           color: new THREE.Color(GOLD),
           transparent: true,
-          opacity: 0.9,
+          opacity: 0.92,
           side: THREE.DoubleSide,
           depthWrite: false,
           blending: THREE.AdditiveBlending,
@@ -291,7 +296,7 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
         new THREE.LineBasicMaterial({
           color: new THREE.Color(GOLD),
           transparent: true,
-          opacity: 0.32,
+          opacity: 0.36,
           blending: THREE.AdditiveBlending,
           depthWrite: false,
         }),
@@ -302,41 +307,56 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
       const graphGroup = new THREE.Group();
       scene.add(graphGroup);
 
+      let galaxySystems: GalaxySystem[] = [];
       let bodies: Body[] = [];
       let bodyById = new Map<string, Body>();
-      let edgePairs: Array<{ from: string; to: string }> = [];
+      let edgePairs: Array<{ from: string; to: string; crossGalaxy: boolean }> = [];
       let edgeLines: THREE.LineSegments | null = null;
       let selectedId: string | null = null;
+      let pinnedIds = new Set<string>();
       let hoveredId: string | null = null;
+      let hoveredGalaxyId: string | null = null;
       let isPaused = false;
-      let systemRadius = 22;
-      let hasData = false;
-      let lastFit = 0;
+      let systemRadius = 26;
       let transition: { from: THREE.Vector3; to: THREE.Vector3; t: number } | null = null;
 
-      const labels = new Map<string, HTMLDivElement>();
-      const makeLabel = (text: string, isSun = false) => {
+      function makeLabel(text: string, variant: "planet" | "galaxy") {
         const el = document.createElement("div");
         el.style.position = "absolute";
         el.style.left = "0";
         el.style.top = "0";
         el.style.pointerEvents = "none";
         el.style.whiteSpace = "nowrap";
-        el.style.fontSize = isSun ? "11px" : "11px";
-        el.style.fontWeight = isSun ? "600" : "500";
-        el.style.letterSpacing = isSun ? "0.14em" : "0.01em";
-        el.style.textTransform = isSun ? "uppercase" : "none";
-        el.style.color = isSun ? "#ffd98c" : "rgba(226, 232, 240, 0.88)";
-        el.style.textShadow = "0 1px 6px rgba(5, 7, 26, 0.95)";
-        el.style.transition = "opacity 160ms ease";
+        if (variant === "galaxy") {
+          el.style.fontSize = "11px";
+          el.style.fontWeight = "700";
+          el.style.letterSpacing = "0.1em";
+          el.style.textTransform = "uppercase";
+          el.style.padding = "2px 8px";
+          el.style.borderRadius = "999px";
+          el.style.background = "rgba(8, 12, 32, 0.78)";
+          el.style.border = "1px solid rgba(255, 193, 69, 0.35)";
+          el.style.color = "#ffe19c";
+          el.style.textShadow = "0 1px 4px rgba(0,0,0,0.9)";
+        } else {
+          el.style.fontSize = "11px";
+          el.style.fontWeight = "500";
+          el.style.color = "rgba(226, 232, 240, 0.9)";
+          el.style.textShadow = "0 1px 6px rgba(5, 7, 26, 0.98)";
+        }
         el.textContent = text;
         labelLayer.appendChild(el);
         return el;
-      };
-
-      const sunLabelEl = makeLabel("universe", true);
+      }
 
       function clearGraph() {
+        for (const gs of galaxySystems) {
+          graphGroup.remove(gs.sunMesh, gs.sunHalo);
+          gs.sunMesh.geometry.dispose();
+          (gs.sunMesh.material as THREE.Material).dispose();
+          gs.sunHalo.material.dispose();
+          gs.labelEl.remove();
+        }
         for (const b of bodies) {
           graphGroup.remove(b.mesh, b.halo, b.ring);
           b.mesh.geometry.dispose();
@@ -349,6 +369,7 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
             b.saturnRing.geometry.dispose();
             (b.saturnRing.material as THREE.Material).dispose();
           }
+          b.labelEl.remove();
         }
         if (edgeLines) {
           graphGroup.remove(edgeLines);
@@ -356,35 +377,20 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
           (edgeLines.material as THREE.Material).dispose();
           edgeLines = null;
         }
+        galaxySystems = [];
         bodies = [];
         bodyById.clear();
         edgePairs = [];
-        labels.forEach((el) => el.remove());
-        labels.clear();
       }
 
-      const FILL = 0.86;
       function fitDistance(dir: THREE.Vector3): number {
-        const aspect = Math.max(0.25, camera.aspect);
+        const aspect = Math.max(0.3, camera.aspect);
         const tanHalf = Math.tan((camera.fov * Math.PI) / 360);
         const elevation = Math.abs(dir.clone().normalize().y);
         const halfW = systemRadius;
-        const halfH = systemRadius * elevation + 1.8;
-        const dist = Math.max(halfW / (FILL * tanHalf * aspect), halfH / (FILL * tanHalf));
+        const halfH = systemRadius * elevation + 2.5;
+        const dist = Math.max(halfW / (0.84 * tanHalf * aspect), halfH / (0.84 * tanHalf));
         return THREE.MathUtils.clamp(dist, controls.minDistance, controls.maxDistance);
-      }
-
-      function refit(absolute: boolean) {
-        const fit = fitDistance(camera.position);
-        if (lastFit > 0 && !absolute) {
-          const scaled = camera.position.length() * (fit / lastFit);
-          camera.position.setLength(
-            THREE.MathUtils.clamp(scaled, controls.minDistance, controls.maxDistance),
-          );
-        } else {
-          camera.position.setLength(fit);
-        }
-        lastFit = fit;
       }
 
       function applyEmphasis() {
@@ -397,154 +403,225 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
             if (ep.to === focusId) neighbors.add(ep.from);
           }
         }
+        for (const pid of pinnedIds) neighbors.add(pid);
 
         for (const b of bodies) {
           const isSel = b.nodeId === selectedId;
+          const isPinned = pinnedIds.has(b.nodeId);
           const isHov = b.nodeId === hoveredId;
           const isNeighbor = focusId ? neighbors.has(b.nodeId) : true;
 
-          (b.ring.material as THREE.LineBasicMaterial).opacity = isSel
-            ? 0.48
+          (b.ring.material as THREE.LineBasicMaterial).opacity = isSel || isPinned
+            ? 0.45
             : isHov
-              ? 0.3
+              ? 0.28
               : focusId && !isNeighbor
-                ? 0.04
-                : 0.11;
-          (b.mesh.material as THREE.MeshStandardMaterial).emissiveIntensity = isSel
-            ? 0.65
+                ? 0.03
+                : 0.1;
+          (b.mesh.material as THREE.MeshStandardMaterial).emissiveIntensity = isSel || isPinned
+            ? 0.72
             : isHov
-              ? 0.45
+              ? 0.48
               : isNeighbor
-                ? 0.24
+                ? 0.28
                 : 0.08;
-          b.halo.material.opacity = isSel ? 0.65 : isHov ? 0.48 : isNeighbor ? 0.32 : 0.08;
-
-          const lbl = labels.get(b.nodeId);
-          if (lbl) {
-            const important = b.node.degree >= 3 || bodies.length <= 24;
-            const visible = isSel || isHov || (focusId ? isNeighbor : important);
-            lbl.style.opacity = visible ? (isSel || isHov ? "1" : "0.82") : "0";
-            lbl.style.color = isSel || isHov ? "#ffffff" : "rgba(226, 232, 240, 0.85)";
-            lbl.style.fontWeight = isSel || isHov ? "600" : "500";
-          }
+          b.halo.material.opacity = isSel || isPinned ? 0.68 : isHov ? 0.48 : isNeighbor ? 0.34 : 0.08;
         }
       }
 
-      function setData(nextNodes: UniverseNode[], nextEdges: VisualGraphEdge[], sun: string) {
+      function setData(
+        nextNodes: UniverseNode[],
+        nextEdges: VisualGraphEdge[],
+        nextGalaxies: GalaxyCluster[],
+        activeGalId: string | null,
+      ) {
         clearGraph();
-        sunLabelEl.textContent = sun;
         if (nextNodes.length === 0) return;
 
-        // Sort nodes so hubs sit on tighter inner orbits and categories group into orbital bands
-        const sorted = [...nextNodes].sort((a, b) => {
-          if (b.degree !== a.degree) return b.degree - a.degree;
-          if (a.type !== b.type) return a.type.localeCompare(b.type);
-          return a.label.localeCompare(b.label);
-        });
+        // If user entered ONE specific galaxy, only render that galaxy centered at (0,0,0)
+        // with airy, spacious orbits! Otherwise render SEPARATE galaxies spaced cleanly apart!
+        const visibleGalaxies = activeGalId
+          ? nextGalaxies.filter((g) => g.id === activeGalId)
+          : nextGalaxies;
 
-        const total = sorted.length;
-        // Arrange into clean concentric orbital shells (6–10 planets per shell so rings never feel overcrowded)
-        const shells = Math.max(3, Math.ceil(Math.sqrt(total) * 1.15));
-        const sharedRingGeos = new Map<string, THREE.BufferGeometry>();
+        const visibleGalaxySet = new Set(visibleGalaxies.map((g) => g.id));
+        const visibleNodes = activeGalId
+          ? nextNodes.filter((n) => visibleGalaxySet.has(n.galaxyId))
+          : nextNodes;
 
-        sorted.forEach((node, idx) => {
-          const shellIdx = Math.min(shells - 1, Math.floor((idx / Math.max(total, 1)) * shells));
-          const ringRadius = 4.6 + shellIdx * (total > 80 ? 2.4 : 3.0) + ((idx % 3) - 1) * 0.42;
-          const tilt = (((idx * 7) % 11) - 5) * 0.038;
-          const angle = idx * 2.399963229728653; // golden angle around the orbit
-          const planetRadius = Math.max(0.32, Math.min(0.85, 0.32 + Math.sqrt(node.degree) * 0.14));
+        const galaxyCenters = new Map<string, THREE.Vector3>();
+        const galCount = visibleGalaxies.length;
 
-          const color = new THREE.Color(node.color);
-          const mesh = new THREE.Mesh(
-            new THREE.SphereGeometry(1, 32, 24),
-            new THREE.MeshStandardMaterial({
-              color,
-              emissive: color,
-              emissiveIntensity: 0.24,
-              roughness: 0.4,
-              metalness: 0.18,
+        // Compute clean, well-separated 3D galaxy centers
+        let maxExtent = 12;
+        visibleGalaxies.forEach((g, gIdx) => {
+          const members = visibleNodes
+            .filter((n) => n.galaxyId === g.id)
+            .sort((a, b) => b.degree - a.degree || a.label.localeCompare(b.label));
+
+          const singleMode = Boolean(activeGalId) || galCount === 1;
+          const shells = Math.max(2, Math.ceil(Math.sqrt(members.length) * (singleMode ? 1.15 : 0.95)));
+          const ringStep = singleMode ? 2.8 : 1.75;
+          const baseRadius = singleMode ? 3.8 : 2.6;
+          const galaxyOuterR = baseRadius + shells * ringStep;
+
+          let cx = 0;
+          let cy = 0;
+          let cz = 0;
+          if (!singleMode) {
+            // Place galaxies in a clean spacious 3D ring/spiral around the universe
+            const ringOrbit = galCount <= 4 ? 22 : 28 + Math.sqrt(galCount) * 6;
+            const theta = (gIdx / galCount) * Math.PI * 2;
+            cx = Math.cos(theta) * ringOrbit;
+            cz = Math.sin(theta) * ringOrbit;
+            cy = ((gIdx % 3) - 1) * 4.5;
+          }
+          const center = new THREE.Vector3(cx, cy, cz);
+          galaxyCenters.set(g.id, center);
+          maxExtent = Math.max(maxExtent, center.length() + galaxyOuterR + 3);
+
+          // Each galaxy gets its OWN glowing sun!
+          const sunColor = new THREE.Color(singleMode ? "#ffe6a8" : g.color);
+          const sunMesh = new THREE.Mesh(
+            new THREE.SphereGeometry(singleMode ? 1.15 : 0.95, 36, 24),
+            new THREE.MeshBasicMaterial({ color: sunColor }),
+          );
+          sunMesh.position.copy(center);
+          sunMesh.userData.galaxyId = g.id;
+
+          const sunHalo = new THREE.Sprite(
+            new THREE.SpriteMaterial({
+              map: glowTexture(),
+              color: new THREE.Color(singleMode ? GOLD : g.color),
+              transparent: true,
+              opacity: singleMode ? 0.85 : 0.7,
+              depthWrite: false,
+              blending: THREE.AdditiveBlending,
             }),
           );
-          mesh.scale.setScalar(planetRadius);
-          mesh.userData.nodeId = node.id;
+          sunHalo.position.copy(center);
+          sunHalo.scale.setScalar(singleMode ? 8.5 : 6.8);
 
-          // Major hubs (degree >= 4) get an iconic subtle Saturn ring!
-          let saturnRing: THREE.Mesh | undefined;
-          if (node.degree >= 4) {
-            saturnRing = new THREE.Mesh(
-              new THREE.RingGeometry(1.38, 1.78, 48),
-              new THREE.MeshBasicMaterial({
+          graphGroup.add(sunMesh, sunHalo);
+          const galTitle = singleMode
+            ? `${g.name} (${members.length})`
+            : `${g.name} · ${members.length}`;
+          galaxySystems.push({
+            galaxy: g,
+            center,
+            sunMesh,
+            sunHalo,
+            labelEl: makeLabel(galTitle, "galaxy"),
+          });
+
+          // Place planets in this galaxy on clean airy orbital rings around THIS galaxy's sun
+          members.forEach((node, idx) => {
+            const shellIdx = Math.min(shells - 1, Math.floor((idx / Math.max(members.length, 1)) * shells));
+            const ringRadius = baseRadius + shellIdx * ringStep + ((idx % 2) - 0.5) * 0.35;
+            const tilt = (((idx * 7) % 9) - 4) * 0.036;
+            const angle = idx * 2.399963229728653;
+            const planetRadius = Math.max(
+              singleMode ? 0.36 : 0.28,
+              Math.min(0.82, (singleMode ? 0.36 : 0.28) + Math.sqrt(node.degree) * 0.12),
+            );
+
+            const color = new THREE.Color(node.color);
+            const mesh = new THREE.Mesh(
+              new THREE.SphereGeometry(1, 28, 20),
+              new THREE.MeshStandardMaterial({
+                color,
+                emissive: color,
+                emissiveIntensity: 0.28,
+                roughness: 0.38,
+                metalness: 0.18,
+              }),
+            );
+            mesh.scale.setScalar(planetRadius);
+            mesh.userData.nodeId = node.id;
+
+            let saturnRing: THREE.Mesh | undefined;
+            if (node.degree >= 4) {
+              saturnRing = new THREE.Mesh(
+                new THREE.RingGeometry(1.38, 1.75, 40),
+                new THREE.MeshBasicMaterial({
+                  color,
+                  transparent: true,
+                  opacity: 0.35,
+                  side: THREE.DoubleSide,
+                  depthWrite: false,
+                  blending: THREE.AdditiveBlending,
+                }),
+              );
+              saturnRing.rotation.x = Math.PI * 0.42;
+              mesh.add(saturnRing);
+            }
+
+            const halo = new THREE.Sprite(
+              new THREE.SpriteMaterial({
+                map: glowTexture(),
                 color,
                 transparent: true,
                 opacity: 0.34,
-                side: THREE.DoubleSide,
                 depthWrite: false,
                 blending: THREE.AdditiveBlending,
               }),
             );
-            saturnRing.rotation.x = Math.PI * 0.42;
-            mesh.add(saturnRing);
-          }
+            halo.scale.setScalar(planetRadius * 6.2);
 
-          const halo = new THREE.Sprite(
-            new THREE.SpriteMaterial({
-              map: glowTexture(),
-              color,
-              transparent: true,
-              opacity: 0.32,
-              depthWrite: false,
-              blending: THREE.AdditiveBlending,
-            }),
-          );
-          halo.scale.setScalar(planetRadius * 6.5);
+            const ring = new THREE.Line(
+              ringGeometry(ringRadius, tilt),
+              new THREE.LineBasicMaterial({
+                color,
+                transparent: true,
+                opacity: singleMode ? 0.13 : 0.08,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending,
+              }),
+            );
+            ring.position.copy(center);
 
-          const ringKey = `${ringRadius.toFixed(1)}:${tilt.toFixed(2)}`;
-          const rGeo = sharedRingGeos.get(ringKey) ?? ringGeometry(ringRadius, tilt);
-          sharedRingGeos.set(ringKey, rGeo);
-          const ring = new THREE.Line(
-            rGeo.clone(),
-            new THREE.LineBasicMaterial({
-              color,
-              transparent: true,
-              opacity: 0.11,
-              depthWrite: false,
-              blending: THREE.AdditiveBlending,
-            }),
-          );
+            mesh.position.set(
+              center.x + Math.cos(angle) * ringRadius,
+              center.y + Math.sin(angle) * ringRadius * Math.sin(tilt),
+              center.z + Math.sin(angle) * ringRadius,
+            );
+            halo.position.copy(mesh.position);
 
-          mesh.position.set(
-            Math.cos(angle) * ringRadius,
-            Math.sin(angle) * ringRadius * Math.sin(tilt),
-            Math.sin(angle) * ringRadius,
-          );
-          halo.position.copy(mesh.position);
+            graphGroup.add(ring, mesh, halo);
 
-          graphGroup.add(ring, mesh, halo);
-
-          const body: Body = {
-            nodeId: node.id,
-            node,
-            ringRadius,
-            tilt,
-            planetRadius,
-            mesh,
-            halo,
-            ring,
-            saturnRing,
-            speed: 0.042 / (1 + shellIdx * 0.38),
-            angle,
-          };
-          bodies.push(body);
-          bodyById.set(node.id, body);
-
-          const text = node.label.length > 26 ? `${node.label.slice(0, 24)}…` : node.label;
-          labels.set(node.id, makeLabel(text, false));
+            const text = node.label.length > 24 ? `${node.label.slice(0, 22)}…` : node.label;
+            const body: Body = {
+              nodeId: node.id,
+              node,
+              galaxyCenter: center,
+              ringRadius,
+              tilt,
+              planetRadius,
+              mesh,
+              halo,
+              ring,
+              saturnRing,
+              speed: 0.036 / (1 + shellIdx * 0.35),
+              angle,
+              labelEl: makeLabel(text, "planet"),
+            };
+            bodies.push(body);
+            bodyById.set(node.id, body);
+          });
         });
 
-        // Glowing constellation links between connected planets
+        // Glowing constellation threads (brighter gold for inter-galaxy bridges!)
         edgePairs = nextEdges
           .filter((e) => bodyById.has(e.source) && bodyById.has(e.target) && e.source !== e.target)
-          .map((e) => ({ from: e.source, to: e.target }));
+          .map((e) => {
+            const a = bodyById.get(e.source)!;
+            const b = bodyById.get(e.target)!;
+            return {
+              from: e.source,
+              to: e.target,
+              crossGalaxy: a.node.galaxyId !== b.node.galaxyId,
+            };
+          });
 
         if (edgePairs.length > 0) {
           const positions = new Float32Array(edgePairs.length * 6);
@@ -556,7 +633,7 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
               [a.mesh.position.x, a.mesh.position.y, a.mesh.position.z, b.mesh.position.x, b.mesh.position.y, b.mesh.position.z],
               i * 6,
             );
-            const c = new THREE.Color(a.node.color);
+            const c = ep.crossGalaxy ? new THREE.Color(GOLD) : new THREE.Color(a.node.color);
             colors[i * 6] = c.r;
             colors[i * 6 + 1] = c.g;
             colors[i * 6 + 2] = c.b;
@@ -572,7 +649,7 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
             new THREE.LineBasicMaterial({
               vertexColors: true,
               transparent: true,
-              opacity: 0.28,
+              opacity: 0.3,
               depthWrite: false,
               blending: THREE.AdditiveBlending,
             }),
@@ -580,25 +657,34 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
           graphGroup.add(edgeLines);
         }
 
-        const firstData = !hasData;
-        hasData = true;
-        systemRadius = Math.max(10, ...bodies.map((b) => b.ringRadius + b.planetRadius * 3));
+        systemRadius = maxExtent;
+        controls.target.set(0, 0, 0);
+        const dir = new THREE.Vector3(...VIEW_VECTORS.angle).normalize();
+        const targetPos = dir.multiplyScalar(fitDistance(dir));
+        transition = { from: camera.position.clone(), to: targetPos, t: 0 };
         applyEmphasis();
-        refit(firstData);
       }
 
-      // Raycasting & click/hover interaction
+      // Raycasting for planets AND galaxy suns
       const raycaster = new THREE.Raycaster();
       const pointer = new THREE.Vector2();
       let downAt: { x: number; y: number } | null = null;
 
-      function pick(event: PointerEvent): string | null {
+      function pick(event: PointerEvent): { kind: "node" | "galaxy"; id: string } | null {
         const rect = renderer.domElement.getBoundingClientRect();
         pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
         pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
         raycaster.setFromCamera(pointer, camera);
-        const hits = raycaster.intersectObjects(bodies.map((b) => b.mesh), false);
-        return hits.length > 0 ? (hits[0]!.object.userData.nodeId as string) : null;
+
+        const planetHits = raycaster.intersectObjects(bodies.map((b) => b.mesh), false);
+        if (planetHits.length > 0) {
+          return { kind: "node", id: planetHits[0]!.object.userData.nodeId as string };
+        }
+        const sunHits = raycaster.intersectObjects(galaxySystems.map((g) => g.sunMesh), false);
+        if (sunHits.length > 0) {
+          return { kind: "galaxy", id: sunHits[0]!.object.userData.galaxyId as string };
+        }
+        return null;
       }
 
       let driftTimer: number | undefined;
@@ -610,12 +696,14 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
       }
 
       const onPointerMove = (e: PointerEvent) => {
-        const id = pick(e);
-        if (id !== hoveredId) {
-          hoveredId = id;
-          renderer.domElement.style.cursor = id === null ? "grab" : "pointer";
+        const hit = pick(e);
+        const nextNode = hit?.kind === "node" ? hit.id : null;
+        const nextGal = hit?.kind === "galaxy" ? hit.id : null;
+        if (nextNode !== hoveredId || nextGal !== hoveredGalaxyId) {
+          hoveredId = nextNode;
+          hoveredGalaxyId = nextGal;
+          renderer.domElement.style.cursor = hit ? "pointer" : "grab";
           applyEmphasis();
-          callbacksRef.current.onHover?.(id);
         }
       };
 
@@ -628,26 +716,23 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
         if (downAt) {
           const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
           if (moved < 6) {
-            const id = pick(e);
-            callbacksRef.current.onSelect(id);
+            const hit = pick(e);
+            if (hit?.kind === "galaxy") {
+              callbacksRef.current.onEnterGalaxy(hit.id);
+            } else if (hit?.kind === "node") {
+              callbacksRef.current.onSelectNode(hit.id);
+            } else {
+              callbacksRef.current.onSelectNode(null);
+            }
           }
         }
         downAt = null;
         resumeDrift(4000);
       };
 
-      const onPointerLeave = () => {
-        if (hoveredId !== null) {
-          hoveredId = null;
-          applyEmphasis();
-          callbacksRef.current.onHover?.(null);
-        }
-      };
-
       renderer.domElement.addEventListener("pointermove", onPointerMove);
       renderer.domElement.addEventListener("pointerdown", onPointerDown);
       renderer.domElement.addEventListener("pointerup", onPointerUp);
-      renderer.domElement.addEventListener("pointerleave", onPointerLeave);
 
       controls.addEventListener("start", () => {
         controls.autoRotate = false;
@@ -661,7 +746,6 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
-        if (hasData) refit(false);
       };
       const ro = new ResizeObserver(resize);
       ro.observe(container);
@@ -675,7 +759,6 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
         const dt = Math.min(0.05, (now - lastTime) / 1000);
         lastTime = now;
 
-        // Smooth camera preset transition
         if (transition) {
           transition.t = Math.min(1, transition.t + dt * 2.4);
           const ease = 1 - Math.pow(1 - transition.t, 3);
@@ -683,14 +766,13 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
           if (transition.t >= 1) transition = null;
         }
 
-        // Advance planets along tilted orbits
         if (!isPaused) {
           for (const b of bodies) {
             b.angle += b.speed * dt;
             b.mesh.position.set(
-              Math.cos(b.angle) * b.ringRadius,
-              Math.sin(b.angle) * b.ringRadius * Math.sin(b.tilt),
-              Math.sin(b.angle) * b.ringRadius,
+              b.galaxyCenter.x + Math.cos(b.angle) * b.ringRadius,
+              b.galaxyCenter.y + Math.sin(b.angle) * b.ringRadius * Math.sin(b.tilt),
+              b.galaxyCenter.z + Math.sin(b.angle) * b.ringRadius,
             );
             b.halo.position.copy(b.mesh.position);
           }
@@ -708,17 +790,16 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
           }
         }
 
-        // Update selection reticle + golden beam to sun
         const selBody = selectedId ? bodyById.get(selectedId) ?? null : null;
         if (selBody) {
           reticle.visible = true;
           reticle.position.copy(selBody.mesh.position);
-          reticle.scale.setScalar(selBody.planetRadius * 1.15);
+          reticle.scale.setScalar(selBody.planetRadius * 1.2);
           reticle.lookAt(camera.position);
 
           beam.visible = true;
           const bPos = beam.geometry.getAttribute("position") as THREE.BufferAttribute;
-          bPos.setXYZ(0, 0, 0, 0);
+          bPos.setXYZ(0, selBody.galaxyCenter.x, selBody.galaxyCenter.y, selBody.galaxyCenter.z);
           bPos.setXYZ(1, selBody.mesh.position.x, selBody.mesh.position.y, selBody.mesh.position.z);
           bPos.needsUpdate = true;
         } else {
@@ -729,29 +810,71 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
         controls.update();
         renderer.render(scene, camera);
 
-        // Project labels + live selected planet anchor into screen CSS pixels
+        // Screen-space collision-free labels for EVERY galaxy AND planet (including outer planets!)
         const W = container.clientWidth;
         const H = container.clientHeight;
+        const occupied: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
 
-        projVec.set(0, -1.65, 0).project(camera);
-        sunLabelEl.style.transform = `translate3d(${(projVec.x * 0.5 + 0.5) * W}px, ${(-projVec.y * 0.5 + 0.5) * H}px, 0) translate(-50%, 0)`;
+        const tryPlaceBox = (sx: number, sy: number, w: number, h: number, force: boolean) => {
+          const box = { x1: sx - w / 2, y1: sy, x2: sx + w / 2, y2: sy + h };
+          if (!force) {
+            if (box.x1 < 6 || box.x2 > W - 6 || box.y1 < 6 || box.y2 > H - 28) return false;
+            for (const o of occupied) {
+              if (!(box.x2 < o.x1 || box.x1 > o.x2 || box.y2 < o.y1 || box.y1 > o.y2)) return false;
+            }
+          }
+          occupied.push(box);
+          return true;
+        };
 
-        for (const b of bodies) {
-          const lbl = labels.get(b.nodeId);
-          if (!lbl || lbl.style.opacity === "0") continue;
-          projVec.copy(b.mesh.position);
-          projVec.y -= b.planetRadius + 0.35;
+        // 1. Place Galaxy Title Pills first
+        for (const gs of galaxySystems) {
+          projVec.copy(gs.center);
+          projVec.y += 2.2;
           projVec.project(camera);
           if (projVec.z > 1) {
-            lbl.style.visibility = "hidden";
+            gs.labelEl.style.opacity = "0";
+            continue;
+          }
+          const sx = (projVec.x * 0.5 + 0.5) * W;
+          const sy = (-projVec.y * 0.5 + 0.5) * H;
+          tryPlaceBox(sx, sy - 14, gs.labelEl.offsetWidth || 130, 22, true);
+          gs.labelEl.style.opacity = "1";
+          gs.labelEl.style.transform = `translate3d(${sx}px, ${sy}px, 0) translate(-50%, -100%)`;
+        }
+
+        // 2. Place Planet Labels (priority: selected/hovered/pinned -> closest & outer spread -> never overlapping!)
+        const prioritized = [...bodies].sort((a, b) => {
+          const pa = a.nodeId === selectedId || a.nodeId === hoveredId || pinnedIds.has(a.nodeId) ? 2 : 0;
+          const pb = b.nodeId === selectedId || b.nodeId === hoveredId || pinnedIds.has(b.nodeId) ? 2 : 0;
+          if (pa !== pb) return pb - pa;
+          return b.node.degree - a.node.degree;
+        });
+
+        for (const b of prioritized) {
+          const mustShow = b.nodeId === selectedId || b.nodeId === hoveredId || pinnedIds.has(b.nodeId);
+          projVec.copy(b.mesh.position);
+          projVec.y -= b.planetRadius + 0.25;
+          projVec.project(camera);
+          if (projVec.z > 1) {
+            b.labelEl.style.opacity = "0";
+            continue;
+          }
+          const sx = (projVec.x * 0.5 + 0.5) * W;
+          const sy = (-projVec.y * 0.5 + 0.5) * H;
+          const estW = Math.min(155, b.labelEl.textContent!.length * 6.5 + 14);
+
+          if (tryPlaceBox(sx, sy + 4, estW, 18, mustShow)) {
+            b.labelEl.style.opacity = mustShow ? "1" : "0.86";
+            b.labelEl.style.color = mustShow ? "#ffffff" : "rgba(226, 232, 240, 0.88)";
+            b.labelEl.style.fontWeight = mustShow ? "600" : "500";
+            b.labelEl.style.transform = `translate3d(${sx}px, ${sy}px, 0) translate(-50%, 4px)`;
           } else {
-            lbl.style.visibility = "visible";
-            const sx = (projVec.x * 0.5 + 0.5) * W;
-            const sy = (-projVec.y * 0.5 + 0.5) * H;
-            lbl.style.transform = `translate3d(${sx}px, ${sy}px, 0) translate(-50%, 4px)`;
+            b.labelEl.style.opacity = "0";
           }
         }
 
+        // 3. Publish live screen anchor for floating PlanetCard
         if (selBody && callbacksRef.current.onAnchor) {
           projVec.copy(selBody.mesh.position).project(camera);
           const sx = (projVec.x * 0.5 + 0.5) * W;
@@ -761,12 +884,7 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
           edgeVec.project(camera);
           const ex = (edgeVec.x * 0.5 + 0.5) * W;
           const radiusPx = Math.max(14, Math.abs(ex - sx));
-          callbacksRef.current.onAnchor({
-            nodeId: selBody.nodeId,
-            x: sx,
-            y: sy,
-            radiusPx,
-          });
+          callbacksRef.current.onAnchor({ nodeId: selBody.nodeId, x: sx, y: sy, radiusPx });
         } else if (!selBody) {
           callbacksRef.current.onAnchor?.(null);
         }
@@ -777,8 +895,9 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
 
       engineRef.current = {
         setData,
-        setSelected(id: string | null) {
+        setSelection(id: string | null, pinned: Set<string>) {
           selectedId = id;
+          pinnedIds = pinned;
           applyEmphasis();
         },
         setPaused(p: boolean) {
@@ -787,14 +906,12 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
         },
         setView(preset: OrbitViewPreset) {
           const dir = new THREE.Vector3(...VIEW_VECTORS[preset]).normalize();
-          const target = dir.multiplyScalar(fitDistance(dir));
-          transition = { from: camera.position.clone(), to: target, t: 0 };
+          transition = { from: camera.position.clone(), to: dir.multiplyScalar(fitDistance(dir)), t: 0 };
         },
         resetCamera() {
           controls.target.set(0, 0, 0);
           const dir = new THREE.Vector3(...VIEW_VECTORS.angle).normalize();
-          const target = dir.multiplyScalar(fitDistance(dir));
-          transition = { from: camera.position.clone(), to: target, t: 0 };
+          transition = { from: camera.position.clone(), to: dir.multiplyScalar(fitDistance(dir)), t: 0 };
         },
         zoomBy(factor: number) {
           const nextLen = THREE.MathUtils.clamp(
@@ -811,9 +928,7 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
           renderer.domElement.removeEventListener("pointermove", onPointerMove);
           renderer.domElement.removeEventListener("pointerdown", onPointerDown);
           renderer.domElement.removeEventListener("pointerup", onPointerUp);
-          renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
           clearGraph();
-          sunLabelEl.remove();
           controls.dispose();
           renderer.dispose();
           if (renderer.domElement.parentElement === container) {
@@ -829,12 +944,12 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
     }, []);
 
     useEffect(() => {
-      engineRef.current?.setData(nodes, edges, sunLabel);
-    }, [nodes, edges, sunLabel]);
+      engineRef.current?.setData(nodes, edges, galaxies, activeGalaxyId);
+    }, [nodes, edges, galaxies, activeGalaxyId]);
 
     useEffect(() => {
-      engineRef.current?.setSelected(selectedNodeId);
-    }, [selectedNodeId]);
+      engineRef.current?.setSelection(selectedNodeId, pinnedNodeIds);
+    }, [selectedNodeId, pinnedNodeIds]);
 
     useEffect(() => {
       engineRef.current?.setPaused(paused);

@@ -858,6 +858,19 @@ export async function handleGraphRoutes(
 
     const rawProps = body.properties && typeof body.properties === 'object' ? (body.properties as Record<string, unknown>) : {};
     const rawRelated = Array.isArray(body.related) ? body.related.slice(0, 20) : [];
+    const rawTwoHop = Array.isArray(body.twoHopPaths)
+      ? body.twoHopPaths.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 12)
+      : [];
+    const rawPinned = Array.isArray(body.pinnedNodes)
+      ? body.pinnedNodes
+          .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === 'object')
+          .slice(0, 8)
+          .map((p) => ({
+            label: typeof p.label === 'string' ? p.label : '',
+            type: typeof p.type === 'string' ? p.type : '',
+          }))
+          .filter((p) => p.label)
+      : [];
 
     // Strip ugly technical database keys before summarizing
     const cleanProps: Record<string, unknown> = {};
@@ -884,7 +897,10 @@ export async function handleGraphRoutes(
     const status = typeof cleanProps.opportunity_status === 'string' ? cleanProps.opportunity_status.replace(/_/g, ' ') : typeof cleanProps.status === 'string' ? cleanProps.status.replace(/_/g, ' ') : null;
     const relSample = relatedClean.slice(0, 3).map((r) => `${r.label} (${r.relation})`).join(', ');
 
-    let summary = `${label} is a ${nodeType.toLowerCase()}${company ? ` at ${company}` : ''}${status ? ` — currently marked as ${status}` : ''}.${relSample ? ` Connected to ${relSample}.` : ''}`;
+    const isMultiNode = rawPinned.length >= 2;
+    let summary = isMultiNode
+      ? `Comparing ${rawPinned.map((p) => p.label).join(', ')}${rawTwoHop.length > 0 ? ` — linked via ${rawTwoHop.slice(0, 2).join('; ')}` : ''}.`
+      : `${label} is a ${nodeType.toLowerCase()}${company ? ` at ${company}` : ''}${status ? ` — currently marked as ${status}` : ''}.${relSample ? ` Connected to ${relSample}.` : ''}${rawTwoHop.length > 0 ? ` Broader 2-hop reach: ${rawTwoHop.slice(0, 2).join('; ')}.` : ''}`;
     let modelUsed = 'heuristic';
 
     const summaryBaseUrl = (process.env.OCTO_GRAPH_SUMMARY_URL || process.env.OCTO_LLM_BASE_URL || '').trim().replace(/\/+$/, '');
@@ -907,17 +923,27 @@ export async function handleGraphRoutes(
             messages: [
               {
                 role: 'system',
-                content:
-                  'Write a warm, concise 2-3 sentence plain-English summary of this person, company, project, event, or opportunity in the user\'s personal knowledge graph. Focus on who/what it is, where they work or what it relates to, current status, and key connected people/projects. Never mention database IDs, technical keys, or JSON. Only use facts provided.',
+                content: isMultiNode
+                  ? 'Write a clear 3-sentence plain-English synthesis explaining how these selected people, companies, projects, or opportunities relate to each other across 1-hop and 2-hop connections. Highlight shared bridges, people, or themes. Never mention database IDs, technical keys, or JSON. Only use facts provided.'
+                  : 'Write a warm, concise 2-3 sentence plain-English summary of this person, company, project, event, or opportunity in the user\'s personal knowledge graph. Focus on who/what it is, where they work or what it relates to, current status, and both direct and 2-hop connected people/projects. Never mention database IDs, technical keys, or JSON. Only use facts provided.',
               },
               {
                 role: 'user',
-                content: JSON.stringify({
-                  name: label,
-                  category: nodeType,
-                  details: cleanProps,
-                  connections: relatedClean,
-                }),
+                content: JSON.stringify(
+                  isMultiNode
+                    ? {
+                        selectedItems: rawPinned,
+                        connectingPaths: rawTwoHop,
+                        directConnections: relatedClean,
+                      }
+                    : {
+                        name: label,
+                        category: nodeType,
+                        details: cleanProps,
+                        directConnections: relatedClean,
+                        twoHopConnections: rawTwoHop,
+                      }
+                ),
               },
             ],
           }),

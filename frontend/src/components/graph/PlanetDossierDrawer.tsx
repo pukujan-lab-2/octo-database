@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
   ExternalLink,
@@ -81,6 +81,14 @@ export function PlanetDossierDrawer({
   const [connSearch, setConnSearch] = useState("");
   const [relFilter, setRelFilter] = useState<string>("all");
   const [showTech, setShowTech] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   const relTypes = useMemo(() => {
     const set = new Set<string>();

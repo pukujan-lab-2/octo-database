@@ -3841,6 +3841,45 @@ export async function dbUpsertGraphSummary(
   return rows[0]!;
 }
 
+export interface RelatedWorkspaceNote {
+  documentId: string;
+  title: string;
+  collection: string;
+  snippet: string;
+}
+
+/**
+ * Fast, workspace-scoped lookup of saved notes/documents mentioning a graph
+ * entity (person, company, project, or opportunity) so Planet Cards & Dossiers
+ * can surface and cite the user's real workspace notes.
+ */
+export async function dbFindRelatedNotesForEntity(
+  workspaceId: string,
+  entityLabel: string,
+  limit = 5
+): Promise<RelatedWorkspaceNote[]> {
+  const clean = entityLabel.trim();
+  if (clean.length < 3) return [];
+  const pattern = `%${clean.replace(/[%_\\]/g, '\\$&')}%`;
+  const rows = await query<RelatedWorkspaceNote>(
+    `SELECT DISTINCT ON (d.id)
+            d.id AS "documentId",
+            d.title,
+            d.collection,
+            left(c.content, 320) AS snippet
+     FROM octo.documents d
+     JOIN octo.chunks c
+       ON c.document_version_id = d.current_version_id
+      AND c.workspace_id = d.workspace_id
+     WHERE d.workspace_id = $1
+       AND (d.title ILIKE $2 OR c.content ILIKE $2)
+     ORDER BY d.id, (CASE WHEN d.title ILIKE $2 THEN 0 ELSE 1 END), c.chunk_index ASC
+     LIMIT $3`,
+    [workspaceId, pattern, Math.max(1, Math.min(limit, 8))]
+  );
+  return rows;
+}
+
 /** Trusted-pool upsert of one provisioned namespace's encrypted ArcadeDB credentials. */
 export async function dbUpsertGraphNamespaceService(
   row: Omit<GraphNamespaceRecord, 'createdAt'>

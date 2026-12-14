@@ -8,6 +8,8 @@ import {
   parseLeaseRecipe,
   parseUrlKind,
   defaultTargetFromItemUrl,
+  inferDefaultAuthFromUrl,
+  normalizeBearerToken,
   parseVaultItem,
   parseVaultRoute,
   routeKeySlug,
@@ -219,5 +221,44 @@ describe('lease-time injection recipe', () => {
     expect(parseLeaseRecipe({ authScheme: 'x-api-key' }).ok).toBe(false);
     expect(parseLeaseRecipe({ authScheme: 'X-API-Key' }).ok).toBe(false);
     expect(parseLeaseRecipe({ authScheme: 'bearer', baseUrl: 'ftp://a.test' }).ok).toBe(false);
+  });
+});
+
+describe('normalizeBearerToken', () => {
+  it('parses case-insensitive Bearer prefix and strips whitespace, quotes, and backticks', () => {
+    expect(normalizeBearerToken('Bearer octo_vault_abc123')).toBe('octo_vault_abc123');
+    expect(normalizeBearerToken('bearer   "octo_vault_abc123"  ')).toBe('octo_vault_abc123');
+    expect(normalizeBearerToken("BEARER '`octo_vault_abc123`'")).toBe('octo_vault_abc123');
+    expect(normalizeBearerToken('Basic abc')).toBeNull();
+    expect(normalizeBearerToken('Bearer   ')).toBeNull();
+    expect(normalizeBearerToken(undefined)).toBeNull();
+  });
+});
+
+describe('inferDefaultAuthFromUrl', () => {
+  it('infers xi-api-key for elevenlabs endpoints', () => {
+    expect(inferDefaultAuthFromUrl('https://api.elevenlabs.io')).toEqual({
+      authScheme: 'x-api-key',
+      authHeader: 'xi-api-key',
+    });
+    expect(inferDefaultAuthFromUrl('https://api.elevenlabs.io/v1/text-to-speech')).toEqual({
+      authScheme: 'x-api-key',
+      authHeader: 'xi-api-key',
+    });
+  });
+
+  it('infers x-api-key for anthropic endpoints and bearer otherwise', () => {
+    expect(inferDefaultAuthFromUrl('https://api.anthropic.com')).toEqual({
+      authScheme: 'x-api-key',
+      authHeader: 'x-api-key',
+    });
+    expect(inferDefaultAuthFromUrl('https://api.openai.com/v1')).toEqual({
+      authScheme: 'bearer',
+      authHeader: null,
+    });
+    expect(inferDefaultAuthFromUrl(null)).toEqual({
+      authScheme: 'bearer',
+      authHeader: null,
+    });
   });
 });

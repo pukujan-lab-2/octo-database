@@ -4915,6 +4915,27 @@ export async function dbConsumeVaultGrant(keyHash: string): Promise<ConsumedVaul
   return rows[0] ?? null;
 }
 
+/**
+ * Diagnose why a vault grant failed to consume without updating last_used_at.
+ */
+export async function dbLookupVaultGrantStatus(
+  keyHash: string
+): Promise<'expired' | 'tripped' | 'unknown'> {
+  const rows = await queryService<{ expiresAt: string; trippedAt: string | null }>(
+    `SELECT expires_at AS "expiresAt",
+            tripped_at AS "trippedAt"
+     FROM octo.vault_grants
+     WHERE key_hash = $1
+     LIMIT 1`,
+    [keyHash]
+  );
+  const row = rows[0];
+  if (!row) return 'unknown';
+  if (row.trippedAt) return 'tripped';
+  if (new Date(row.expiresAt).getTime() <= Date.now()) return 'expired';
+  return 'unknown';
+}
+
 /** Items in the cabinet a grant is allowed to read. Service path: no session. */
 export async function dbListVaultItemsForGrant(
   principalId: string,

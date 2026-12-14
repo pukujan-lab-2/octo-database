@@ -266,7 +266,7 @@ export function VaultView({
   const [mfaCode, setMfaCode] = useState("");
   const [codeUsed, setCodeUsed] = useState(false);
   const [scope, setScope] = useState<Scope>("all");
-  const [rawSecret, setRawSecret] = useState<string | null>(null);
+  const [rawGrant, setRawGrant] = useState<{ rawSecret: string; expiresAt?: string } | null>(null);
 
   const itemsQuery = useQuery({
     queryKey: ["vault-items"],
@@ -388,8 +388,8 @@ export function VaultView({
 
       <MintGrant
         workspace={workspace}
-        onMinted={(secret) => {
-          setRawSecret(secret);
+        onMinted={(minted) => {
+          setRawGrant(minted);
           afterGate();
           void reload();
         }}
@@ -397,12 +397,17 @@ export function VaultView({
         onError={onGateError}
       />
 
-      {rawSecret ? (
+      {rawGrant ? (
         <OneTimeSecret
           label="Vault grant"
-          value={rawSecret}
-          hint="Paste this into the agent. It expires on its own. Octo keeps only a hash."
-          onDismiss={() => setRawSecret(null)}
+          value={rawGrant.rawSecret}
+          hint="Paste this into the agent (or copy the full agent handoff snippet). It expires on its own. Octo keeps only a hash."
+          extraCopy={{
+            label: "Copy agent handoff",
+            value: buildAgentHandoffSnippet(rawGrant.rawSecret, rawGrant.expiresAt),
+            copiedMessage: "Copied agent handoff snippet.",
+          }}
+          onDismiss={() => setRawGrant(null)}
         />
       ) : null}
 
@@ -762,7 +767,15 @@ function GrantList({
                           {state}
                         </StatusPill>
                         <span className="text-sm font-medium">{grant.name}</span>
-                        <span className="num text-xs text-muted-foreground">{grant.prefix}</span>
+                        <span
+                          className="num text-xs text-muted-foreground"
+                          title="Short identifier prefix only — the full token is shown once when minted and cannot be copied from this list."
+                        >
+                          {grant.prefix}…
+                        </span>
+                        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                          prefix only
+                        </span>
                         {grant.decoy ? <StatusPill tone="warning">decoy</StatusPill> : null}
                         <span className="text-xs text-muted-foreground" title={new Date(grant.expiresAt).toLocaleString()}>
                           {state === "expired" ? `expired ${relativeTime(grant.expiresAt, now)}` : `expires ${relativeTime(grant.expiresAt, now)}`}
@@ -783,6 +796,18 @@ function GrantList({
   );
 }
 
+function buildAgentHandoffSnippet(secret: string, expiresAt?: string): string {
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  return [
+    `OCTO_URL=${origin}`,
+    `OCTO_VAULT_GRANT=${secret}`,
+    ...(expiresAt ? [`Expires: ${expiresAt}`] : []),
+    `1) Inspect vault items: GET ${origin}/api/vault/open (Authorization: Bearer $OCTO_VAULT_GRANT)`,
+    `2) Mint reusable working key (octo_tmp_...): POST ${origin}/api/vault/open/lease with {"itemId":"<id>"}`,
+    `3) Call upstream APIs via proxy: ${origin}/api/vault/proxy with Authorization: Bearer <octo_tmp_...> and x-octo-target: <vendor URL>`,
+  ].join("\n");
+}
+
 function MintGrant({
   workspace,
   onMinted,
@@ -790,7 +815,7 @@ function MintGrant({
   onError,
 }: {
   workspace: Workspace | null;
-  onMinted: (secret: string) => void;
+  onMinted: (minted: { rawSecret: string; expiresAt?: string }) => void;
   gate: GateBody;
   onError: (error: unknown) => void;
 }) {
@@ -800,21 +825,18 @@ function MintGrant({
   const [busy, setBusy] = useState(false);
 
   async function submit() {
-    if (!name.trim()) {
-      toast.error("Name the grant");
-      return;
-    }
+    const grantName = name.trim() || `agent-${new Date().toISOString().slice(0, 10)}`;
     const body = gate();
     if (!body) return;
     setBusy(true);
     try {
-      const result = await api.post<{ rawSecret: string }>("/api/vault/grants", {
-        name: name.trim(),
+      const result = await api.post<{ rawSecret: string; grant?: { expiresAt?: string } }>("/api/vault/grants", {
+        name: grantName,
         expiresInHours: Number(hours),
         workspaceId: scope === "workspace" ? workspace?.id : null,
         ...body,
       });
-      onMinted(result.rawSecret);
+      onMinted({ rawSecret: result.rawSecret, expiresAt: result.grant?.expiresAt });
       setName("");
       toast.success("Grant minted");
     } catch (error) {
@@ -829,7 +851,7 @@ function MintGrant({
       <div className="grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-4">
         <div className="space-y-1.5 sm:col-span-2">
           <Label htmlFor="vault-grant-name">Name</Label>
-          <Input id="vault-grant-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="hackathon friday" />
+          <Input id="vault-grant-name" value={name} onChange={(event) => setName(event.target.value)} placeholder="agent-handoff (optional)" />
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="vault-grant-scope">Cabinet</Label>

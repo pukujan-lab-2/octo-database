@@ -16,8 +16,10 @@ import {
   BULK_MAX_LINES,
   defaultTargetFromItemUrl,
   grantExpiresAt,
+  inferDefaultAuthFromUrl,
   inferVaultGroup,
   leaseExpiresAt,
+  normalizeBearerToken,
   parseBulkVaultLine,
   parseGrantHours,
   parseLeaseDays,
@@ -48,6 +50,7 @@ import {
   dbInsertVaultLeaseService,
   dbInsertVaultRoute,
   dbListVaultGrants,
+  dbLookupVaultGrantStatus,
   dbListVaultItems,
   dbListVaultItemsForGrant,
   dbListVaultLeases,
@@ -69,12 +72,10 @@ import type { IncomingMessage, ServerResponse } from 'http';
 
 const GRANT_PREFIX = 'octo_vault_';
 const LEASE_PREFIX = 'octo_tmp_';
+const LIVE_KEY_PREFIX = 'octo_live_';
 
 function bearer(req: IncomingMessage): string | null {
-  const header = req.headers['authorization'];
-  if (!header?.startsWith('Bearer ')) return null;
-  const token = header.slice(7).trim();
-  return token || null;
+  return normalizeBearerToken(req.headers['authorization']);
 }
 
 function vaultConfiguredError(error: unknown): boolean {
@@ -675,13 +676,49 @@ async function liveProbe(url: string, headers: Record<string, string>, method: '
 
 async function loadGrant(req: IncomingMessage, res: ServerResponse) {
   const token = bearer(req);
-  if (!token?.startsWith(GRANT_PREFIX)) {
-    sendJson(res, 401, { error: 'UNAUTHORIZED: paste a vault grant.' });
+  if (!token) {
+    sendJson(res, 401, { error: 'UNAUTHORIZED: paste a vault grant (octo_vault_...).' });
     return null;
   }
-  const grant = await dbConsumeVaultGrant(hashApiKeySecret(token));
+  if (token.startsWith(LEASE_PREFIX)) {
+    sendJson(res, 401, {
+      error:
+        'WRONG_TOKEN_KIND: you sent a working key (octo_tmp_...) to a grant endpoint. Use it directly against /api/vault/proxy with x-octo-target or check it with GET /api/vault/lease/info.',
+    });
+    return null;
+  }
+  if (token.startsWith(LIVE_KEY_PREFIX)) {
+    sendJson(res, 401, {
+      error:
+        'WRONG_TOKEN_KIND: you sent a workspace API key (octo_live_...), not a vault grant (octo_vault_...). Ask for a vault grant or paste the octo_vault_... secret.',
+    });
+    return null;
+  }
+  if (!token.startsWith(GRANT_PREFIX)) {
+    sendJson(res, 401, { error: 'UNAUTHORIZED: paste a vault grant (octo_vault_...).' });
+    return null;
+  }
+  if (token.length < 40) {
+    sendJson(res, 401, {
+      error:
+        'GRANT_PREFIX_ONLY: you sent the 18-character display prefix shown in the grants table (octo_vault_...). The full secret (~54 characters) is only shown once when minted — ask the user to mint a new grant or paste the full octo_vault_... secret.',
+    });
+    return null;
+  }
+  const keyHash = hashApiKeySecret(token);
+  const grant = await dbConsumeVaultGrant(keyHash);
   if (!grant) {
-    sendJson(res, 401, { error: 'UNAUTHORIZED: that vault grant is expired or unknown.' });
+    const status = await dbLookupVaultGrantStatus(keyHash);
+    if (status === 'expired') {
+      sendJson(res, 401, {
+        error: 'GRANT_EXPIRED: that vault grant has expired. Mint a fresh grant in the Vault tab.',
+      });
+    } else {
+      sendJson(res, 401, {
+        error:
+          'GRANT_UNKNOWN: that vault grant was revoked or never existed. Check for stray quotes, old OCTO_VAULT_GRANT env files, or mint a fresh grant.',
+      });
+    }
     return null;
   }
   return grant;
@@ -705,6 +742,13 @@ async function openCabinet(req: IncomingMessage, res: ServerResponse, url: URL):
     cabinet: grant.workspaceId ? 'workspace' : 'account',
     workspaceId: grant.workspaceId,
     expiresAt: grant.expiresAt,
+    howToUse: {
+      step1:
+        'Call POST /api/vault/open/lease with Authorization: Bearer <octo_vault_...> and { "itemId": "<id>" } to mint a reusable working key (octo_tmp_...).',
+      step2:
+        'Call /api/vault/proxy (or each item proxyUrl) with Authorization: Bearer <octo_tmp_...> and header x-octo-target: <full vendor endpoint URL>. Octo injects the real secret automatically.',
+      note: 'Your octo_vault_... grant is multi-use until its expiresAt timestamp; reuse existing octo_tmp_... leases rather than minting on every call.',
+    },
     items: rows.map((row) => inventoryItem(row, byItem.get(row.id) ?? [], origin)),
   });
   return true;
@@ -747,10 +791,11 @@ function leaseRecipe(
       basicUsername: route.basicUsername,
     };
   }
+  const inferred = inferDefaultAuthFromUrl(item.url);
   return {
     baseUrl: defaultTargetFromItemUrl(item.url),
-    authScheme: 'bearer',
-    authHeader: null,
+    authScheme: inferred.authScheme,
+    authHeader: inferred.authHeader,
     bodyField: null,
     basicUsername: null,
   };

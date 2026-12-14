@@ -115,51 +115,57 @@ export function PlanetDossierDrawer({
   }, [node.properties]);
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-sm">
-      <div className="flex h-full w-full max-w-xl flex-col border-l border-indigo-300/20 bg-[#070b1e] text-slate-100 shadow-2xl">
+    <div
+      className="fixed inset-0 z-50 flex items-stretch justify-end bg-black/35 p-3 backdrop-blur-[2px]"
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex h-full max-h-[calc(100vh-24px)] w-full max-w-[420px] min-h-0 flex-col overflow-hidden rounded-2xl border border-indigo-300/25 bg-[#070b1e]/95 text-slate-100 shadow-2xl backdrop-blur-xl"
+      >
         {/* Top Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-white/10 px-6 py-5">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-white/10 px-4 py-3.5">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span
-                className="h-3 w-3 shrink-0 rounded-full"
-                style={{ backgroundColor: node.color, boxShadow: `0 0 12px ${node.color}` }}
+                className="h-2.5 w-2.5 shrink-0 rounded-full"
+                style={{ backgroundColor: node.color, boxShadow: `0 0 10px ${node.color}` }}
               />
-              <span className="text-[11px] font-semibold uppercase tracking-[0.16em] text-amber-300">
+              <span className="text-[10px] font-semibold uppercase tracking-[0.16em] text-amber-300">
                 {node.type}
               </span>
-              <span className="text-xs text-slate-400">· {related.length} connections</span>
+              <span className="text-[11px] text-slate-400">· {related.length} links</span>
             </div>
-            <h2 className="mt-1.5 text-xl font-semibold leading-tight text-white">{node.label}</h2>
+            <h2 className="mt-1 truncate text-base font-semibold leading-snug text-white">{node.label}</h2>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={onTogglePin}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition",
+                "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition",
                 isPinned
                   ? "border-amber-300/60 bg-amber-400/20 text-amber-200"
                   : "border-white/15 bg-white/5 text-slate-200 hover:border-amber-300/40",
               )}
             >
-              <Pin className="h-3.5 w-3.5" />
-              {isPinned ? "Pinned" : "Pin to Brief"}
+              <Pin className="h-3 w-3" />
+              {isPinned ? "Pinned" : "Pin"}
             </button>
             <button
               type="button"
               onClick={onClose}
               aria-label="Close dossier"
-              className="rounded-lg border border-white/15 p-2 text-slate-400 transition hover:border-white/30 hover:text-white"
+              className="rounded-lg border border-white/15 p-1.5 text-slate-400 transition hover:border-white/30 hover:text-white"
             >
-              <X className="h-4 w-4" />
+              <X className="h-3.5 w-3.5" />
             </button>
           </div>
         </div>
 
         {/* Tab Bar */}
-        <div className="flex items-center gap-1 border-b border-white/10 px-6 py-2.5">
+        <div className="flex shrink-0 items-center gap-1 border-b border-white/10 px-4 py-2">
           {(
             [
               { id: "overview", label: "Overview", icon: Sparkles },
@@ -189,7 +195,7 @@ export function PlanetDossierDrawer({
         </div>
 
         {/* Scrollable Tab Body */}
-        <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-4 py-4">
           {tab === "overview" ? (
             <>
               <div className="rounded-xl border border-indigo-400/25 bg-indigo-950/35 p-4">

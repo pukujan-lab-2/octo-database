@@ -97,6 +97,42 @@ export function leaseExpiresAt(days: number, now = Date.now()): string {
   return new Date(now + days * 24 * 60 * 60 * 1000).toISOString();
 }
 
+/**
+ * Strip an HTTP Authorization Bearer header case-insensitively and remove
+ * accidental whitespace, quotes, or markdown backticks pasted by callers/agents.
+ */
+export function normalizeBearerToken(header: string | undefined): string | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  const match = /^bearer\s+(.+)$/i.exec(trimmed);
+  if (!match) return null;
+  const token = match[1]!.trim().replace(/^["'`]+|["'`]+$/g, '').trim();
+  return token || null;
+}
+
+/**
+ * Infer default upstream authentication settings from a service base URL when
+ * a vault item does not yet have an explicit route configuration.
+ */
+export function inferDefaultAuthFromUrl(url: string | null): {
+  authScheme: RouteAuthScheme;
+  authHeader: string | null;
+} {
+  if (!url) return { authScheme: 'bearer', authHeader: null };
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host === 'elevenlabs.io' || host.endsWith('.elevenlabs.io')) {
+      return { authScheme: 'x-api-key', authHeader: 'xi-api-key' };
+    }
+    if (host === 'anthropic.com' || host.endsWith('.anthropic.com')) {
+      return { authScheme: 'x-api-key', authHeader: 'x-api-key' };
+    }
+  } catch {
+    // Non-URL string falls back to bearer
+  }
+  return { authScheme: 'bearer', authHeader: null };
+}
+
 function optionalText(value: unknown, max: number, field: string): { ok: true; value: string | null } | { ok: false; error: string } {
   if (value === undefined || value === null || value === '') return { ok: true, value: null };
   if (typeof value !== 'string') return { ok: false, error: `${field} must be text.` };

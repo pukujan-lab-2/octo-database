@@ -24,6 +24,7 @@ import {
 import { cn } from "@/lib/utils";
 import { toast } from "@/utils/toast";
 import {
+  ArrowLeft,
   Compass,
   Database,
   GitBranch,
@@ -32,11 +33,13 @@ import {
   Minimize2,
   Orbit,
   Pause,
+  Pin,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -161,7 +164,9 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
   const [orbitPreset, setOrbitPreset] = useState<OrbitViewPreset>("angle");
   const [orbitPaused, setOrbitPaused] = useState<boolean>(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [activeGalaxyId, setActiveGalaxyId] = useState<string | null>(null);
   const [selectedGalaxyId, setSelectedGalaxyId] = useState<string | null>(null);
+  const [pinnedNodeIds, setPinnedNodeIds] = useState<Set<string>>(() => new Set());
   const [collapsedGalaxies, setCollapsedGalaxies] = useState<Set<string>>(() => new Set());
 
   const [customRows, setCustomRows] = useState<Array<Record<string, unknown>> | null>(null);
@@ -192,7 +197,9 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     setCustomRows(null);
     setCustomError(null);
     setSelectedNodeId(null);
+    setActiveGalaxyId(null);
     setSelectedGalaxyId(null);
+    setPinnedNodeIds(new Set());
     setExcludedTypes(new Set());
     setExcludedRels(new Set());
     setCollapsedGalaxies(new Set());
@@ -307,7 +314,7 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
   );
   const selectedNode = selectedNodeId ? nodeMap.get(selectedNodeId) ?? null : null;
 
-  // Connected planets for the clicked planet
+  // Connected planets (1-hop) and 2-hop chains for the clicked planet
   const selectedRelated: RelatedPlanetLink[] = useMemo(() => {
     if (!selectedNode) return [];
     const out: RelatedPlanetLink[] = [];
@@ -322,6 +329,108 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     }
     return out;
   }, [selectedNode, universe.edges, nodeMap]);
+
+  const selectedTwoHopPaths: string[] = useMemo(() => {
+    if (!selectedNode) return [];
+    const directIds = new Set(selectedRelated.map((r) => r.node.id));
+    const paths: string[] = [];
+    const seen = new Set<string>();
+    for (const rel1 of selectedRelated) {
+      for (const e of universe.edges) {
+        const hop2Id =
+          e.source === rel1.node.id
+            ? e.target
+            : e.target === rel1.node.id
+              ? e.source
+              : null;
+        if (!hop2Id || hop2Id === selectedNode.id || directIds.has(hop2Id)) continue;
+        const hop2Node = nodeMap.get(hop2Id);
+        if (!hop2Node) continue;
+        const text = `via ${rel1.node.label} → ${hop2Node.label} (${e.label.replace(/_/g, " ").toLowerCase()})`;
+        if (!seen.has(text)) {
+          seen.add(text);
+          paths.push(text);
+          if (paths.length >= 8) return paths;
+        }
+      }
+    }
+    return paths;
+  }, [selectedNode, selectedRelated, universe.edges, nodeMap]);
+
+  // Multi-planet pinned synthesis payload (when 2+ planets are pinned)
+  const pinnedNodesList = useMemo(
+    () => Array.from(pinnedNodeIds).map((id) => nodeMap.get(id)).filter((n): n is UniverseNode => Boolean(n)),
+    [pinnedNodeIds, nodeMap],
+  );
+
+  const multiNodeSummaryPayload = useMemo(() => {
+    if (pinnedNodesList.length < 2) return null;
+    const pinnedSet = new Set(pinnedNodesList.map((n) => n.id));
+    const connectingPaths: string[] = [];
+    const seen = new Set<string>();
+
+    // Direct links between pinned planets + 2-hop shared bridges
+    for (const e of universe.edges) {
+      if (pinnedSet.has(e.source) && pinnedSet.has(e.target)) {
+        const a = nodeMap.get(e.source);
+        const b = nodeMap.get(e.target);
+        if (a && b) {
+          const t = `${a.label} → ${b.label} (${e.label.replace(/_/g, " ").toLowerCase()})`;
+          if (!seen.has(t)) {
+            seen.add(t);
+            connectingPaths.push(t);
+          }
+        }
+      }
+    }
+    // 2-hop shared neighbors between any two pinned planets
+    const neighborMap = new Map<string, Set<string>>();
+    for (const p of pinnedNodesList) neighborMap.set(p.id, new Set());
+    for (const e of universe.edges) {
+      if (pinnedSet.has(e.source)) neighborMap.get(e.source)!.add(e.target);
+      if (pinnedSet.has(e.target)) neighborMap.get(e.target)!.add(e.source);
+    }
+    for (let i = 0; i < pinnedNodesList.length; i++) {
+      for (let j = i + 1; j < pinnedNodesList.length; j++) {
+        const a = pinnedNodesList[i]!;
+        const b = pinnedNodesList[j]!;
+        const na = neighborMap.get(a.id)!;
+        const nb = neighborMap.get(b.id)!;
+        for (const mid of na) {
+          if (nb.has(mid)) {
+            const mNode = nodeMap.get(mid);
+            if (mNode) {
+              const t = `${a.label} ↔ ${mNode.label} ↔ ${b.label}`;
+              if (!seen.has(t)) {
+                seen.add(t);
+                connectingPaths.push(t);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const sortedIds = pinnedNodesList.map((n) => n.id).sort();
+    return {
+      workspaceId,
+      namespace: selectedNs,
+      nodeId: `multi::${sortedIds.join("+")}`.slice(0, 76),
+      label: pinnedNodesList.map((n) => n.label).join(" + ").slice(0, 110),
+      nodeType: "Multi-Planet",
+      fingerprint: `multi::${sortedIds.join("+")}::${connectingPaths.length}`.slice(0, 120),
+      pinnedNodes: pinnedNodesList.map((n) => ({ label: n.label, type: n.type })),
+      twoHopPaths: connectingPaths.slice(0, 10),
+      related: [],
+    };
+  }, [workspaceId, selectedNs, pinnedNodesList, universe.edges, nodeMap]);
+
+  const multiSummaryQuery = useQuery({
+    queryKey: ["graph-multi-summary", workspaceId, selectedNs, multiNodeSummaryPayload?.fingerprint],
+    enabled: Boolean(multiNodeSummaryPayload && configured),
+    staleTime: 120_000,
+    queryFn: () => api.post<NodeSummaryResponse>("/api/graph/node-summary", multiNodeSummaryPayload!),
+  });
 
   // Direct DOM positioning of floating anchored PlanetSummaryCard (Orbitgraph style)
   const positionFloatingCard = useCallback(() => {
@@ -446,7 +555,7 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
       label: r.node.label,
       type: r.node.type,
     }));
-    const fp = `${selectedNode.label}::${selectedNode.type}::${rels.length}::${Object.keys(selectedNode.properties).length}`.slice(0, 120);
+    const fp = `${selectedNode.label}::${selectedNode.type}::${rels.length}::${selectedTwoHopPaths.length}::${Object.keys(selectedNode.properties).length}`.slice(0, 120);
     return {
       workspaceId,
       namespace: selectedNs,
@@ -456,8 +565,9 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
       fingerprint: fp,
       properties: selectedNode.properties,
       related: rels,
+      twoHopPaths: selectedTwoHopPaths,
     };
-  }, [workspaceId, selectedNs, selectedNode, selectedRelated]);
+  }, [workspaceId, selectedNs, selectedNode, selectedRelated, selectedTwoHopPaths]);
 
   const nodeSummaryQuery = useQuery({
     queryKey: ["graph-node-summary", workspaceId, selectedNs, nodeSummaryPayload?.nodeId, nodeSummaryPayload?.fingerprint],
@@ -871,21 +981,44 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                       ref={solarRef}
                       nodes={universe.nodes}
                       edges={universe.edges}
+                      galaxies={universe.galaxies}
+                      activeGalaxyId={activeGalaxyId}
                       selectedNodeId={selectedNodeId}
+                      pinnedNodeIds={pinnedNodeIds}
                       paused={orbitPaused}
-                      sunLabel={selectedNs}
-                      onSelect={(id) => {
+                      onSelectNode={(id) => {
                         setSelectedNodeId(id);
                         if (id) setSelectedGalaxyId(null);
+                      }}
+                      onEnterGalaxy={(gid) => {
+                        setActiveGalaxyId((cur) => (cur === gid ? null : gid));
+                        setSelectedGalaxyId(gid);
+                        setSelectedNodeId(null);
                       }}
                       onAnchor={handleAnchor}
                     />
                   ) : (
                     <UniverseCanvas
                       ref={canvas2dRef}
-                      nodes={universe.nodes}
-                      edges={universe.edges}
-                      galaxies={universe.galaxies}
+                      nodes={
+                        activeGalaxyId
+                          ? universe.nodes.filter((n) => n.galaxyId === activeGalaxyId)
+                          : universe.nodes
+                      }
+                      edges={
+                        activeGalaxyId
+                          ? universe.edges.filter((e) => {
+                              const a = nodeMap.get(e.source);
+                              const b = nodeMap.get(e.target);
+                              return a?.galaxyId === activeGalaxyId && b?.galaxyId === activeGalaxyId;
+                            })
+                          : universe.edges
+                      }
+                      galaxies={
+                        activeGalaxyId
+                          ? universe.galaxies.filter((g) => g.id === activeGalaxyId)
+                          : universe.galaxies
+                      }
                       viewMode="universe"
                       showNebula
                       focusHops={0}
@@ -900,6 +1033,21 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                       onToggleCollapseGalaxy={toggleCollapseGalaxy}
                     />
                   )}
+
+                  {/* Top-left Galaxy Breadcrumb when zoomed inside one galaxy */}
+                  {activeGalaxyId ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveGalaxyId(null);
+                        setSelectedNodeId(null);
+                      }}
+                      className="absolute left-3 top-3 z-20 inline-flex items-center gap-1.5 rounded-full border border-amber-300/45 bg-[#080d22]/85 px-3 py-1.5 text-xs font-medium text-amber-200 shadow-lg backdrop-blur-md transition hover:bg-amber-400/20"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      All Galaxies ({universe.galaxies.length})
+                    </button>
+                  ) : null}
 
                   {/* Floating Translucent Glass Planet Card anchored right beside the clicked planet! */}
                   {selectedNode ? (
@@ -918,8 +1066,22 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                         }
                         summaryModel={nodeSummaryQuery.data?.model ?? null}
                         related={selectedRelated}
+                        twoHopPaths={selectedTwoHopPaths}
+                        isPinned={pinnedNodeIds.has(selectedNode.id)}
+                        pinnedCount={pinnedNodeIds.size}
+                        onTogglePin={() => {
+                          setPinnedNodeIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(selectedNode.id)) next.delete(selectedNode.id);
+                            else next.add(selectedNode.id);
+                            return next;
+                          });
+                        }}
                         onSelectRelated={(target) => {
                           setSelectedNodeId(target.id);
+                          if (activeGalaxyId && target.galaxyId !== activeGalaxyId) {
+                            setActiveGalaxyId(target.galaxyId);
+                          }
                           if (sceneMode === "galaxies2d") {
                             canvas2dRef.current?.flyTo(target.x, target.y, 1.3);
                           }
@@ -963,6 +1125,61 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                 }
               >
                 <div className="max-h-[600px] space-y-4 overflow-y-auto p-4">
+                  {/* Multi-Planet & Multi-Hop Synthesis Card (appears when 2+ planets are pinned) */}
+                  {pinnedNodesList.length > 0 ? (
+                    <div className="space-y-2 rounded-lg border border-indigo-400/35 bg-indigo-500/10 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-indigo-300">
+                          <Pin className="h-3 w-3" />
+                          Multi-Planet Brief ({pinnedNodesList.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPinnedNodeIds(new Set())}
+                          className="text-[10px] text-muted-foreground hover:text-foreground"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {pinnedNodesList.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => setSelectedNodeId(p.id)}
+                            className="inline-flex items-center gap-1 rounded-full border border-indigo-300/30 bg-background/60 px-2 py-0.5 text-[10px] font-medium"
+                          >
+                            <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: p.color }} />
+                            {p.label}
+                            <X
+                              className="h-2.5 w-2.5 text-muted-foreground hover:text-foreground"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setPinnedNodeIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.delete(p.id);
+                                  return next;
+                                });
+                              }}
+                            />
+                          </button>
+                        ))}
+                      </div>
+                      {pinnedNodesList.length < 2 ? (
+                        <p className="text-[11px] text-muted-foreground">
+                          Pin one more planet to automatically synthesize how they connect across hops.
+                        </p>
+                      ) : (
+                        <p className="text-xs leading-relaxed text-foreground">
+                          {multiSummaryQuery.isFetching
+                            ? "Synthesizing multi-hop connections across your pinned planets…"
+                            : multiSummaryQuery.data?.summary ??
+                              "Comparing your pinned planets across direct and 2-hop connections."}
+                        </p>
+                      )}
+                    </div>
+                  ) : null}
+
                   <div className="space-y-2 rounded-lg border border-amber-400/25 bg-amber-400/5 p-3">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
@@ -1008,14 +1225,10 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const nextSel = isSel ? null : g.id;
-                                    setSelectedGalaxyId(nextSel);
-                                    if (nextSel) {
-                                      setSelectedNodeId(g.hubNodeId);
-                                      if (sceneMode === "galaxies2d") {
-                                        canvas2dRef.current?.flyTo(g.cx, g.cy, 1.15);
-                                      }
-                                    }
+                                    const entering = activeGalaxyId !== g.id;
+                                    setActiveGalaxyId(entering ? g.id : null);
+                                    setSelectedGalaxyId(entering ? g.id : null);
+                                    setSelectedNodeId(null);
                                   }}
                                   className="flex min-w-0 flex-1 items-center gap-2 text-left"
                                 >
@@ -1029,6 +1242,9 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                                   <span className="truncate text-xs font-semibold text-foreground">{g.name}</span>
                                   <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                                     {g.nodeIds.length}
+                                  </span>
+                                  <span className="ml-auto shrink-0 text-[10px] font-medium text-amber-300/90">
+                                    {activeGalaxyId === g.id ? "Exit" : "Enter →"}
                                   </span>
                                 </button>
                                 {sceneMode === "galaxies2d" ? (

@@ -5,24 +5,36 @@ import { Input } from "@/components/ui/input";
 import { Panel, StatusPill } from "@/components/portal/Panel";
 import { StatTile } from "@/components/portal/StatTile";
 import { EmptyState, ErrorState } from "@/components/portal/EmptyState";
+import { UniverseCanvas, type UniverseCanvasHandle } from "@/components/graph/UniverseCanvas";
 import { api, errorMessage } from "@/lib/api";
 import { formatCount } from "@/lib/format";
+import { extractVisualGraphFromRows } from "@/lib/graph-layout";
 import {
-  colorForVertexType,
-  extractVisualGraphFromRows,
-  type VisualGraphNode,
-} from "@/lib/graph-layout";
+  buildNodeStory,
+  computeUniverseLayout,
+  type GraphViewMode,
+  type UniverseNode,
+} from "@/lib/graph-universe";
 import { cn } from "@/lib/utils";
 import { toast } from "@/utils/toast";
 import {
+  ArrowLeft,
+  Compass,
   Database,
+  Eye,
+  EyeOff,
   GitBranch,
+  Globe2,
   Layers,
-  Network,
+  Maximize2,
+  Minimize2,
+  Orbit,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
+  Sparkles,
+  Waypoints,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -60,13 +72,36 @@ interface GraphQueryResponse {
   metadata: string[];
 }
 
-const DEFAULT_EDGE_QUERY = "MATCH (a)-[r]->(b) RETURN a, type(r) AS rel, b LIMIT 80";
-const DEFAULT_NODE_QUERY = "MATCH (n) RETURN n LIMIT 80";
+interface GraphSummaryResponse {
+  workspaceId: string;
+  namespace: string;
+  fingerprint: string;
+  overview: string;
+  galaxies: Array<{
+    id: string;
+    name: string;
+    summary: string;
+    highlights: string[];
+  }>;
+  model: string;
+  updatedAt: string;
+  cached: boolean;
+}
+
+const DEFAULT_EDGE_QUERY = "MATCH (a)-[r]->(b) RETURN a, type(r) AS rel, b LIMIT 220";
+const DEFAULT_NODE_QUERY = "MATCH (n) RETURN n LIMIT 220";
 
 const QUERY_PRESETS: Array<{ label: string; language: "cypher" | "sql"; query: string }> = [
-  { label: "Connected subgraph", language: "cypher", query: DEFAULT_EDGE_QUERY },
+  { label: "Connected universe", language: "cypher", query: DEFAULT_EDGE_QUERY },
   { label: "Sample vertices", language: "cypher", query: DEFAULT_NODE_QUERY },
   { label: "Counts by type", language: "cypher", query: "MATCH (n) RETURN labels(n) AS type, count(n) AS count LIMIT 50" },
+];
+
+const VIEW_MODES: Array<{ id: GraphViewMode; label: string; icon: typeof Sparkles; hint: string }> = [
+  { id: "universe", label: "Universe", icon: Sparkles, hint: "Glowing 2D galaxies & constellations" },
+  { id: "orbit3d", label: "3D Orbit", icon: Globe2, hint: "Drag to rotate in 3D starfield" },
+  { id: "skilltree", label: "Skill Tree", icon: Waypoints, hint: "Branching paths across galaxies" },
+  { id: "rings", label: "Orbit Rings", icon: Orbit, hint: "Concentric rings around selected star" },
 ];
 
 export function GraphView({ workspaceId, role }: { workspaceId: string; role?: string }) {
@@ -74,15 +109,23 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
   const [language, setLanguage] = useState<"cypher" | "sql" | "gremlin">("cypher");
   const [queryText, setQueryText] = useState<string>(DEFAULT_EDGE_QUERY);
   const [searchTerm, setSearchTerm] = useState<string>("");
-  const [typeFilter, setTypeFilter] = useState<string>("all");
+
+  // Multi-select filters (empty set = all active)
+  const [excludedTypes, setExcludedTypes] = useState<Set<string>>(() => new Set());
+  const [excludedRels, setExcludedRels] = useState<Set<string>>(() => new Set());
+
+  // Universe view & interaction states
+  const [viewMode, setViewMode] = useState<GraphViewMode>("universe");
+  const [showNebula, setShowNebula] = useState<boolean>(true);
+  const [focusHops, setFocusHops] = useState<0 | 1 | 2>(0);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [zoom, setZoom] = useState<number>(1);
-  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [dragPositions, setDragPositions] = useState<Record<string, { x: number; y: number }>>({});
+  const [selectedGalaxyId, setSelectedGalaxyId] = useState<string | null>(null);
+  const [collapsedGalaxies, setCollapsedGalaxies] = useState<Set<string>>(() => new Set());
+  const [showRawProperties, setShowRawProperties] = useState<boolean>(true);
+
   const [customRows, setCustomRows] = useState<Array<Record<string, unknown>> | null>(null);
   const [customError, setCustomError] = useState<string | null>(null);
-  const dragNodeRef = useRef<{ id: string; startX: number; startY: number; origX: number; origY: number } | null>(null);
-  const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
+  const canvasRef = useRef<UniverseCanvasHandle | null>(null);
 
   const healthQuery = useQuery({
     queryKey: ["graph-health", workspaceId],
@@ -103,10 +146,11 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     setCustomRows(null);
     setCustomError(null);
     setSelectedNodeId(null);
-    setDragPositions({});
-    setTypeFilter("all");
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    setSelectedGalaxyId(null);
+    setExcludedTypes(new Set());
+    setExcludedRels(new Set());
+    setCollapsedGalaxies(new Set());
+    setFocusHops(0);
   }, [workspaceId, selectedNs]);
 
   const configured = healthQuery.data?.configured ?? false;
@@ -151,8 +195,8 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     onSuccess: (res) => {
       setCustomError(null);
       setCustomRows(res.rows);
-      setDragPositions({});
       setSelectedNodeId(null);
+      setSelectedGalaxyId(null);
     },
     onError: (err) => {
       setCustomError(errorMessage(err));
@@ -176,41 +220,157 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     () => customRows ?? sampleQuery.data?.rows ?? [],
     [customRows, sampleQuery.data?.rows],
   );
-  const visualGraph = useMemo(() => extractVisualGraphFromRows(activeRows, 80), [activeRows]);
+  const rawVisualGraph = useMemo(() => extractVisualGraphFromRows(activeRows, 220), [activeRows]);
 
   const allVertexTypes = useMemo(() => {
     const set = new Set<string>();
-    for (const node of visualGraph.nodes) set.add(node.type);
+    for (const node of rawVisualGraph.nodes) set.add(node.type);
     return Array.from(set).sort();
-  }, [visualGraph.nodes]);
+  }, [rawVisualGraph.nodes]);
 
-  const filteredNodes = useMemo(() => {
+  const allRelTypes = useMemo(() => {
+    const set = new Set<string>();
+    for (const edge of rawVisualGraph.edges) set.add(edge.label);
+    return Array.from(set).sort();
+  }, [rawVisualGraph.edges]);
+
+  // Apply search, category filters, and relationship filters
+  const filteredBase = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return visualGraph.nodes
-      .filter((node) => (typeFilter === "all" ? true : node.type === typeFilter))
-      .filter((node) => {
+    const keptNodes = rawVisualGraph.nodes
+      .filter((n) => !excludedTypes.has(n.type))
+      .filter((n) => {
         if (!q) return true;
-        if (node.label.toLowerCase().includes(q) || node.type.toLowerCase().includes(q)) return true;
-        return JSON.stringify(node.properties).toLowerCase().includes(q);
-      })
-      .map((node) => {
-        const dragged = dragPositions[node.id];
-        return dragged ? { ...node, x: dragged.x, y: dragged.y } : node;
+        if (n.label.toLowerCase().includes(q) || n.type.toLowerCase().includes(q)) return true;
+        return JSON.stringify(n.properties).toLowerCase().includes(q);
       });
-  }, [visualGraph.nodes, typeFilter, searchTerm, dragPositions]);
+    const keptIds = new Set(keptNodes.map((n) => n.id));
+    const keptEdges = rawVisualGraph.edges.filter(
+      (e) => keptIds.has(e.source) && keptIds.has(e.target) && !excludedRels.has(e.label),
+    );
+    return { nodes: keptNodes, edges: keptEdges };
+  }, [rawVisualGraph.nodes, rawVisualGraph.edges, excludedTypes, excludedRels, searchTerm]);
 
-  const filteredNodeMap = useMemo(() => new Map<string, VisualGraphNode>(filteredNodes.map((n) => [n.id, n])), [filteredNodes]);
-
-  const filteredEdges = useMemo(
-    () => visualGraph.edges.filter((e) => filteredNodeMap.has(e.source) && filteredNodeMap.has(e.target)),
-    [visualGraph.edges, filteredNodeMap],
+  // Compute full multi-view Universe + Galaxies layout
+  const universe = useMemo(
+    () => computeUniverseLayout(filteredBase.nodes, filteredBase.edges, viewMode, selectedNodeId),
+    [filteredBase.nodes, filteredBase.edges, viewMode, selectedNodeId],
   );
 
-  const selectedNode = selectedNodeId ? filteredNodeMap.get(selectedNodeId) ?? null : null;
+  const nodeMap = useMemo(
+    () => new Map<string, UniverseNode>(universe.nodes.map((n) => [n.id, n])),
+    [universe.nodes],
+  );
+  const selectedNode = selectedNodeId ? nodeMap.get(selectedNodeId) ?? null : null;
 
+  // Compute a deterministic fingerprint for the current namespace graph so the
+  // Living Universe Brief loads instantly from cache and auto-updates on changes
   const totalVertices = (schemaQuery.data?.vertexTypes ?? []).reduce((sum, t) => sum + (t.records || 0), 0);
   const totalEdges = (schemaQuery.data?.edgeTypes ?? []).reduce((sum, t) => sum + (t.records || 0), 0);
   const schemaTypeCount = (schemaQuery.data?.vertexTypes.length ?? 0) + (schemaQuery.data?.edgeTypes.length ?? 0);
+
+  const summaryPayload = useMemo(() => {
+    if (universe.nodes.length === 0) return null;
+    const galInputs = universe.galaxies.slice(0, 10).map((g) => {
+      const sampleLabels = g.nodeIds
+        .slice(0, 6)
+        .map((id) => nodeMap.get(id)?.label)
+        .filter((x): x is string => Boolean(x));
+      const relCounts = new Map<string, number>();
+      for (const e of universe.edges) {
+        if (g.nodeIds.includes(e.source) || g.nodeIds.includes(e.target)) {
+          relCounts.set(e.label, (relCounts.get(e.label) ?? 0) + 1);
+        }
+      }
+      const topRelations = Array.from(relCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4)
+        .map(([r]) => r);
+      return {
+        id: g.id,
+        name: g.name,
+        dominantType: g.dominantType,
+        nodeCount: g.nodeIds.length,
+        sampleLabels,
+        topRelations,
+        fallbackSummary: g.summary,
+        highlights: g.highlights,
+      };
+    });
+
+    const fingerprint = [
+      selectedNs,
+      totalVertices || universe.nodes.length,
+      totalEdges || universe.edges.length,
+      galInputs.map((g) => `${g.name}:${g.nodeCount}`).join("|"),
+    ]
+      .join("::")
+      .slice(0, 120);
+
+    return {
+      workspaceId,
+      namespace: selectedNs,
+      fingerprint,
+      totalVertices: totalVertices || universe.nodes.length,
+      totalEdges: totalEdges || universe.edges.length,
+      galaxies: galInputs,
+    };
+  }, [workspaceId, selectedNs, totalVertices, totalEdges, universe.nodes.length, universe.edges, universe.galaxies, nodeMap]);
+
+  const summaryQuery = useQuery({
+    queryKey: ["graph-summary", workspaceId, selectedNs, summaryPayload?.fingerprint],
+    enabled: Boolean(summaryPayload && configured),
+    staleTime: 60_000,
+    queryFn: () => api.post<GraphSummaryResponse>("/api/graph/summary", summaryPayload!),
+  });
+
+  const refreshSummaryMutation = useMutation({
+    mutationFn: () =>
+      api.post<GraphSummaryResponse>("/api/graph/summary", {
+        ...summaryPayload!,
+        forceRefresh: true,
+      }),
+    onSuccess: () => {
+      toast.success("Graph brief refreshed");
+      void summaryQuery.refetch();
+    },
+    onError: (err) => {
+      toast.error(errorMessage(err));
+    },
+  });
+
+  const galaxySummaryMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of summaryQuery.data?.galaxies ?? []) {
+      map.set(g.id, g.summary);
+    }
+    return map;
+  }, [summaryQuery.data?.galaxies]);
+
+  // Grouped connections for the selected star
+  const selectedConnections = useMemo(() => {
+    if (!selectedNode) return [];
+    const groups = new Map<string, Array<{ rel: string; direction: "out" | "in"; other: UniverseNode }>>();
+    for (const e of universe.edges) {
+      if (e.source === selectedNode.id) {
+        const other = nodeMap.get(e.target);
+        if (!other) continue;
+        const key = e.label.replace(/_/g, " ");
+        const arr = groups.get(key) ?? [];
+        arr.push({ rel: e.label, direction: "out", other });
+        groups.set(key, arr);
+      } else if (e.target === selectedNode.id) {
+        const other = nodeMap.get(e.source);
+        if (!other) continue;
+        const key = e.label.replace(/_/g, " ");
+        const arr = groups.get(key) ?? [];
+        arr.push({ rel: e.label, direction: "in", other });
+        groups.set(key, arr);
+      }
+    }
+    return Array.from(groups.entries()).sort((a, b) => b[1].length - a[1].length);
+  }, [selectedNode, universe.edges, nodeMap]);
+
   const canProject = role === "owner" || role === "admin" || role === "operator";
   const refreshing = healthQuery.isFetching || schemaQuery.isFetching || sampleQuery.isFetching;
 
@@ -222,17 +382,56 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
     void sampleQuery.refetch();
   }
 
+  function toggleTypeFilter(type: string) {
+    setExcludedTypes((prev) => {
+      const next = new Set(prev);
+      if (next.has(type)) next.delete(type);
+      else if (allVertexTypes.length - next.size > 1) next.add(type);
+      return next;
+    });
+  }
+
+  function toggleRelFilter(rel: string) {
+    setExcludedRels((prev) => {
+      const next = new Set(prev);
+      if (next.has(rel)) next.delete(rel);
+      else next.add(rel);
+      return next;
+    });
+  }
+
+  function toggleCollapseGalaxy(galaxyId: string) {
+    setCollapsedGalaxies((prev) => {
+      const next = new Set(prev);
+      if (next.has(galaxyId)) next.delete(galaxyId);
+      else next.add(galaxyId);
+      return next;
+    });
+  }
+
+  function jumpToStar(node: UniverseNode) {
+    setSelectedNodeId(node.id);
+    setSelectedGalaxyId(null);
+    setCollapsedGalaxies((prev) => {
+      if (!prev.has(node.galaxyId)) return prev;
+      const next = new Set(prev);
+      next.delete(node.galaxyId);
+      return next;
+    });
+    canvasRef.current?.flyTo(node.x, node.y, 1.35);
+  }
+
   return (
     <div data-testid="view-graph" className="animate-fade-rise space-y-6">
       {/* Engine status & namespace switcher strip */}
       <div className="panel flex flex-wrap items-center justify-between gap-4 px-5 py-4">
         <div className="flex flex-wrap items-center gap-3">
           <span className="flex h-9 w-9 items-center justify-center rounded-md bg-primary/12 text-primary ring-1 ring-primary/30">
-            <Network className="h-4 w-4" />
+            <Sparkles className="h-4 w-4" />
           </span>
           <div>
             <div className="flex items-center gap-2">
-              <p className="font-display text-sm font-semibold">ArcadeDB Graph Engine</p>
+              <p className="font-display text-sm font-semibold">Octo Universe · Graph Explorer</p>
               <StatusPill tone={configured ? "success" : "warning"} dot>
                 {healthQuery.isPending ? "checking" : configured ? "connected" : "not configured"}
               </StatusPill>
@@ -243,7 +442,7 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
               ) : null}
             </div>
             <p className="text-xs text-muted-foreground">
-              Isolated per-workspace property graphs with read-only OpenCypher, SQL, and Gremlin exploration.
+              Explore workspaces as glowing galaxies, 3D starfields, branching skill trees, or concentric orbit rings with living briefs.
             </p>
           </div>
         </div>
@@ -307,286 +506,521 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
           {/* KPI stats */}
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <StatTile
-              label="Namespaces"
-              value={formatCount(namespaces.length)}
+              label="Galaxies"
+              value={formatCount(universe.galaxies.length)}
               tone="primary"
-              icon={<Layers className="h-4 w-4" />}
-              detail="Isolated ArcadeDB databases in this workspace"
+              icon={<Sparkles className="h-4 w-4" />}
+              detail={`Auto-grouped themes in "${selectedNs}"`}
             />
             <StatTile
-              label="Vertices"
+              label="Stars (Vertices)"
               value={schemaQuery.data?.provisioned ? formatCount(totalVertices) : "0"}
               tone="info"
               icon={<Database className="h-4 w-4" />}
-              detail={`Nodes in namespace "${selectedNs}"`}
+              detail={`Showing ${formatCount(universe.nodes.length)} visible stars`}
             />
             <StatTile
-              label="Edges"
+              label="Threads (Edges)"
               value={schemaQuery.data?.provisioned ? formatCount(totalEdges) : "0"}
               tone="default"
               icon={<GitBranch className="h-4 w-4" />}
-              detail={`Directed relationships in "${selectedNs}"`}
+              detail={`Directed links in "${selectedNs}"`}
             />
             <StatTile
               label="Schema types"
               value={schemaQuery.data?.provisioned ? formatCount(schemaTypeCount) : "0"}
               tone="default"
-              icon={<Network className="h-4 w-4" />}
-              detail={`${schemaQuery.data?.vertexTypes.length ?? 0} vertex · ${schemaQuery.data?.edgeTypes.length ?? 0} edge types`}
+              icon={<Layers className="h-4 w-4" />}
+              detail={`${schemaQuery.data?.vertexTypes.length ?? 0} star · ${schemaQuery.data?.edgeTypes.length ?? 0} link types`}
             />
           </div>
 
-          {/* Visual Graph Explorer + Inspector */}
-          <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_320px]">
+          {/* Interactive Universe Canvas + Living Summary / Star Reader */}
+          <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_360px]">
             <Panel
-              eyebrow={`Interactive explorer · ${selectedNs}`}
-              title="Visual Graph"
+              eyebrow={`Interactive universe · ${selectedNs}`}
+              title="Constellation Explorer"
               action={
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Button size="sm" variant="ghost" onClick={() => setZoom((z) => Math.min(2.4, Number((z + 0.2).toFixed(2))))} aria-label="Zoom in">
-                    <ZoomIn className="h-4 w-4" />
+                  {/* View Mode Switcher */}
+                  <div className="mr-1 flex items-center rounded-md border border-border/80 bg-muted/40 p-0.5">
+                    {VIEW_MODES.map((m) => {
+                      const Icon = m.icon;
+                      const active = viewMode === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          title={m.hint}
+                          onClick={() => setViewMode(m.id)}
+                          className={cn(
+                            "flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors",
+                            active
+                              ? "bg-primary text-primary-foreground shadow-sm"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          <Icon className="h-3 w-3" />
+                          <span className="hidden sm:inline">{m.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <Button
+                    size="sm"
+                    variant={showNebula ? "secondary" : "ghost"}
+                    onClick={() => setShowNebula((v) => !v)}
+                    className="h-7 px-2 text-[11px]"
+                    title="Toggle glowing galaxy nebula clouds"
+                  >
+                    {showNebula ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                   </Button>
-                  <Button size="sm" variant="ghost" onClick={() => setZoom((z) => Math.max(0.45, Number((z - 0.2).toFixed(2))))} aria-label="Zoom out">
-                    <ZoomOut className="h-4 w-4" />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => canvasRef.current?.zoomBy(1.22)}
+                    aria-label="Zoom in"
+                    className="h-7 w-7 p-0"
+                  >
+                    <ZoomIn className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => canvasRef.current?.zoomBy(0.82)}
+                    aria-label="Zoom out"
+                    className="h-7 w-7 p-0"
+                  >
+                    <ZoomOut className="h-3.5 w-3.5" />
                   </Button>
                   <Button
                     size="sm"
                     variant="ghost"
                     onClick={() => {
-                      setZoom(1);
-                      setPan({ x: 0, y: 0 });
-                      setDragPositions({});
+                      setSelectedNodeId(null);
+                      setSelectedGalaxyId(null);
+                      setFocusHops(0);
+                      setCollapsedGalaxies(new Set());
+                      setExcludedTypes(new Set());
+                      setExcludedRels(new Set());
+                      setSearchTerm("");
+                      canvasRef.current?.resetCamera();
                     }}
                     aria-label="Reset view"
+                    className="h-7 w-7 p-0"
                   >
-                    <RotateCcw className="h-4 w-4" />
+                    <RotateCcw className="h-3.5 w-3.5" />
                   </Button>
                 </div>
               }
             >
-              <div className="border-b border-border/70 px-4 py-3">
+              {/* Search & Multi-Filter Strip */}
+              <div className="space-y-2 border-b border-border/70 px-4 py-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="relative min-w-[200px] flex-1">
                     <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
                     <Input
                       value={searchTerm}
                       onChange={(e) => setSearchTerm(e.target.value)}
-                      placeholder="Filter nodes by label, type, or property…"
+                      placeholder="Search stars by name, category, or saved note…"
                       className="h-8 pl-8 text-xs"
                     />
                   </div>
                   <div className="flex flex-wrap items-center gap-1">
                     <button
                       type="button"
-                      onClick={() => setTypeFilter("all")}
+                      onClick={() => setExcludedTypes(new Set())}
                       className={cn(
-                        "rounded px-2 py-1 text-[11px] font-medium",
-                        typeFilter === "all" ? "bg-primary/15 text-primary" : "text-muted-foreground hover:text-foreground",
+                        "rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
+                        excludedTypes.size === 0
+                          ? "border-primary/50 bg-primary/15 text-primary"
+                          : "border-border text-muted-foreground hover:text-foreground",
                       )}
                     >
-                      All ({visualGraph.nodes.length})
+                      All ({rawVisualGraph.nodes.length})
                     </button>
-                    {allVertexTypes.map((type) => (
-                      <button
-                        key={type}
-                        type="button"
-                        onClick={() => setTypeFilter(type)}
-                        className={cn(
-                          "flex items-center gap-1.5 rounded px-2 py-1 text-[11px] font-medium",
-                          typeFilter === type ? "bg-primary/15 text-primary" : "text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        <span className="h-2 w-2 rounded-full" style={{ backgroundColor: colorForVertexType(type) }} />
-                        {type}
-                      </button>
-                    ))}
+                    {allVertexTypes.map((type) => {
+                      const active = !excludedTypes.has(type);
+                      const col = universe.typeColors[type] ?? "#818cf8";
+                      return (
+                        <button
+                          key={type}
+                          type="button"
+                          onClick={() => toggleTypeFilter(type)}
+                          className={cn(
+                            "flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-all",
+                            active
+                              ? "border-border bg-muted/60 text-foreground"
+                              : "border-transparent text-muted-foreground/50 line-through hover:text-muted-foreground",
+                          )}
+                        >
+                          <span
+                            className="h-2 w-2 rounded-full"
+                            style={{
+                              backgroundColor: col,
+                              boxShadow: active ? `0 0 8px ${col}` : "none",
+                              opacity: active ? 1 : 0.3,
+                            }}
+                          />
+                          {type}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
+
+                {/* Optional Relationship Filter Row */}
+                {allRelTypes.length > 1 ? (
+                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                    <span className="mr-1 text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                      Links:
+                    </span>
+                    {allRelTypes.slice(0, 10).map((rel) => {
+                      const active = !excludedRels.has(rel);
+                      return (
+                        <button
+                          key={rel}
+                          type="button"
+                          onClick={() => toggleRelFilter(rel)}
+                          className={cn(
+                            "rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors",
+                            active
+                              ? "bg-muted/70 text-foreground/90"
+                              : "text-muted-foreground/45 line-through hover:text-muted-foreground",
+                          )}
+                        >
+                          {rel.replace(/_/g, " ").toLowerCase()}
+                        </button>
+                      );
+                    })}
+                    {excludedRels.size > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setExcludedRels(new Set())}
+                        className="ml-1 text-[10px] text-primary hover:underline"
+                      >
+                        Show all
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
 
               {!schemaQuery.data?.provisioned && !schemaQuery.isPending ? (
                 <EmptyState
                   title={`No graph data in "${selectedNs}" yet`}
-                  description="Write nodes and edges into this namespace using the graph API or MCP tools (upsert_graph / execute_graph), or project the epistemic ledger to explore it visually here."
+                  description="Write nodes and edges into this namespace using the graph API or MCP tools, or project the epistemic ledger to explore it here."
                 />
-              ) : filteredNodes.length === 0 ? (
+              ) : universe.nodes.length === 0 ? (
                 <EmptyState
-                  title={sampleQuery.isPending ? "Loading graph…" : "No matching nodes"}
+                  title={sampleQuery.isPending ? "Loading universe…" : "No matching stars"}
                   description={
                     sampleQuery.isPending
-                      ? "Fetching connected vertices and relationships from ArcadeDB."
-                      : "Try clearing the filter or running a custom read-only query below."
+                      ? "Mapping vertices, relationships, and galaxies from ArcadeDB."
+                      : "Try clearing a filter or running a custom read-only query below."
                   }
                 />
               ) : (
-                <div className="relative h-[480px] w-full overflow-hidden bg-background/60">
-                  <svg
-                    viewBox="0 0 920 540"
-                    className="h-full w-full cursor-grab select-none active:cursor-grabbing"
-                    onPointerDown={(e) => {
-                      if ((e.target as Element).closest("[data-graph-node='true']")) return;
-                      panDragRef.current = {
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        origPanX: pan.x,
-                        origPanY: pan.y,
-                      };
+                <div className="relative h-[560px] w-full overflow-hidden bg-[#050814]">
+                  <UniverseCanvas
+                    ref={canvasRef}
+                    nodes={universe.nodes}
+                    edges={universe.edges}
+                    galaxies={universe.galaxies}
+                    viewMode={viewMode}
+                    showNebula={showNebula}
+                    focusHops={focusHops}
+                    selectedNodeId={selectedNodeId}
+                    selectedGalaxyId={selectedGalaxyId}
+                    collapsedGalaxies={collapsedGalaxies}
+                    onSelectNode={(id) => {
+                      setSelectedNodeId(id);
+                      if (id) setSelectedGalaxyId(null);
                     }}
-                    onPointerMove={(e) => {
-                      if (dragNodeRef.current) {
-                        const d = dragNodeRef.current;
-                        const dx = (e.clientX - d.startX) / zoom;
-                        const dy = (e.clientY - d.startY) / zoom;
-                        setDragPositions((prev) => ({
-                          ...prev,
-                          [d.id]: { x: d.origX + dx, y: d.origY + dy },
-                        }));
-                      } else if (panDragRef.current) {
-                        const p = panDragRef.current;
-                        setPan({
-                          x: p.origPanX + (e.clientX - p.startX),
-                          y: p.origPanY + (e.clientY - p.startY),
-                        });
-                      }
-                    }}
-                    onPointerUp={() => {
-                      dragNodeRef.current = null;
-                      panDragRef.current = null;
-                    }}
-                    onPointerLeave={() => {
-                      dragNodeRef.current = null;
-                      panDragRef.current = null;
-                    }}
-                  >
-                    <defs>
-                      <marker
-                        id="octo-graph-arrow"
-                        viewBox="0 0 10 10"
-                        refX="22"
-                        refY="5"
-                        markerWidth="6"
-                        markerHeight="6"
-                        orient="auto-start-reverse"
-                      >
-                        <path d="M 0 1 L 10 5 L 0 9 z" fill="currentColor" className="text-muted-foreground/70" />
-                      </marker>
-                    </defs>
+                    onSelectGalaxy={(gid) => setSelectedGalaxyId(gid)}
+                    onToggleCollapseGalaxy={toggleCollapseGalaxy}
+                  />
 
-                    <g transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
-                      {filteredEdges.map((edge) => {
-                        const s = filteredNodeMap.get(edge.source);
-                        const t = filteredNodeMap.get(edge.target);
-                        if (!s || !t) return null;
-                        const mx = (s.x + t.x) / 2;
-                        const my = (s.y + t.y) / 2;
-                        const highlighted = selectedNodeId === edge.source || selectedNodeId === edge.target;
-                        return (
-                          <g key={edge.id}>
-                            <line
-                              x1={s.x}
-                              y1={s.y}
-                              x2={t.x}
-                              y2={t.y}
-                              stroke="currentColor"
-                              strokeWidth={highlighted ? 2.2 : 1.25}
-                              className={highlighted ? "text-primary" : "text-muted-foreground/45"}
-                              markerEnd="url(#octo-graph-arrow)"
-                            />
-                            <text
-                              x={mx}
-                              y={my - 4}
-                              textAnchor="middle"
-                              className="fill-muted-foreground text-[9px] font-medium"
-                            >
-                              {edge.label}
-                            </text>
-                          </g>
-                        );
-                      })}
-
-                      {filteredNodes.map((node) => {
-                        const isSelected = selectedNodeId === node.id;
-                        const fill = colorForVertexType(node.type);
-                        return (
-                          <g
-                            key={node.id}
-                            data-graph-node="true"
-                            transform={`translate(${node.x} ${node.y})`}
-                            className="cursor-pointer"
-                            onClick={() => setSelectedNodeId(node.id)}
-                            onPointerDown={(e) => {
-                              e.stopPropagation();
-                              dragNodeRef.current = {
-                                id: node.id,
-                                startX: e.clientX,
-                                startY: e.clientY,
-                                origX: node.x,
-                                origY: node.y,
-                              };
-                            }}
-                          >
-                            {isSelected ? (
-                              <circle r={20} fill={fill} opacity={0.22} />
-                            ) : null}
-                            <circle
-                              r={13}
-                              fill={fill}
-                              stroke={isSelected ? "#ffffff" : "rgba(15,23,42,0.75)"}
-                              strokeWidth={isSelected ? 2.5 : 1.5}
-                            />
-                            <text
-                              y={25}
-                              textAnchor="middle"
-                              className="fill-foreground text-[10px] font-medium"
-                            >
-                              {node.label.length > 22 ? `${node.label.slice(0, 20)}…` : node.label}
-                            </text>
-                          </g>
-                        );
-                      })}
-                    </g>
-                  </svg>
+                  {/* Subtle bottom-left interaction guide */}
+                  <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2 rounded-lg border border-indigo-400/20 bg-slate-950/75 px-3 py-1.5 text-[11px] text-slate-300 backdrop-blur-md">
+                    <Compass className="h-3.5 w-3.5 text-indigo-400" />
+                    <span>
+                      {viewMode === "orbit3d"
+                        ? "Drag to orbit 3D · Scroll to zoom · Click any star"
+                        : "Drag to pan · Scroll to zoom · Click any star or galaxy orb"}
+                    </span>
+                  </div>
                 </div>
               )}
             </Panel>
 
-            {/* Right-hand Node Inspector & Schema Panel */}
+            {/* Right-hand Living Brief & Star Story Reader */}
             <div className="space-y-6">
-              <Panel eyebrow="Selection" title="Node Inspector">
-                <div className="p-4">
-                  {selectedNode ? (
-                    <div className="space-y-3">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className="h-3 w-3 shrink-0 rounded-full"
-                          style={{ backgroundColor: colorForVertexType(selectedNode.type) }}
-                        />
-                        <p className="truncate font-display text-sm font-semibold">{selectedNode.label}</p>
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        Type: <span className="font-medium text-foreground">{selectedNode.type}</span>
-                      </p>
-                      <div className="max-h-64 space-y-1.5 overflow-y-auto rounded-md border border-border bg-muted/35 p-3 text-xs">
-                        {Object.entries(selectedNode.properties).map(([key, val]) => (
-                          <div key={key} className="flex flex-col border-b border-border/50 pb-1 last:border-b-0 last:pb-0">
-                            <span className="text-[10px] uppercase tracking-wider text-muted-foreground">{key}</span>
-                            <span className="num break-all text-foreground">
-                              {typeof val === "object" && val !== null ? JSON.stringify(val) : String(val ?? "—")}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
+              <Panel
+                eyebrow={selectedNode ? "Star Inspector" : "Living Universe Brief"}
+                title={selectedNode ? selectedNode.label : `What "${selectedNs}" Is About`}
+                action={
+                  selectedNode ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 gap-1 px-2 text-xs"
+                      onClick={() => {
+                        setSelectedNodeId(null);
+                        setFocusHops(0);
+                      }}
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" /> Brief
+                    </Button>
                   ) : (
-                    <p className="text-xs leading-relaxed text-muted-foreground">
-                      Click any node on the graph canvas to inspect its type, ID, and stored properties. Drag nodes to rearrange or drag the background to pan.
-                    </p>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 gap-1 px-2 text-xs"
+                      disabled={!summaryPayload || refreshSummaryMutation.isPending}
+                      onClick={() => refreshSummaryMutation.mutate()}
+                      title="Refresh living summary"
+                    >
+                      <RefreshCw className={cn("h-3 w-3", refreshSummaryMutation.isPending && "animate-spin")} />
+                      Refresh
+                    </Button>
+                  )
+                }
+              >
+                <div className="max-h-[560px] space-y-4 overflow-y-auto p-4">
+                  {selectedNode ? (
+                    <>
+                      {/* Star header & category badge */}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+                          style={{
+                            color: selectedNode.color,
+                            borderColor: `${selectedNode.color}55`,
+                            backgroundColor: `${selectedNode.color}18`,
+                          }}
+                        >
+                          <span className="h-2 w-2 rounded-full" style={{ backgroundColor: selectedNode.color }} />
+                          {selectedNode.type}
+                        </span>
+                        <span className="text-[11px] text-muted-foreground">
+                          {selectedNode.degree} {selectedNode.degree === 1 ? "connection" : "connections"}
+                        </span>
+                      </div>
+
+                      {/* Instant plain-English story */}
+                      <div className="rounded-lg border border-border/80 bg-muted/35 p-3">
+                        <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-primary">
+                          Story & Context
+                        </p>
+                        <p className="text-xs leading-relaxed text-foreground">
+                          {buildNodeStory(selectedNode, universe.edges, nodeMap)}
+                        </p>
+                      </div>
+
+                      {/* Focus & Orbit Quick Actions */}
+                      <div className="grid grid-cols-2 gap-2">
+                        <Button
+                          size="sm"
+                          variant={focusHops > 0 ? "default" : "outline"}
+                          className="h-8 text-xs"
+                          onClick={() => setFocusHops((h) => (h === 0 ? 1 : h === 1 ? 2 : 0))}
+                        >
+                          {focusHops === 0 ? "Focus 1-Hop" : focusHops === 1 ? "1-Hop (Tap for 2)" : "2-Hop Focus"}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant={viewMode === "rings" ? "default" : "outline"}
+                          className="h-8 gap-1.5 text-xs"
+                          onClick={() => {
+                            setViewMode(viewMode === "rings" ? "universe" : "rings");
+                            canvasRef.current?.flyTo(0, 0, 1);
+                          }}
+                        >
+                          <Orbit className="h-3.5 w-3.5" />
+                          {viewMode === "rings" ? "Back to Universe" : "Orbit Rings"}
+                        </Button>
+                      </div>
+
+                      {/* Grouped Clickable Connections */}
+                      <div className="space-y-2.5">
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                          Connections ({selectedConnections.reduce((acc, [, arr]) => acc + arr.length, 0)})
+                        </p>
+                        {selectedConnections.length === 0 ? (
+                          <p className="text-xs text-muted-foreground">No visible links in the current filter.</p>
+                        ) : (
+                          selectedConnections.map(([relLabel, items]) => (
+                            <div key={relLabel} className="space-y-1">
+                              <p className="text-[11px] font-medium capitalize text-muted-foreground">
+                                {relLabel.toLowerCase()} ({items.length})
+                              </p>
+                              <div className="space-y-1">
+                                {items.slice(0, 12).map((item, idx) => (
+                                  <button
+                                    key={`${item.other.id}-${idx}`}
+                                    type="button"
+                                    onClick={() => jumpToStar(item.other)}
+                                    className="flex w-full items-center justify-between gap-2 rounded-md border border-border/60 bg-card/70 px-2.5 py-1.5 text-left transition-colors hover:border-primary/40 hover:bg-muted/60"
+                                  >
+                                    <span className="flex min-w-0 items-center gap-2">
+                                      <span
+                                        className="h-2 w-2 shrink-0 rounded-full"
+                                        style={{ backgroundColor: item.other.color }}
+                                      />
+                                      <span className="truncate text-xs font-medium text-foreground">
+                                        {item.other.label}
+                                      </span>
+                                    </span>
+                                    <span className="shrink-0 text-[10px] text-muted-foreground">
+                                      {item.other.type}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      {/* Expandable Actual Saved Properties */}
+                      <div className="space-y-1.5 border-t border-border/60 pt-3">
+                        <button
+                          type="button"
+                          onClick={() => setShowRawProperties((v) => !v)}
+                          className="flex w-full items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground"
+                        >
+                          <span>Saved Facts ({Object.keys(selectedNode.properties).length})</span>
+                          <span>{showRawProperties ? "Hide" : "Show"}</span>
+                        </button>
+                        {showRawProperties ? (
+                          <div className="space-y-1.5 rounded-md border border-border bg-muted/35 p-3 text-xs">
+                            {Object.entries(selectedNode.properties).map(([key, val]) => (
+                              <div
+                                key={key}
+                                className="flex flex-col border-b border-border/50 pb-1 last:border-b-0 last:pb-0"
+                              >
+                                <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                                  {key}
+                                </span>
+                                <span className="num break-all text-foreground">
+                                  {typeof val === "object" && val !== null ? JSON.stringify(val) : String(val ?? "—")}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      {/* Living Universe Brief */}
+                      <div className="space-y-2 rounded-lg border border-primary/25 bg-primary/5 p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-primary">
+                            Self-Updating Brief
+                          </span>
+                          <StatusPill tone="success" dot>
+                            {summaryQuery.isFetching
+                              ? "updating"
+                              : summaryQuery.data?.cached
+                                ? "cached · synced"
+                                : "fresh"}
+                          </StatusPill>
+                        </div>
+                        <p className="text-xs leading-relaxed text-foreground">
+                          {summaryQuery.data?.overview ??
+                            (universe.nodes.length > 0
+                              ? `Showing ${universe.nodes.length} stars and ${universe.edges.length} connections across ${universe.galaxies.length} galaxies. Click any galaxy below to zoom straight to it.`
+                              : "Select a namespace with graph data to generate its living universe brief.")}
+                        </p>
+                      </div>
+
+                      {/* Clickable Galaxy Cards */}
+                      {universe.galaxies.length > 0 ? (
+                        <div className="space-y-2">
+                          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                            Galaxies ({universe.galaxies.length}) — click to fly there
+                          </p>
+                          <div className="space-y-2">
+                            {universe.galaxies.map((g) => {
+                              const isSel = selectedGalaxyId === g.id;
+                              const isCollapsed = collapsedGalaxies.has(g.id);
+                              const summaryText = galaxySummaryMap.get(g.id) ?? g.summary;
+                              return (
+                                <div
+                                  key={g.id}
+                                  className={cn(
+                                    "rounded-lg border p-3 transition-colors",
+                                    isSel
+                                      ? "border-primary/60 bg-primary/10"
+                                      : "border-border/80 bg-card/70 hover:border-primary/35",
+                                  )}
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const nextSel = isSel ? null : g.id;
+                                        setSelectedGalaxyId(nextSel);
+                                        if (nextSel) {
+                                          canvasRef.current?.flyTo(g.cx, g.cy, 1.15);
+                                        }
+                                      }}
+                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                    >
+                                      <span
+                                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                        style={{
+                                          backgroundColor: g.color,
+                                          boxShadow: `0 0 10px ${g.color}`,
+                                        }}
+                                      />
+                                      <span className="truncate text-xs font-semibold text-foreground">{g.name}</span>
+                                      <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                                        {g.nodeIds.length}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleCollapseGalaxy(g.id)}
+                                      title={isCollapsed ? "Expand galaxy stars" : "Collapse galaxy into orb"}
+                                      className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                                    >
+                                      {isCollapsed ? (
+                                        <Maximize2 className="h-3 w-3" />
+                                      ) : (
+                                        <Minimize2 className="h-3 w-3" />
+                                      )}
+                                    </button>
+                                  </div>
+
+                                  <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{summaryText}</p>
+
+                                  {isSel && g.highlights.length > 0 ? (
+                                    <ul className="mt-2 space-y-1 border-t border-border/60 pt-2">
+                                      {g.highlights.map((h, i) => (
+                                        <li key={i} className="flex gap-1.5 text-[11px] text-foreground/90">
+                                          <span style={{ color: g.color }}>✦</span>
+                                          <span>{h}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  ) : null}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ) : null}
+                    </>
                   )}
                 </div>
               </Panel>
 
               <Panel eyebrow={`Schema · ${selectedNs}`} title="Vertex & Edge Types">
-                <div className="max-h-64 space-y-3 overflow-y-auto p-4 text-xs">
+                <div className="max-h-56 space-y-3 overflow-y-auto p-4 text-xs">
                   {schemaQuery.data?.vertexTypes.length ? (
                     <div>
                       <p className="eyebrow mb-1.5">Vertex types</p>
@@ -594,7 +1028,10 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                         {schemaQuery.data.vertexTypes.map((vt) => (
                           <li key={vt.name} className="flex items-center justify-between rounded bg-muted/35 px-2.5 py-1.5">
                             <span className="flex items-center gap-2 font-medium">
-                              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: colorForVertexType(vt.name) }} />
+                              <span
+                                className="h-2 w-2 rounded-full"
+                                style={{ backgroundColor: universe.typeColors[vt.name] ?? "#818cf8" }}
+                              />
                               {vt.name}
                             </span>
                             <span className="num text-muted-foreground">{formatCount(vt.records)}</span>
@@ -670,7 +1107,7 @@ export function GraphView({ workspaceId, role }: { workspaceId: string; role?: s
                 rows={3}
                 spellCheck={false}
                 className="num w-full rounded-md border border-border bg-background px-3 py-2 text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-primary/50"
-                placeholder="MATCH (a)-[r]->(b) RETURN a, type(r) AS rel, b LIMIT 50"
+                placeholder="MATCH (a)-[r]->(b) RETURN a, type(r) AS rel, b LIMIT 220"
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2">

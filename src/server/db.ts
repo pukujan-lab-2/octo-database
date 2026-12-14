@@ -3764,6 +3764,83 @@ export async function dbListGraphNamespacesService(workspaceId: string): Promise
   );
 }
 
+export interface GraphSummaryGalaxyRecord {
+  id: string;
+  name: string;
+  summary: string;
+  highlights: string[];
+}
+
+export interface GraphSummaryRecord {
+  workspaceId: string;
+  namespace: string;
+  fingerprint: string;
+  overview: string;
+  galaxies: GraphSummaryGalaxyRecord[];
+  model: string;
+  updatedAt: string;
+}
+
+/** Reads the cached self-updating Graph & Galaxy brief for one workspace namespace. */
+export async function dbGetGraphSummary(
+  workspaceId: string,
+  namespace: string
+): Promise<GraphSummaryRecord | null> {
+  const rows = await query<GraphSummaryRecord>(
+    `SELECT workspace_id AS "workspaceId",
+            namespace,
+            fingerprint,
+            overview,
+            galaxies,
+            model,
+            updated_at AS "updatedAt"
+     FROM octo.graph_summaries
+     WHERE workspace_id = $1 AND namespace = $2`,
+    [workspaceId, namespace]
+  );
+  return rows[0] ?? null;
+}
+
+/** Saves or updates the cached Graph & Galaxy brief for one workspace namespace. */
+export async function dbUpsertGraphSummary(
+  workspaceId: string,
+  namespace: string,
+  input: {
+    fingerprint: string;
+    overview: string;
+    galaxies: GraphSummaryGalaxyRecord[];
+    model: string;
+  }
+): Promise<GraphSummaryRecord> {
+  const rows = await queryService<GraphSummaryRecord>(
+    `INSERT INTO octo.graph_summaries (workspace_id, namespace, fingerprint, overview, galaxies, model, updated_at)
+     VALUES ($1, $2, $3, $4, $5::jsonb, $6, now())
+     ON CONFLICT (workspace_id, namespace)
+     DO UPDATE SET
+       fingerprint = EXCLUDED.fingerprint,
+       overview = EXCLUDED.overview,
+       galaxies = EXCLUDED.galaxies,
+       model = EXCLUDED.model,
+       updated_at = now()
+     RETURNING workspace_id AS "workspaceId",
+               namespace,
+               fingerprint,
+               overview,
+               galaxies,
+               model,
+               updated_at AS "updatedAt"`,
+    [
+      workspaceId,
+      namespace,
+      input.fingerprint,
+      input.overview,
+      JSON.stringify(input.galaxies),
+      input.model,
+    ]
+  );
+  return rows[0]!;
+}
+
 /** Trusted-pool upsert of one provisioned namespace's encrypted ArcadeDB credentials. */
 export async function dbUpsertGraphNamespaceService(
   row: Omit<GraphNamespaceRecord, 'createdAt'>

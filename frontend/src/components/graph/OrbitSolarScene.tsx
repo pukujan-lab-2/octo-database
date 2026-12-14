@@ -310,8 +310,10 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
       let galaxySystems: GalaxySystem[] = [];
       let bodies: Body[] = [];
       let bodyById = new Map<string, Body>();
-      let edgePairs: Array<{ from: string; to: string; crossGalaxy: boolean }> = [];
+      let edgePairs: Array<{ from: string; to: string; label: string; crossGalaxy: boolean }> = [];
       let edgeLines: THREE.LineSegments | null = null;
+      const edgeLabelPool: HTMLDivElement[] = [];
+      const MAX_EDGE_LABELS = 10;
       let selectedId: string | null = null;
       let pinnedIds = new Set<string>();
       let hoveredId: string | null = null;
@@ -319,6 +321,25 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
       let isPaused = false;
       let systemRadius = 26;
       let transition: { from: THREE.Vector3; to: THREE.Vector3; t: number } | null = null;
+
+      for (let i = 0; i < MAX_EDGE_LABELS; i++) {
+        const el = document.createElement("div");
+        el.style.position = "absolute";
+        el.style.left = "0";
+        el.style.top = "0";
+        el.style.pointerEvents = "none";
+        el.style.whiteSpace = "nowrap";
+        el.style.fontSize = "10px";
+        el.style.fontWeight = "600";
+        el.style.padding = "1px 6px";
+        el.style.borderRadius = "999px";
+        el.style.background = "rgba(8, 13, 34, 0.85)";
+        el.style.border = "1px solid rgba(165, 195, 255, 0.35)";
+        el.style.color = "#cbd5ff";
+        el.style.opacity = "0";
+        labelLayer.appendChild(el);
+        edgeLabelPool.push(el);
+      }
 
       function makeLabel(text: string, variant: "planet" | "galaxy") {
         const el = document.createElement("div");
@@ -619,6 +640,7 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
             return {
               from: e.source,
               to: e.target,
+              label: e.label.replace(/_/g, " ").toLowerCase(),
               crossGalaxy: a.node.galaxyId !== b.node.galaxyId,
             };
           });
@@ -874,7 +896,34 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
           }
         }
 
-        // 3. Publish live screen anchor for floating PlanetCard
+        // 3. Project crisp relationship labels on highlighted threads of selected planet
+        let usedEdgeLabels = 0;
+        if (selBody) {
+          for (const ep of edgePairs) {
+            if (usedEdgeLabels >= MAX_EDGE_LABELS) break;
+            if (ep.from !== selBody.nodeId && ep.to !== selBody.nodeId) continue;
+            const a = bodyById.get(ep.from);
+            const b = bodyById.get(ep.to);
+            if (!a || !b) continue;
+            projVec.copy(a.mesh.position).add(b.mesh.position).multiplyScalar(0.5);
+            projVec.project(camera);
+            if (projVec.z > 1) continue;
+            const sx = (projVec.x * 0.5 + 0.5) * W;
+            const sy = (-projVec.y * 0.5 + 0.5) * H;
+            const estW = Math.min(120, ep.label.length * 6 + 14);
+            if (tryPlaceBox(sx, sy - 8, estW, 16, false)) {
+              const el = edgeLabelPool[usedEdgeLabels++]!;
+              el.textContent = ep.label;
+              el.style.opacity = "0.95";
+              el.style.transform = `translate3d(${sx}px, ${sy}px, 0) translate(-50%, -50%)`;
+            }
+          }
+        }
+        for (let i = usedEdgeLabels; i < MAX_EDGE_LABELS; i++) {
+          edgeLabelPool[i]!.style.opacity = "0";
+        }
+
+        // 4. Publish live screen anchor for floating PlanetCard
         if (selBody && callbacksRef.current.onAnchor) {
           projVec.copy(selBody.mesh.position).project(camera);
           const sx = (projVec.x * 0.5 + 0.5) * W;
@@ -929,6 +978,7 @@ export const OrbitSolarScene = forwardRef<OrbitSolarHandle, OrbitSolarSceneProps
           renderer.domElement.removeEventListener("pointerdown", onPointerDown);
           renderer.domElement.removeEventListener("pointerup", onPointerUp);
           clearGraph();
+          edgeLabelPool.forEach((el) => el.remove());
           controls.dispose();
           renderer.dispose();
           if (renderer.domElement.parentElement === container) {

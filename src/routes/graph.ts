@@ -791,5 +791,180 @@ export async function handleGraphRoutes(
     return true;
   }
 
+  // 9. POST /api/graph/node-summary -- cached, human-prose summary for a clicked planet/person/project.
+  if (pathname === '/api/graph/node-summary' && req.method === 'POST') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'read')) {
+      scopeDenied(res, 'read');
+      return true;
+    }
+
+    const body = (await readJsonObject(req)) as Record<string, unknown>;
+    const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : '';
+    if (!workspaceId) {
+      sendJson(res, 400, { error: 'workspaceId is required' });
+      return true;
+    }
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Not a member of this workspace' });
+      return true;
+    }
+
+    let namespace: string;
+    try {
+      namespace = validateNamespace(
+        typeof body.namespace === 'string' && body.namespace.trim() ? body.namespace : DEFAULT_APP_NAMESPACE
+      );
+    } catch (error) {
+      sendGraphError(res, error, 'INVALID_GRAPH_NAMESPACE', 'invalid namespace');
+      return true;
+    }
+
+    const nodeId = typeof body.nodeId === 'string' ? body.nodeId.trim().slice(0, 80) : '';
+    const label = typeof body.label === 'string' ? body.label.trim().slice(0, 120) : '';
+    const nodeType = typeof body.nodeType === 'string' ? body.nodeType.trim().slice(0, 60) : 'Item';
+    const fingerprint = typeof body.fingerprint === 'string' ? body.fingerprint.trim().slice(0, 128) : '';
+    const forceRefresh = body.forceRefresh === true;
+
+    if (!nodeId || !label || !fingerprint) {
+      sendJson(res, 400, { error: 'nodeId, label, and fingerprint are required' });
+      return true;
+    }
+
+    const cacheKey = `${namespace}::node::${nodeId}`.slice(0, 160);
+    const existing = await dbGetGraphSummary(workspaceId, cacheKey).catch(() => null);
+    if (existing && existing.fingerprint === fingerprint && !forceRefresh) {
+      sendJson(res, 200, {
+        nodeId,
+        summary: existing.overview,
+        model: existing.model,
+        updatedAt: existing.updatedAt,
+        cached: true,
+      });
+      return true;
+    }
+
+    const rawProps = body.properties && typeof body.properties === 'object' ? (body.properties as Record<string, unknown>) : {};
+    const rawRelated = Array.isArray(body.related) ? body.related.slice(0, 20) : [];
+
+    // Strip ugly technical database keys before summarizing
+    const cleanProps: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rawProps)) {
+      if (['@rid', '@type', '@cat', 'key', 'id', 'rid', 'sql_node_type', 'node_type', 'vertex_type'].includes(k.toLowerCase())) {
+        continue;
+      }
+      if (v !== null && v !== undefined && String(v).trim() !== '' && v !== 'not_checked') {
+        cleanProps[k] = v;
+      }
+    }
+
+    const relatedClean = rawRelated
+      .filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object')
+      .map((r) => ({
+        relation: typeof r.relation === 'string' ? r.relation.replace(/_/g, ' ').toLowerCase() : 'connected to',
+        label: typeof r.label === 'string' ? r.label : '',
+        type: typeof r.type === 'string' ? r.type : '',
+      }))
+      .filter((r) => r.label);
+
+    // Build a clean human-readable fallback first
+    const company = typeof cleanProps.company === 'string' ? cleanProps.company : typeof cleanProps.organization === 'string' ? cleanProps.organization : null;
+    const status = typeof cleanProps.opportunity_status === 'string' ? cleanProps.opportunity_status.replace(/_/g, ' ') : typeof cleanProps.status === 'string' ? cleanProps.status.replace(/_/g, ' ') : null;
+    const relSample = relatedClean.slice(0, 3).map((r) => `${r.label} (${r.relation})`).join(', ');
+
+    let summary = `${label} is a ${nodeType.toLowerCase()}${company ? ` at ${company}` : ''}${status ? ` — currently marked as ${status}` : ''}.${relSample ? ` Connected to ${relSample}.` : ''}`;
+    let modelUsed = 'heuristic';
+
+    const summaryBaseUrl = (process.env.OCTO_GRAPH_SUMMARY_URL || process.env.OCTO_LLM_BASE_URL || '').trim().replace(/\/+$/, '');
+    const summaryModel = (process.env.OCTO_GRAPH_SUMMARY_MODEL || process.env.OCTO_LLM_MODEL || '').trim();
+    const summaryApiKey = (process.env.OCTO_GRAPH_SUMMARY_API_KEY || process.env.OCTO_LLM_API_KEY || '').trim();
+
+    if (summaryBaseUrl && summaryModel) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12_000);
+        const llmRes = await fetch(`${summaryBaseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(summaryApiKey ? { Authorization: `Bearer ${summaryApiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: summaryModel,
+            temperature: 0.25,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'Write a warm, concise 2-3 sentence plain-English summary of this person, company, project, event, or opportunity in the user\'s personal knowledge graph. Focus on who/what it is, where they work or what it relates to, current status, and key connected people/projects. Never mention database IDs, technical keys, or JSON. Only use facts provided.',
+              },
+              {
+                role: 'user',
+                content: JSON.stringify({
+                  name: label,
+                  category: nodeType,
+                  details: cleanProps,
+                  connections: relatedClean,
+                }),
+              },
+            ],
+          }),
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+
+        if (llmRes.ok) {
+          const payload = (await llmRes.json()) as {
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          const content = payload.choices?.[0]?.message?.content;
+          if (typeof content === 'string' && content.trim()) {
+            summary = content.trim().replace(/^["']|["']$/g, '').slice(0, 600);
+            modelUsed = summaryModel;
+          }
+        }
+      } catch {
+        // Fail open to clean factual summary
+      }
+    }
+
+    try {
+      const saved = await dbUpsertGraphSummary(workspaceId, cacheKey, {
+        fingerprint,
+        overview: summary,
+        galaxies: [],
+        model: modelUsed,
+      });
+      sendJson(res, 200, {
+        nodeId,
+        summary: saved.overview,
+        model: saved.model,
+        updatedAt: saved.updatedAt,
+        cached: false,
+      });
+    } catch {
+      sendJson(res, 200, {
+        nodeId,
+        summary,
+        model: modelUsed,
+        updatedAt: new Date().toISOString(),
+        cached: false,
+      });
+    }
+    return true;
+  }
+
   return false;
 }

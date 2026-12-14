@@ -35,10 +35,13 @@ import {
 import {
   dbEpistemicWatermark,
   dbGetGraphProjection,
+  dbGetGraphSummary,
   dbGetWorkspaceMembership,
   dbListGraphNamespaces,
   dbReadEpistemicGraph,
   dbUpsertGraphProjection,
+  dbUpsertGraphSummary,
+  type GraphSummaryGalaxyRecord,
 } from '../server/db';
 import { readJsonObject, requireUuid, sendJson } from '../server/http';
 import { graphClient } from '../server/runtime';
@@ -579,6 +582,212 @@ export async function handleGraphRoutes(
       configured: Boolean(graphClient),
       namespaces,
     });
+    return true;
+  }
+
+  // 8. POST /api/graph/summary -- cached, self-updating Universe & Galaxy brief.
+  if (pathname === '/api/graph/summary' && req.method === 'POST') {
+    const auth = await authenticateRequest(req);
+    if (!auth) {
+      sendJson(res, 401, { error: 'UNAUTHENTICATED' });
+      return true;
+    }
+    if (!requireScope(auth, 'read')) {
+      scopeDenied(res, 'read');
+      return true;
+    }
+
+    const body = (await readJsonObject(req)) as Record<string, unknown>;
+
+    const workspaceId = typeof body.workspaceId === 'string' ? body.workspaceId.trim() : '';
+    if (!workspaceId) {
+      sendJson(res, 400, { error: 'workspaceId is required' });
+      return true;
+    }
+    if (!requireUuid(res, workspaceId, 'workspaceId')) return true;
+
+    if (!keyWorkspaceMatches(auth, workspaceId)) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Key restricted to different workspace' });
+      return true;
+    }
+
+    const mem = await dbGetWorkspaceMembership(workspaceId, auth.principal.id);
+    if (!mem) {
+      sendJson(res, 403, { error: 'FORBIDDEN: Not a member of this workspace' });
+      return true;
+    }
+
+    let namespace: string;
+    try {
+      namespace = validateNamespace(
+        typeof body.namespace === 'string' && body.namespace.trim() ? body.namespace : DEFAULT_APP_NAMESPACE
+      );
+    } catch (error) {
+      sendGraphError(res, error, 'INVALID_GRAPH_NAMESPACE', 'invalid namespace');
+      return true;
+    }
+
+    const fingerprint = typeof body.fingerprint === 'string' ? body.fingerprint.trim().slice(0, 128) : '';
+    const forceRefresh = body.forceRefresh === true;
+    if (!fingerprint) {
+      sendJson(res, 400, { error: 'fingerprint is required' });
+      return true;
+    }
+
+    const existing = await dbGetGraphSummary(workspaceId, namespace).catch(() => null);
+    if (existing && existing.fingerprint === fingerprint && !forceRefresh) {
+      sendJson(res, 200, { ...existing, cached: true });
+      return true;
+    }
+
+    const totalVertices = typeof body.totalVertices === 'number' && Number.isFinite(body.totalVertices) ? body.totalVertices : 0;
+    const totalEdges = typeof body.totalEdges === 'number' && Number.isFinite(body.totalEdges) ? body.totalEdges : 0;
+    const rawGalaxies = Array.isArray(body.galaxies) ? body.galaxies.slice(0, 12) : [];
+
+    interface GalaxySummaryInput {
+      id: string;
+      name: string;
+      dominantType: string;
+      nodeCount: number;
+      sampleLabels: string[];
+      topRelations: string[];
+      fallbackSummary: string;
+      highlights: string[];
+    }
+
+    const galaxyInputs: GalaxySummaryInput[] = rawGalaxies
+      .filter((g): g is Record<string, unknown> => Boolean(g) && typeof g === 'object')
+      .map((g, idx) => ({
+        id: typeof g.id === 'string' ? g.id : `galaxy-${idx + 1}`,
+        name: typeof g.name === 'string' ? g.name.slice(0, 64) : `Galaxy ${idx + 1}`,
+        dominantType: typeof g.dominantType === 'string' ? g.dominantType.slice(0, 40) : 'Vertex',
+        nodeCount: typeof g.nodeCount === 'number' ? g.nodeCount : 0,
+        sampleLabels: Array.isArray(g.sampleLabels)
+          ? g.sampleLabels.filter((x): x is string => typeof x === 'string').slice(0, 6)
+          : [],
+        topRelations: Array.isArray(g.topRelations)
+          ? g.topRelations.filter((x): x is string => typeof x === 'string').slice(0, 4)
+          : [],
+        fallbackSummary: typeof g.fallbackSummary === 'string' ? g.fallbackSummary.slice(0, 320) : '',
+        highlights: Array.isArray(g.highlights)
+          ? g.highlights.filter((x): x is string => typeof x === 'string').slice(0, 4)
+          : [],
+      }));
+
+    // Build deterministic fallback brief first (always 100% factual & zero-error)
+    const galaxyNames = galaxyInputs.slice(0, 3).map((g) => g.name);
+    let overview =
+      galaxyInputs.length > 0
+        ? `This "${namespace}" graph maps ${totalVertices} stars and ${totalEdges} connections organized into ${galaxyInputs.length} natural ${galaxyInputs.length === 1 ? 'galaxy' : 'galaxies'}${galaxyNames.length > 0 ? ` — led by ${galaxyNames.join(', ')}` : ''}. Click any galaxy to fly straight to it or click a star to inspect its story and direct links.`
+        : `This "${namespace}" graph currently has ${totalVertices} stars and ${totalEdges} connections.`;
+
+    let summarizedGalaxies: GraphSummaryGalaxyRecord[] = galaxyInputs.map((g) => ({
+      id: g.id,
+      name: g.name,
+      summary: g.fallbackSummary || `Groups ${g.nodeCount} ${g.dominantType.toLowerCase()} stars.`,
+      highlights: g.highlights,
+    }));
+    let modelUsed = 'heuristic';
+
+    // Optional AI enrichment when a chat summary endpoint is configured
+    const summaryBaseUrl = (process.env.OCTO_GRAPH_SUMMARY_URL || process.env.OCTO_LLM_BASE_URL || '').trim().replace(/\/+$/, '');
+    const summaryModel = (process.env.OCTO_GRAPH_SUMMARY_MODEL || process.env.OCTO_LLM_MODEL || '').trim();
+    const summaryApiKey = (process.env.OCTO_GRAPH_SUMMARY_API_KEY || process.env.OCTO_LLM_API_KEY || '').trim();
+
+    if (summaryBaseUrl && summaryModel && galaxyInputs.length > 0) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 12_000);
+        const llmRes = await fetch(`${summaryBaseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(summaryApiKey ? { Authorization: `Bearer ${summaryApiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: summaryModel,
+            temperature: 0.2,
+            response_format: { type: 'json_object' },
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You write concise, plain-English summaries of knowledge graphs. Return strict JSON: {"overview":"2-sentence plain-English brief","galaxies":[{"id":"...","summary":"1-2 sentence plain-English summary"}]}. Only state facts present in the input.',
+              },
+              {
+                role: 'user',
+                content: JSON.stringify({
+                  namespace,
+                  totalVertices,
+                  totalEdges,
+                  galaxies: galaxyInputs.map((g) => ({
+                    id: g.id,
+                    name: g.name,
+                    dominantType: g.dominantType,
+                    nodeCount: g.nodeCount,
+                    sampleLabels: g.sampleLabels,
+                    topRelations: g.topRelations,
+                  })),
+                }),
+              },
+            ],
+          }),
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+
+        if (llmRes.ok) {
+          const payload = (await llmRes.json()) as {
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          const content = payload.choices?.[0]?.message?.content;
+          if (typeof content === 'string' && content.trim()) {
+            const parsed = JSON.parse(content) as {
+              overview?: string;
+              galaxies?: Array<{ id?: string; summary?: string }>;
+            };
+            if (typeof parsed.overview === 'string' && parsed.overview.trim()) {
+              overview = parsed.overview.trim().slice(0, 600);
+              modelUsed = summaryModel;
+            }
+            if (Array.isArray(parsed.galaxies)) {
+              const byId = new Map(
+                parsed.galaxies
+                  .filter((g) => typeof g?.id === 'string' && typeof g?.summary === 'string')
+                  .map((g) => [g.id!, g.summary!.trim().slice(0, 320)])
+              );
+              summarizedGalaxies = summarizedGalaxies.map((g) => ({
+                ...g,
+                summary: byId.get(g.id) || g.summary,
+              }));
+            }
+          }
+        }
+      } catch {
+        // Fail open to deterministic factual summary
+      }
+    }
+
+    try {
+      const saved = await dbUpsertGraphSummary(workspaceId, namespace, {
+        fingerprint,
+        overview,
+        galaxies: summarizedGalaxies,
+        model: modelUsed,
+      });
+      sendJson(res, 200, { ...saved, cached: false });
+    } catch {
+      sendJson(res, 200, {
+        workspaceId,
+        namespace,
+        fingerprint,
+        overview,
+        galaxies: summarizedGalaxies,
+        model: modelUsed,
+        updatedAt: new Date().toISOString(),
+        cached: false,
+      });
+    }
     return true;
   }
 

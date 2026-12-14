@@ -84,16 +84,72 @@ function upstreamHeaders(headers: Headers, secretForms: string[]): Record<string
   return out;
 }
 
-async function relay(req: IncomingMessage, res: ServerResponse, url: URL, routeKey: string): Promise<boolean> {
+function detectWrongTokenOnRelay(req: IncomingMessage, url: URL): 'octo_vault_' | 'octo_live_' | null {
+  const candidates: string[] = [];
+  for (const headerName of ['authorization', 'x-octo-key', 'x-api-key', 'xi-api-key']) {
+    const val = req.headers[headerName];
+    if (typeof val === 'string' && val) candidates.push(val);
+  }
+  if (url.search) candidates.push(url.search);
+  for (const value of candidates) {
+    if (/octo_vault_[A-Za-z0-9_-]*/.test(value)) return 'octo_vault_';
+    if (/octo_live_[A-Za-z0-9_-]*/.test(value)) return 'octo_live_';
+  }
+  return null;
+}
+
+/**
+ * Extract the working key from the relay/lease request, or write a specific 400/401
+ * diagnostic response telling callers when they sent the wrong token kind or a short prefix.
+ */
+function extractRelayKeyOrReply(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  missingError: string
+): string | null {
   const { key, ambiguous } = extractTempKey(req, url);
   if (ambiguous) {
     sendJson(res, 400, { error: 'WORKING_KEY_AMBIGUOUS: send exactly one working key.' });
-    return true;
+    return null;
   }
-  if (!key) {
-    sendJson(res, 401, { error: 'WORKING_KEY_MISSING: attach the working key the way this route expects.' });
-    return true;
+  if (key) {
+    if (key.length < 24) {
+      sendJson(res, 401, {
+        error:
+          'WORKING_KEY_PREFIX_ONLY: you sent a truncated working key display prefix (octo_tmp_...), not the full working key minted by POST /api/vault/open/lease.',
+      });
+      return null;
+    }
+    return key;
   }
+  const wrongKind = detectWrongTokenOnRelay(req, url);
+  if (wrongKind === 'octo_vault_') {
+    sendJson(res, 401, {
+      error:
+        'WRONG_TOKEN_KIND: you sent a vault grant (octo_vault_...) where a working key (octo_tmp_...) is required. First exchange the grant via POST /api/vault/open/lease (or inspect with GET /api/vault/open) to get an octo_tmp_... working key.',
+    });
+    return null;
+  }
+  if (wrongKind === 'octo_live_') {
+    sendJson(res, 401, {
+      error:
+        'WRONG_TOKEN_KIND: you sent a workspace API key (octo_live_...) where a vault working key (octo_tmp_...) is required.',
+    });
+    return null;
+  }
+  sendJson(res, 401, { error: missingError });
+  return null;
+}
+
+async function relay(req: IncomingMessage, res: ServerResponse, url: URL, routeKey: string): Promise<boolean> {
+  const key = extractRelayKeyOrReply(
+    req,
+    res,
+    url,
+    'WORKING_KEY_MISSING: attach the working key the way this route expects.'
+  );
+  if (!key) return true;
 
   const lease = await dbConsumeVaultLease(hashApiKeySecret(key), routeKey);
   if (!lease || !lease.secretEncrypted) {
@@ -273,15 +329,8 @@ function proxyTarget(req: IncomingMessage, url: URL): string | null {
  * pinned to one base URL.
  */
 async function proxy(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
-  const { key, ambiguous } = extractTempKey(req, url);
-  if (ambiguous) {
-    sendJson(res, 400, { error: 'WORKING_KEY_AMBIGUOUS: send exactly one working key.' });
-    return true;
-  }
-  if (!key) {
-    sendJson(res, 401, { error: 'WORKING_KEY_MISSING: attach the working key.' });
-    return true;
-  }
+  const key = extractRelayKeyOrReply(req, res, url, 'WORKING_KEY_MISSING: attach the working key.');
+  if (!key) return true;
 
   const lease: ConsumedVaultLeaseAny | null = await dbConsumeVaultLeaseByKey(hashApiKeySecret(key));
   if (!lease || !lease.secretEncrypted) {
@@ -339,15 +388,8 @@ export const handleVaultRelayRoutes: RouteHandler = async (req, res, url) => {
   const path = url.pathname;
 
   if (path === '/api/vault/lease/renew' && req.method === 'POST') {
-    const { key, ambiguous } = extractTempKey(req, url);
-    if (ambiguous) {
-      sendJson(res, 400, { error: 'WORKING_KEY_AMBIGUOUS: send exactly one working key.' });
-      return true;
-    }
-    if (!key) {
-      sendJson(res, 401, { error: 'WORKING_KEY_MISSING: attach the working key.' });
-      return true;
-    }
+    const key = extractRelayKeyOrReply(req, res, url, 'WORKING_KEY_MISSING: attach the working key.');
+    if (!key) return true;
     const body = await readJsonObject(req);
     const days = parseLeaseDays(body['expiresInDays']);
     if (!days.ok) {
@@ -366,15 +408,8 @@ export const handleVaultRelayRoutes: RouteHandler = async (req, res, url) => {
   // A working key can end itself, so an agent that leaks it can contain the leak
   // without waiting for the owner. It can revoke no other key.
   if (path === '/api/vault/lease/revoke' && req.method === 'POST') {
-    const { key, ambiguous } = extractTempKey(req, url);
-    if (ambiguous) {
-      sendJson(res, 400, { error: 'WORKING_KEY_AMBIGUOUS: send exactly one working key.' });
-      return true;
-    }
-    if (!key) {
-      sendJson(res, 401, { error: 'WORKING_KEY_MISSING: attach the working key.' });
-      return true;
-    }
+    const key = extractRelayKeyOrReply(req, res, url, 'WORKING_KEY_MISSING: attach the working key.');
+    if (!key) return true;
     if (!(await dbRevokeVaultLeaseByKey(hashApiKeySecret(key)))) {
       sendJson(res, 401, { error: 'LEASE_EXPIRED: that working key has expired or been revoked.' });
       return true;
@@ -384,15 +419,8 @@ export const handleVaultRelayRoutes: RouteHandler = async (req, res, url) => {
   }
 
   if (path === '/api/vault/lease/info' && req.method === 'GET') {
-    const { key, ambiguous } = extractTempKey(req, url);
-    if (ambiguous) {
-      sendJson(res, 400, { error: 'WORKING_KEY_AMBIGUOUS: send exactly one working key.' });
-      return true;
-    }
-    if (!key) {
-      sendJson(res, 401, { error: 'WORKING_KEY_MISSING: attach the working key.' });
-      return true;
-    }
+    const key = extractRelayKeyOrReply(req, res, url, 'WORKING_KEY_MISSING: attach the working key.');
+    if (!key) return true;
     const lease = await dbGetVaultLeaseByKey(hashApiKeySecret(key));
     if (!lease) {
       sendJson(res, 401, { error: 'LEASE_EXPIRED: that working key has expired or been revoked.' });

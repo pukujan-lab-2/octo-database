@@ -1,6 +1,6 @@
 import { Button } from "@/components/ui/button";
 import { CopyButton } from "./EmptyState";
-import { EyeOff, TriangleAlert } from "lucide-react";
+import { Copy, EyeOff, TriangleAlert } from "lucide-react";
 import { toast } from "@/utils/toast";
 
 /** One-time secrets live in component state only. They are shown exactly once:
@@ -10,11 +10,13 @@ export function OneTimeSecret({
   label,
   value,
   hint,
+  extraCopy,
   onDismiss,
 }: {
   label: string;
   value: string;
   hint?: string;
+  extraCopy?: { label: string; value: string; copiedMessage?: string };
   onDismiss: () => void;
 }) {
   return (
@@ -36,6 +38,21 @@ export function OneTimeSecret({
           {hint ? <p className="text-xs leading-relaxed text-muted-foreground">{hint}</p> : null}
           <div className="flex flex-wrap items-center gap-2">
             <CopyButton value={value} onCopied={() => toast.success("Copied. It will not be shown again.")} />
+            {extraCopy ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1.5 text-xs"
+                onClick={() => {
+                  void navigator.clipboard.writeText(extraCopy.value);
+                  toast.success(extraCopy.copiedMessage ?? "Copied.");
+                }}
+              >
+                <Copy className="size-3.5" />
+                {extraCopy.label}
+              </Button>
+            ) : null}
             <span className="text-xs text-muted-foreground">Copy it now, then store it somewhere safe.</span>
           </div>
         </div>

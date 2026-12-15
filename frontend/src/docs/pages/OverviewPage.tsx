@@ -213,7 +213,7 @@ export function OverviewPage() {
             </h1>
             <p className="mt-3 max-w-xl text-base leading-relaxed text-[#F6F5EF]/80 sm:text-lg">
               One workspace per project, one scoped API key across PostgreSQL 16, Qdrant search,
-              ArcadeDB graphs, DuckLake analytics, and encrypted files.
+              ArcadeDB graphs, DuckLake analytics, and R2 files with encrypted cold archives.
             </p>
             <div className="mt-6 flex flex-wrap items-center gap-3">
               <Link
@@ -283,6 +283,12 @@ export function OverviewPage() {
           files, DuckLake analytics snapshots, and OpenTelemetry trace project. Nothing crosses
           between workspaces: another workspace&apos;s resource always answers <C>404</C>, never{" "}
           <C>403</C>.
+        </P>
+        <P>
+          <strong>Platform vs. app boundary:</strong> Octo provisions the generic data, search,
+          analytics, storage, and vault shelves plus built-in file indexing. Each project runs its
+          own custom background workers and ingestion pipelines alongside it over Octo&apos;s public
+          surfaces, while app hosting and server operations live outside Octo.
         </P>
         <CodeBlock
           label="text"

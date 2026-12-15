@@ -129,6 +129,7 @@ Make Octo changes in this repository. Cross-repository changes are made only whe
 Keep this repository 100% pure open-source product:
 
 - **`octo-database` (this repo) owns the open-source product:** application code (`src/`, `frontend/`), SQL migrations (`db/migrations/`), generic Dockerfiles and compose templates, stateless multi-instance plumbing (such as Postgres-backed confirmation state and `OCTO_ROLE=api|worker|all`), HTTP/MCP/SQL surfaces, and formal verification models (`verification/quint/`, `verification/tla/`).
+- **Platform-only scope (no app deployments or app pipelines in Octo):** Octo only provisions generic data, search, storage, analytics, and vault shelves plus generic built-in file indexing. Hosting app deployments, running custom app background workers, or building app-specific ETL/ELT ingestion pipelines are explicitly deferred/out of scope for Octo — deployment infrastructure belongs to `server-management`, and custom workers/pipelines run beside each adopter app against Octo's public surfaces.
 - **`server-management` owns private fleet & ops:** Ansible host provisioning, VPS relays, NATS JetStream hub/leaf topology, Tailscale networking, Komodo Periphery/actions, Cloudflare Tunnels, domain wiring, OpenBao secrets, and host backup schedules.
 - **Hard rule for agents working in `octo-database`:** NEVER commit Ansible inventories or playbooks, NATS server topologies, personal hostnames or IPs, or fleet-specific deployment wiring to this repository.
 

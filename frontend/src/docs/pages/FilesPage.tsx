@@ -97,9 +97,30 @@ Authorization: Bearer octo_live_ws_...`,
 
       <H2 id="archive">Archive and restore</H2>
       <P>
-        Archiving moves a file's bytes out of active storage into the cold archive. The record
-        stays, and the bytes are restored on demand the next time something reads them.
+        Archiving moves a file&apos;s bytes out of active storage into the cold archive. The record
+        stays, and the bytes are restored on demand the next time something reads them. Each tier
+        keeps the right balance of speed and encryption:
       </P>
+      <UL>
+        <li>
+          <strong>Active Cloudflare R2:</strong> Server-readable for OCR, embeddings, thumbnails, and
+          streaming, protected by Cloudflare&apos;s built-in encryption at rest and private bucket access.
+        </li>
+        <li>
+          <strong>Encrypted Google Drive cold archive:</strong> Older files are encrypted per
+          workspace under opaque filenames before upload, recalled transparently on read, and deleted
+          automatically if removed in Octo.
+        </li>
+        <li>
+          <strong>DuckLake Parquet in R2:</strong> Compressed historical analytics tables stay in R2
+          (never archived to Google Drive) so DuckDB can scan them directly.
+        </li>
+        <li>
+          <strong>Nightly server backups:</strong> Separate disaster-recovery snapshots of live
+          Postgres databases and graphs are encrypted on the server with their own password before
+          uploading to R2.
+        </li>
+      </UL>
       <UL>
         <li>
           <C>POST /api/files/&lt;fileId&gt;/archive</C> — requires <C>delete</C> scope.

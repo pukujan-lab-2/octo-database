@@ -32,7 +32,7 @@ What a workspace can use, all optional:
 - **Agents and apps** use API keys (`read`, `write`, `files`, `delete` scopes; account-wide or pinned to one workspace) or MCP OAuth tokens bound to one workspace. An agent is not a separate account: it acts with a credential that belongs to a person.
 - **Other repositories** adopt Octo over its public surfaces and never change this repository (see AGENTS.md, "Adopters do not modify this repository").
 
-**Where it runs:** production is the `production` branch, deployed by Komodo on the always-on VPS when that branch moves (see [`docs/self-hosting.md`](docs/self-hosting.md) and `Pukujan-lab/server-management` `vps/PLAN.md`). Heavy AI models (PDF reader, reranker) run on demand on other machines and are reached over Tailscale.
+**Where it runs:** production is the `production` branch, deployed by Komodo on the always-on VPS when that branch moves (see [`docs/self-hosting.md`](docs/self-hosting.md) and `pukujan-lab-2/server-management` `vps/PLAN.md`). Heavy AI models (PDF reader, reranker) run on demand on other machines and are reached over Tailscale.
 
 Deep administration stays in mature tools: Postgres clients for databases, Phoenix for traces, Umami for UX analytics, Komodo for deploys.
 
@@ -72,6 +72,8 @@ Every important local artifact should be one of:
 - intentionally ephemeral.
 
 If a machine disappears, a fresh machine should be able to authenticate, restore or reconstruct the important working environment, fetch durable state, clone authoritative repositories, and rebuild caches/indexes.
+
+Across the studio ecosystem, Octo stays a clean general-purpose workspace data platform: no custom per-app room machinery is required inside Octo itself. Each adopting application's own pipeline organizes its tables, collections, namespaces, and workspaces using existing Octo capabilities, while **ACS Stack Train** manages the shared engineering ledger inside Octo (see [Studio Governance Boundaries & Full Data Pipeline](https://github.com/Pukujan/agent-stack-train/blob/main/docs/STUDIO_GOVERNANCE_AND_PIPELINE.md)).
 
 ## Delivery principle
 

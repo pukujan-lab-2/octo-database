@@ -801,10 +801,11 @@ function buildAgentHandoffSnippet(secret: string, expiresAt?: string): string {
   return [
     `OCTO_URL=${origin}`,
     `OCTO_VAULT_GRANT=${secret}`,
-    ...(expiresAt ? [`Expires: ${expiresAt}`] : []),
+    ...(expiresAt ? [`Expires: ${expiresAt} (independent and multi-use until expiry)`] : []),
     `1) Inspect vault items: GET ${origin}/api/vault/open (Authorization: Bearer $OCTO_VAULT_GRANT)`,
-    `2) Mint reusable working key (octo_tmp_...): POST ${origin}/api/vault/open/lease with {"itemId":"<id>"}`,
-    `3) Call upstream APIs via proxy: ${origin}/api/vault/proxy with Authorization: Bearer <octo_tmp_...> and x-octo-target: <vendor URL>`,
+    `2) Mint a 30-day reusable working key (octo_tmp_...): POST ${origin}/api/vault/open/lease with {"itemId":"<id>","expiresInDays":30}`,
+    `3) Cache the working key and call upstream APIs via proxy: ${origin}/api/vault/proxy with Authorization: Bearer <octo_tmp_...> and x-octo-target: <vendor URL>`,
+    `4) Auto-renew the working key before expiry via POST ${origin}/api/vault/lease/renew with {"expiresInDays":30} instead of asking for new short-lived grants.`,
   ].join("\n");
 }
 
@@ -820,7 +821,7 @@ function MintGrant({
   onError: (error: unknown) => void;
 }) {
   const [name, setName] = useState("");
-  const [hours, setHours] = useState("24");
+  const [hours, setHours] = useState("72");
   const [scope, setScope] = useState<"account" | "workspace">("account");
   const [busy, setBusy] = useState(false);
 
